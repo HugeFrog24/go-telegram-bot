@@ -61,6 +61,11 @@ type Bot struct {
 	// with the other. Held across the file's rewrite; it takes modelMu
 	// inside, and no other lock.
 	setModelMu sync.Mutex
+	// recordsInReply is set once the API refused a role:"system" message of
+	// this bot's (systemRefused): from then on, until the process ends, every
+	// request shows the records of frame lookups in their replies
+	// (recordsInReplies), whatever the model.
+	recordsInReply atomic.Bool
 
 	// albumsInFlight holds every album whose row is stored, or being stored,
 	// from its first item until it is answered or dropped (its release):
@@ -3091,7 +3096,10 @@ func (b *Bot) replyIsStale(turn *chatTurn) bool {
 // leave its row and memory (forgetExpiredUploads): the Files API has
 // dropped them, or will before the request is read (scoped H-B1 r2 F6,
 // blind r2 #4), and an album of more of them than the self-heal retries
-// would fail the turn.
+// would fail the turn. A reply's record of frame lookups goes with it
+// (appendReply), as a role:"system" message where one may stand; a request
+// to a model that takes none shows it in the reply instead
+// (recordsInReplies).
 func (b *Bot) buildContextMessages(messages []Message) []anthropic.BetaMessageParam {
 	InfoLogger.Printf("Chat memory contains %d messages", len(messages))
 	if b.config.DebugScreening {
@@ -3109,24 +3117,21 @@ func (b *Bot) buildContextMessages(messages []Message) []anthropic.BetaMessagePa
 	soon := now.Add(uploadExpiryMargin)
 	for _, msg := range messages {
 		blocks := contentBlocksForMessage(msg)
-		if len(blocks) == 0 {
+		record := lookupNoteShown(msg)
+		if len(blocks) == 0 && record == "" {
 			continue
 		}
-		var param anthropic.BetaMessageParam
 		if msg.IsUser {
-			param = anthropic.NewBetaUserMessage(blocks...)
+			contextMessages = append(contextMessages, anthropic.NewBetaUserMessage(blocks...))
 		} else {
-			param = anthropic.BetaMessageParam{OfAssistant: &anthropic.BetaAssistantMessageParam{
-				Content: blocks,
-			}}
+			contextMessages = appendReply(contextMessages, blocks, record)
 		}
 		if known && len(msg.ImageFileIDs) > 0 && msg.UploadsExpireAt != nil && !soon.Before(*msg.UploadsExpireAt) {
 			for _, fid := range msg.ImageFileIDs {
-				replaceDeadImage([]anthropic.BetaMessageParam{param}, fid)
+				replaceDeadImage(contextMessages[len(contextMessages)-1:], fid)
 			}
 			expired = append(expired, msg)
 		}
-		contextMessages = append(contextMessages, param)
 	}
 
 	if b.config.CacheHistoryEnabled() {
@@ -3187,17 +3192,17 @@ func markTrailingCacheBreakpoint(messages []anthropic.BetaMessageParam) {
 	}
 }
 
-// contentBlocksForMessage is what msg shows the model. A user's message
-// shows its images first, each after its label (ImageLabels, such as a
-// video sheet's) when it has one, else after "Image i+1:" when there are
-// several; then its media notes, those that count (notesText), in one block
-// in their order; then its text. A message of anyone else's shows its text
-// alone, and the bot's reply then the record of the frames its call looked
-// at (lookupNoteShown), a block of its own, when it has one. Labels that do
-// not match the images (a writer's bug) are not shown; nor is a blank note,
-// nor one that does not count. A row with no labels or only default ones,
-// no notes and no record shows exactly what it showed before rows carried
-// them.
+// contentBlocksForMessage is what msg shows the model in its own message. A
+// user's message shows its images first, each after its label
+// (ImageLabels, such as a video sheet's) when it has one, else after
+// "Image i+1:" when there are several; then its media notes, those that
+// count (notesText), in one block in their order; then its text. A message
+// of anyone else's shows its text alone; the bot's reply's record of the
+// frames its call looked at (lookupNoteShown) goes with it apart
+// (appendReply). Labels that do not match the images (a writer's bug) are
+// not shown; nor is a blank note, nor one that does not count. A row with
+// no labels or only default ones and no notes shows exactly what it showed
+// before rows carried them.
 func contentBlocksForMessage(msg Message) []anthropic.BetaContentBlockParamUnion {
 	var blocks []anthropic.BetaContentBlockParamUnion
 	if msg.IsUser && len(msg.ImageFileIDs) > 0 {
@@ -3223,20 +3228,68 @@ func contentBlocksForMessage(msg Message) []anthropic.BetaContentBlockParamUnion
 	if textContent := strings.TrimSpace(msg.Text); textContent != "" {
 		blocks = append(blocks, anthropic.NewBetaTextBlock(textContent))
 	}
-	if note := lookupNoteShown(msg); note != "" {
-		blocks = append(blocks, anthropic.NewBetaTextBlock(note))
-	}
 	return blocks
 }
 
 // lookupNoteShown is the record of frame lookups the bot's reply msg shows
-// the model after its text (LookupNote), as notesText is a user's media
+// the model (LookupNote: its entries), as notesText is a user's media
 // notes: "" for none, and for a message of anyone else's.
 func lookupNoteShown(msg Message) string {
 	if msg.IsUser || msg.UserRole != "assistant" {
 		return ""
 	}
 	return strings.TrimSpace(msg.LookupNote)
+}
+
+// appendReply is history with a message of the bot's side added: blocks,
+// its content (contentBlocksForMessage), and, for the bot's reply with a
+// record of frame lookups (record, its entries), that record. The record
+// goes right before the reply, as a role:"system" message
+// (lookupRecordMessage), where the API takes one: after a user message,
+// the reply then following it at once. Anywhere else (the reply first in
+// the window, its user message gone from it; after another reply or the
+// business owner's message; a reply with no text) it goes after the
+// reply's text, a block of its own (lookupRecordBlock): round 2's
+// rendering. So no request carries a system message out of its place, and
+// none is ever last: its reply follows it.
+func appendReply(history []anthropic.BetaMessageParam, blocks []anthropic.BetaContentBlockParamUnion, record string) []anthropic.BetaMessageParam {
+	if record != "" {
+		if len(blocks) > 0 && len(history) > 0 && history[len(history)-1].OfUser != nil {
+			history = append(history, lookupRecordMessage(record))
+		} else {
+			blocks = append(blocks, lookupRecordBlock(record))
+		}
+	}
+	return append(history, anthropic.BetaMessageParam{OfAssistant: &anthropic.BetaAssistantMessageParam{Content: blocks}})
+}
+
+// lookupRecordMessage is the role:"system" message that shows the model a
+// reply's record of frame lookups (entries) right before that reply
+// (lookupRecordSystem): text alone, with no cache breakpoint.
+func lookupRecordMessage(entries string) anthropic.BetaMessageParam {
+	return anthropic.BetaMessageParam{OfSystem: &anthropic.BetaSystemMessageParam{
+		Content: []anthropic.BetaSystemMessageParamContentUnion{{OfText: &anthropic.BetaTextBlockParam{
+			Text: fmt.Sprintf(lookupRecordSystem, entries),
+		}}},
+	}}
+}
+
+// lookupRecordBlock is the text block that shows the model a reply's
+// record of frame lookups (entries) after the reply's text (lookupRecord).
+func lookupRecordBlock(entries string) anthropic.BetaContentBlockParamUnion {
+	return anthropic.NewBetaTextBlock(fmt.Sprintf(lookupRecord, entries))
+}
+
+// recordEntries is the entries of the record a role:"system" message m
+// shows (lookupRecordMessage).
+func recordEntries(m anthropic.BetaSystemMessageParam) string {
+	var text strings.Builder
+	for _, c := range m.Content {
+		if c.OfText != nil {
+			text.WriteString(c.OfText.Text)
+		}
+	}
+	return strings.TrimPrefix(text.String(), strings.TrimSuffix(lookupRecordSystem, "%s"))
 }
 
 // notesText is the media notes a user's message msg shows the model
@@ -3904,7 +3957,7 @@ func (b *Bot) recordTurnReply(turn *chatTurn, k convKey, response string) (Messa
 	}
 	assistantMessage.PossiblyDelivered = sent.maybe
 	// The record goes on the row and its copy in memory alike, for the
-	// model alone (contentBlocksForMessage).
+	// model alone (buildContextMessages, appendReply).
 	assistantMessage.LookupNote = note
 	answered, err := b.fileReply(chatMemory, &assistantMessage, frontier, covered, memoryGen, turn)
 	if err != nil {

@@ -117,6 +117,13 @@ type mcpCall struct{ server, name, input string }
 
 func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []anthropic.BetaMessageParam, isEmojiOnly bool, username string, firstName string, lastName string, isPremium bool, languageCode string, messageTime int, sinks replySinks) (string, error) {
 	params := b.buildMessageParams(messages, isEmojiOnly, username, firstName, lastName, isPremium, languageCode, messageTime)
+	// The records of frame lookups go in role:"system" messages only to a
+	// model that takes them, which the request names here, whatever a
+	// /set_model did since the history was read; else each goes into its
+	// reply (recordsInReplies).
+	if !b.recordsAsSystem(params.Model) {
+		params.Messages = recordsInReplies(params.Messages)
+	}
 
 	// history is the conversation as the turn read it. Every request sends it,
 	// with any self-heal edits made in place, followed by the paused turns the
@@ -137,6 +144,12 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 	// successful ones whose frames a request carried to the model (sent) make
 	// the call's record, handed to the turn however the call ends, "" for
 	// none, so the turn's reply's row carries its last call's (onLookups).
+	// A request counts once the API accepted it: its stream began
+	// (message_start, which gives the message its ID), whether or not it
+	// then completed (a Stop, a disable, a stand-down, a stream that broke).
+	// One refused before it streamed (a 400, 413, 429 or 5xx, no connection,
+	// a Stop before the send) counts for nothing; a retry the API accepts
+	// later, the SDK's own or a self-heal's, counts then.
 	budget := b.newLookupBudget()
 	sent := 0
 	if sinks.onLookups != nil {
@@ -152,10 +165,20 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 			return "", errHistoryNotUserLast
 		}
 		params.Messages = append(slices.Clip(history), resumed...)
-		sent = len(budget.seen)
+		carried := len(budget.seen)
 		InfoLogger.Printf("Sending %d messages to Anthropic", len(params.Messages))
 		msg, streamErr := b.streamMessages(ctx, params, a)
+		if msg.ID != "" {
+			sent = carried // the API accepted the request: its stream began
+		}
 		if streamErr != nil {
+			if b.systemRefused(k, params.Model, history, streamErr) {
+				// The records go into their replies, for this retry and from
+				// now on; the history then holds no system message, so the
+				// same refusal again is an ordinary failure.
+				history = recordsInReplies(history)
+				continue
+			}
 			fileRetries++
 			if err := b.selfHeal(ctx, k, history, streamErr, fileRetries, healBound); err != nil {
 				return "", err
@@ -284,6 +307,90 @@ func replaceDeadImage(messages []anthropic.BetaMessageParam, fileID string) bool
 		}
 	}
 	return replaced
+}
+
+// systemMessageModels are the models that take a role:"system" message in
+// the middle of messages, by exact ID (Anthropic's docs, "Mid-conversation
+// system messages", and the claude-api skill's prompt-caching.md, read
+// 2026-12-01): not Claude Sonnet 5, whose ID claude-sonnet-5 is a prefix of
+// claude-sonnet-5-5's, so the list is matched whole, never by prefix. The
+// docs and the SDK name no dated snapshot of any of them.
+var systemMessageModels = map[anthropic.Model]bool{
+	anthropic.ModelClaudeOpus5:     true,
+	anthropic.ModelClaudeOpus5_5:   true,
+	anthropic.ModelClaudeOpus4_8:   true,
+	anthropic.ModelClaudeFable5:    true,
+	anthropic.ModelClaudeFable5_1:  true,
+	anthropic.ModelClaudeFable5_2:  true,
+	anthropic.ModelClaudeMythos5:   true,
+	anthropic.ModelClaudeMythos5_1: true,
+	anthropic.ModelClaudeMythos5_2: true,
+	anthropic.ModelClaudeSonnet5_5: true,
+	anthropic.ModelClaudeHaiku5_5:  true,
+}
+
+// systemRoleRefusal is what the API's 400 says when a model takes no
+// role:"system" message (the claude-api skill's prompt-caching.md). The
+// error carries no code for it, so its message is matched.
+const systemRoleRefusal = "role 'system' is not supported"
+
+// recordsAsSystem reports whether a request to model shows the records of
+// frame lookups in role:"system" messages: model takes them, and the API
+// has not refused one of this bot's since the process started
+// (systemRefused).
+func (b *Bot) recordsAsSystem(model anthropic.Model) bool {
+	return systemMessageModels[model] && !b.recordsInReply.Load()
+}
+
+// systemRefused reports whether streamErr is the API's refusal of a
+// role:"system" message in a request of history, which holds one. The bot
+// then shows records in their replies (recordsInReply) for the rest of the
+// process, logged once, and the call retries once with the history in that
+// form (recordsInReplies). A refusal of a history with no system message is
+// not this, and fails as any error does.
+func (b *Bot) systemRefused(k convKey, model anthropic.Model, history []anthropic.BetaMessageParam, streamErr error) bool {
+	var apiErr *anthropic.Error
+	if !errors.As(streamErr, &apiErr) || apiErr.StatusCode != http.StatusBadRequest ||
+		!strings.Contains(apiErr.RawJSON(), systemRoleRefusal) ||
+		!slices.ContainsFunc(history, isSystemMessage) {
+		return false
+	}
+	if b.recordsInReply.CompareAndSwap(false, true) {
+		ErrorLogger.Printf("[%s] model %s refused a role:\"system\" message (chat %v): frame lookup records go in their replies until the bot restarts",
+			b.config.ID, model, k)
+	}
+	return true
+}
+
+// isSystemMessage reports whether m is a role:"system" message.
+func isSystemMessage(m anthropic.BetaMessageParam) bool { return m.OfSystem != nil }
+
+// recordsInReplies is messages with the record each role:"system" message
+// carries (buildContextMessages: a reply's record, right before it) put in
+// the reply that follows it instead, as a text block of its own after the
+// reply's text (lookupRecordBlock): round 2's rendering, which every model
+// takes. messages is left as it is; with no system message it is returned
+// as it is.
+func recordsInReplies(messages []anthropic.BetaMessageParam) []anthropic.BetaMessageParam {
+	if !slices.ContainsFunc(messages, isSystemMessage) {
+		return messages
+	}
+	out := make([]anthropic.BetaMessageParam, 0, len(messages))
+	entries := ""
+	for _, m := range messages {
+		if m.OfSystem != nil {
+			entries = recordEntries(*m.OfSystem)
+			continue
+		}
+		if entries != "" && m.OfAssistant != nil {
+			reply := *m.OfAssistant
+			reply.Content = append(slices.Clip(reply.Content), lookupRecordBlock(entries))
+			m = anthropic.BetaMessageParam{OfAssistant: &reply}
+		}
+		entries = ""
+		out = append(out, m)
+	}
+	return out
 }
 
 // buildMessageParams assembles one Messages request for a turn: model, system

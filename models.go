@@ -169,12 +169,16 @@ type Message struct {
 	// R-f, revised): that message may be the reply's.
 	PossiblyDelivered bool `gorm:"default:false"`
 	// LookupNote is, on the bot's reply, the record of the frames the call
-	// of the model that wrote it looked at (video Task 7 round 2,
-	// lookupRecord): refs, times and counts Go formatted, never the frames,
-	// a path or an error. Only the model is shown it, after the reply's text
-	// (contentBlocksForMessage); it never goes to a user. Its row's copy in
-	// memory carries it too (recordTurnReply), and it goes with its row,
-	// however the row goes. "" for none; NULL on rows stored before it was.
+	// of the model that wrote it looked at (video Task 7 rounds 2 and 3):
+	// its entries alone (lookupRecordSheet, lookupRecordFrame, joined by
+	// "; "), refs, times and counts Go formatted, never the frames, a path
+	// or an error. Only the model is shown it, wrapped where a request
+	// shows it: a role:"system" message right before the reply, or a block
+	// after the reply's text (appendReply, recordsInReplies); it never goes
+	// to a user. Its row's copy in memory carries it too (recordTurnReply),
+	// and it goes with its row, however the row goes; a row kept for its
+	// uploads loses it (keptRowBlank). "" for none; NULL on rows stored
+	// before it was.
 	LookupNote string `gorm:"type:text"`
 }
 

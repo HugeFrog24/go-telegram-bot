@@ -302,6 +302,11 @@ func serveAnthropicStub(t *testing.T, stub *anthropicStub) *anthropicStub {
 		stub.betas = append(stub.betas, r.Header.Get("anthropic-beta"))
 		stub.bodies = append(stub.bodies, body)
 		stub.mu.Unlock()
+		// Every request any test sends: its role:"system" messages each in
+		// their place (video Task 7 round 3, lookup_record_test.go).
+		for _, wrong := range systemPlacement(body) {
+			t.Errorf("request %d: a system message out of its place: %s", n, wrong)
+		}
 
 		w.Header().Set("Content-Type", "text/event-stream")
 		events := stub.streams[min(n, len(stub.streams)-1)]

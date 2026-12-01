@@ -558,14 +558,14 @@ func (b *Bot) keepForFileCleanup(ids []uint) bool {
 }
 
 // keptRowBlank is what a row kept for its uploads loses (keepForFileCleanup):
-// its images' labels and its media notes too. It keeps the uploads' ids
-// (image_file_ids) for the cleanup.
+// its images' labels, its media notes and its record of frame lookups too.
+// It keeps the uploads' ids (image_file_ids) for the cleanup.
 func keptRowBlank() map[string]any {
 	return map[string]any{
 		"text": "", "username": "", "user_id": 0, "user_role": "",
 		"sticker_file_id": "", "sticker_png_file": "", "sticker_emoji": "",
 		"telegram_message_id": 0, "telegram_message_ids": nil, "answers_telegram_id": 0, "stood_down_by": 0,
-		"image_labels": nil, "media_notes": nil,
+		"image_labels": nil, "media_notes": nil, "lookup_note": nil,
 	}
 }
 
@@ -574,7 +574,7 @@ func keptRowBlank() map[string]any {
 const keptRowNotBlank = `COALESCE(text, '') != '' OR COALESCE(username, '') != '' OR COALESCE(user_id, 0) != 0 OR COALESCE(user_role, '') != ''
 	OR COALESCE(sticker_file_id, '') != '' OR COALESCE(sticker_png_file, '') != '' OR COALESCE(sticker_emoji, '') != ''
 	OR COALESCE(telegram_message_id, 0) != 0 OR telegram_message_ids IS NOT NULL OR COALESCE(answers_telegram_id, 0) != 0
-	OR COALESCE(stood_down_by, 0) != 0 OR image_labels IS NOT NULL OR media_notes IS NOT NULL`
+	OR COALESCE(stood_down_by, 0) != 0 OR image_labels IS NOT NULL OR media_notes IS NOT NULL OR COALESCE(lookup_note, '') != ''`
 
 // oldKeptRowsChunk selects the IDs of chunkRows (its second argument) of
 // the rows blankOldKeptRows blanks, in order, after row ID its first: it
