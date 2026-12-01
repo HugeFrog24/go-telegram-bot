@@ -1,0 +1,346 @@
+package main
+
+import (
+	"cmp"
+	"slices"
+	"sync"
+	"time"
+)
+
+// L1 (H3, EXT-4): a conversation's memory is unloaded once it is idle, and
+// loaded again from the database on its next use (getOrCreateChatMemory),
+// so a bot's memory stays bounded however many users, chats and topics it
+// has, and nothing a conversation that comes back sees changes. A memory is
+// idle only while nothing of its conversation is in flight (busyKeysLocked):
+// no turn (its collected work with it), no waiting batch, no media turn
+// waiting, no text on its way, and no hold (hold): an update being handled,
+// an album being buffered or flushed, a deferred restart, a clear whose
+// rows are being deleted. What the memory holds that no row does, its
+// clears' cutoffs and marks, is kept apart while it is unloaded (keptClears)
+// and restored as it loads; everything else (stand-downs, answered marks,
+// stripped uploads, edits, the window) is in its rows, and a load reads it
+// as after a restart.
+const (
+	// memoryIdle is how long a memory goes unused before the minute sweep
+	// unloads it.
+	memoryIdle = 60 * time.Minute
+	// memoryCap is how many memories a bot keeps loaded at most: loading
+	// one more unloads the least recently used of those not in flight,
+	// down to memoryLowWater, so the pass runs once a thousand loads.
+	memoryCap      = 10000
+	memoryLowWater = 9000
+	// clearKeep is how long the clear state of an unloaded memory is kept
+	// after its newest clear, and a bot-wide cutoff after its clear: a row
+	// cutoff decides only for a row stored before its clear that has not
+	// joined, which every path re-reads or re-writes just before it places a
+	// message, so once the clear's delete is done it decides for moments; a
+	// mark of a clear (siblingCleared) only for an update still to come,
+	// which Telegram keeps 24 hours at most. One whose delete failed is kept
+	// for the process's life (clearFailed), as before eviction.
+	clearKeep = 24 * time.Hour
+	// memorySweepChunk is how many memories one hold of chatMemoriesMu sweeps at
+	// most (A1: a few milliseconds a hold at 10,000).
+	memorySweepChunk = 2000
+	// capRetryMargin is how many more memories a load must find loaded,
+	// after a cap pass that could not get down to the low water mark (most
+	// in flight), before it runs the pass again (M9); the next tidy tick
+	// lets the next load run it anyway (rearmCapPass).
+	capRetryMargin = 100
+)
+
+// hold marks conversation k in flight until the returned release runs: its
+// memory is not unloaded meanwhile, and counts as used when it is released
+// (released, read by the next sweep or cap pass: noteReleasesLocked).
+// Releasing twice is releasing once. holdsMu is a leaf, and hold and its
+// release take no other lock (M1): either may run under any lock.
+func (b *Bot) hold(k convKey) (release func()) {
+	b.holdsMu.Lock()
+	if b.holds == nil {
+		b.holds = make(map[convKey]int)
+	}
+	b.holds[k]++
+	b.holdsMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			now := b.monotonic()
+			b.holdsMu.Lock()
+			defer b.holdsMu.Unlock()
+			if b.holds[k]--; b.holds[k] <= 0 {
+				delete(b.holds, k)
+			}
+			if b.released == nil {
+				b.released = make(map[convKey]time.Duration)
+			}
+			b.released[k] = max(b.released[k], now)
+		})
+	}
+}
+
+// noteReleasesLocked notes each loaded memory whose hold was released
+// since it last ran as used when it was (hold), and forgets those times.
+// The caller holds chatMemoriesMu, for reading at least, and holdsMu.
+func (b *Bot) noteReleasesLocked() {
+	for k, at := range b.released {
+		mem := b.chatMemories[k]
+		for mem != nil {
+			used := mem.lastUsed.Load()
+			if int64(at) <= used || mem.lastUsed.CompareAndSwap(used, int64(at)) {
+				break
+			}
+		}
+	}
+	clear(b.released)
+}
+
+// busyKeysLocked is every conversation with anything in flight: a turn, a
+// media turn waiting, a batch, a text on its way, a hold; and it notes the
+// memories whose holds were released as used then (noteReleasesLocked). The
+// caller holds chatMemoriesMu; it takes turnsMu, then intakeBuffersMu, then
+// holdsMu, each released by defer.
+func (b *Bot) busyKeysLocked() map[convKey]bool {
+	busy := make(map[convKey]bool)
+	func() {
+		b.turnsMu.Lock()
+		defer b.turnsMu.Unlock()
+		for k := range b.turns {
+			busy[k] = true
+		}
+		for k := range b.mediaWaiters {
+			busy[k] = true
+		}
+		b.intakeBuffersMu.Lock()
+		defer b.intakeBuffersMu.Unlock()
+		for k := range b.intakeBuffers {
+			busy[k] = true
+		}
+		for k := range b.textsOnWay {
+			busy[k] = true
+		}
+	}()
+	b.holdsMu.Lock()
+	defer b.holdsMu.Unlock()
+	for k := range b.holds {
+		busy[k] = true
+	}
+	b.noteReleasesLocked()
+	return busy
+}
+
+// memoryLimits is the bot's idle time and cap (fields so tests can shrink
+// them), or the production values.
+func (b *Bot) memoryLimits() (idle time.Duration, capacity, lowWater int) {
+	idle, capacity, lowWater = b.memoryIdle, b.memoryCap, b.memoryLowWater
+	if idle <= 0 {
+		idle = memoryIdle
+	}
+	if capacity <= 0 {
+		capacity, lowWater = memoryCap, memoryLowWater
+	}
+	if lowWater <= 0 || lowWater > capacity {
+		lowWater = capacity
+	}
+	return idle, capacity, lowWater
+}
+
+// evictableLocked reports whether mem, conversation k's, not in flight,
+// may be unloaded: not one whose clear's delete failed (clearFailed), nor
+// one that owes a write (its debt, M2). The caller holds chatMemoriesMu.
+func (b *Bot) evictableLocked(k convKey, mem *ChatMemory) bool {
+	return !mem.clearFailed && !b.owesLocked(k)
+}
+
+// unloadLocked unloads conversation k's memory, keeping its clear state
+// apart while it still decides anything (keptClears). The caller holds
+// chatMemoriesMu, and checked k is not in flight.
+func (b *Bot) unloadLocked(k convKey, mem *ChatMemory, now time.Duration) {
+	if clears := clearsOf(mem); clears != nil && (clears.failed || now-clears.at < clearKeep) {
+		if b.keptClears == nil {
+			b.keptClears = make(map[convKey]*convClears)
+		}
+		b.keptClears[k] = clears
+	}
+	delete(b.chatMemories, k)
+}
+
+// evictOverCapLocked unloads, once more than the cap of memories are
+// loaded, those not in flight, the least recently used first, down to the
+// low water mark; never fresh, the memory being loaded. After a pass that
+// could not get there (most in flight), the next runs only once
+// capRetryMargin more are loaded, or after the tidy tick (M9); a pass logs
+// when it unloaded something, or once a minute. The caller holds
+// chatMemoriesMu.
+func (b *Bot) evictOverCapLocked(fresh convKey) {
+	_, capacity, lowWater := b.memoryLimits()
+	if n := len(b.chatMemories); n <= capacity || (b.capStuckAt > 0 && n < b.capStuckAt+capRetryMargin) {
+		return // under the cap, or still close to where the last pass got stuck (M9)
+	}
+	busy := b.busyKeysLocked()
+	type candidate struct {
+		k    convKey
+		used int64
+	}
+	candidates := make([]candidate, 0, len(b.chatMemories))
+	for k, mem := range b.chatMemories {
+		if k != fresh && !busy[k] && b.evictableLocked(k, mem) {
+			candidates = append(candidates, candidate{k, mem.lastUsed.Load()})
+		}
+	}
+	slices.SortFunc(candidates, func(a, c candidate) int { return cmp.Compare(a.used, c.used) })
+	now := b.monotonic()
+	unloaded := 0
+	for _, c := range candidates {
+		if len(b.chatMemories) <= lowWater {
+			break
+		}
+		b.unloadLocked(c.k, b.chatMemories[c.k], now)
+		unloaded++
+	}
+	b.capStuckAt = 0
+	if len(b.chatMemories) > lowWater {
+		b.capStuckAt = len(b.chatMemories)
+	}
+	if unloaded > 0 || now >= b.capLogDue {
+		b.capLogDue = now + time.Minute
+		InfoLogger.Printf("[%s] %d conversation memories unloaded, the least recently used: %d are loaded (cap %d)",
+			b.config.ID, unloaded, len(b.chatMemories), capacity)
+	}
+}
+
+// rearmCapPass lets the next load over the cap run the cap pass again,
+// however few memories were loaded since one got stuck (M9): the tidy tick.
+func (b *Bot) rearmCapPass() {
+	b.chatMemoriesMu.Lock()
+	defer b.chatMemoriesMu.Unlock()
+	b.capStuckAt = 0
+}
+
+// sweepIdleMemories unloads every memory not in flight that went unused
+// for the idle time, memorySweepChunk memories a hold of chatMemoriesMu, the
+// conversations in flight read again each hold (A1). It returns how many it
+// unloaded. Its locks are released by defer: a panic leaves none held
+// (blind r4 #7).
+func (b *Bot) sweepIdleMemories() int {
+	idle, _, _ := b.memoryLimits()
+	keys := func() []convKey {
+		b.chatMemoriesMu.RLock()
+		defer b.chatMemoriesMu.RUnlock()
+		keys := make([]convKey, 0, len(b.chatMemories))
+		for k := range b.chatMemories {
+			keys = append(keys, k)
+		}
+		b.holdsMu.Lock()
+		defer b.holdsMu.Unlock()
+		b.noteReleasesLocked() // the release times of every minute go, whatever is loaded
+		return keys
+	}()
+	unloaded := 0
+	for chunk := range slices.Chunk(keys, memorySweepChunk) {
+		unloaded += b.sweepIdleChunk(chunk, idle)
+	}
+	if unloaded > 0 {
+		InfoLogger.Printf("[%s] %d idle conversation memories unloaded", b.config.ID, unloaded)
+	}
+	return unloaded
+}
+
+// sweepIdleChunk is sweepIdleMemories for the memories of keys, in one hold
+// of chatMemoriesMu.
+func (b *Bot) sweepIdleChunk(keys []convKey, idle time.Duration) int {
+	b.chatMemoriesMu.Lock()
+	defer b.chatMemoriesMu.Unlock()
+	busy := b.busyKeysLocked()
+	now := b.monotonic()
+	unloaded := 0
+	for _, k := range keys {
+		mem := b.chatMemories[k]
+		if mem == nil || busy[k] || !b.evictableLocked(k, mem) || now-time.Duration(mem.lastUsed.Load()) < idle {
+			continue
+		}
+		b.unloadLocked(k, mem, now)
+		unloaded++
+	}
+	return unloaded
+}
+
+// convClears is what a memory holds of its clears, apart from it while it
+// is unloaded (keptClears): the row cutoffs of the clear that created it and
+// of the clears sent in it, its senders' own clears' cutoffs, and the marks
+// of its clears (siblingCleared); when the newest of them was taken, and
+// whether one's delete failed.
+type convClears struct {
+	clearedThrough    uint
+	sentClear         clearReach
+	userCutoffs       map[int64]clearReach
+	clearedBefore     clearMarks
+	userClearedBefore map[int64]clearMarks
+	at                time.Duration
+	failed            bool
+}
+
+// clearsOf is mem's clear state, nil when it holds none.
+func clearsOf(mem *ChatMemory) *convClears {
+	if mem.clearedThrough == 0 && mem.sentClear == (clearReach{}) && len(mem.userCutoffs) == 0 &&
+		mem.clearedBefore == (clearMarks{}) && len(mem.userClearedBefore) == 0 {
+		return nil
+	}
+	return &convClears{clearedThrough: mem.clearedThrough, sentClear: mem.sentClear, userCutoffs: mem.userCutoffs,
+		clearedBefore: mem.clearedBefore, userClearedBefore: mem.userClearedBefore, at: mem.clearedAt, failed: mem.clearFailed}
+}
+
+// restore puts c back on mem, a memory being loaded.
+func (c *convClears) restore(mem *ChatMemory) {
+	mem.clearedThrough, mem.sentClear, mem.userCutoffs = c.clearedThrough, c.sentClear, c.userCutoffs
+	mem.clearedBefore, mem.userClearedBefore = c.clearedBefore, c.userClearedBefore
+	mem.clearedAt, mem.clearFailed = c.at, c.failed
+}
+
+// keptClearsLocked is conversation k's clear state kept while its memory is
+// unloaded, if it still decides anything at now; an expired one is dropped.
+// The caller holds chatMemoriesMu for writing.
+func (b *Bot) keptClearsLocked(k convKey, now time.Duration) *convClears {
+	c := b.keptClears[k]
+	if c != nil && !c.failed && now-c.at >= clearKeep {
+		delete(b.keptClears, k)
+		return nil
+	}
+	return c
+}
+
+// heldCutoff is a bot-wide cutoff of an admin's clear of a user's messages
+// (allChatsCutoffs, chatCutoffs) or of their whole private chat
+// (chatClears): the clear's cutoff, when it was taken, and whether its
+// delete failed (never expired then).
+type heldCutoff struct {
+	cutoff uint
+	at     time.Duration
+	failed bool
+}
+
+// sweepClears drops the clear state kept apart for unloaded memories, and
+// the bot-wide cutoffs, that decide nothing any more: older than clearKeep,
+// their deletes done.
+func (b *Bot) sweepClears() {
+	b.chatMemoriesMu.Lock()
+	defer b.chatMemoriesMu.Unlock()
+	now := b.monotonic()
+	for k := range b.keptClears {
+		b.keptClearsLocked(k, now)
+	}
+	expired := func(c heldCutoff) bool { return !c.failed && now-c.at >= clearKeep }
+	for u, c := range b.allChatsCutoffs {
+		if expired(c) {
+			delete(b.allChatsCutoffs, u)
+		}
+	}
+	for cu, c := range b.chatCutoffs {
+		if expired(c) {
+			delete(b.chatCutoffs, cu)
+		}
+	}
+	for whole, c := range b.chatClears {
+		if expired(c) {
+			delete(b.chatClears, whole)
+		}
+	}
+}

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -637,7 +638,7 @@ func TestStatusLine_BusinessDisabledConnectionShowsNothing(t *testing.T) { //NOS
 
 func TestStatusLine_BusinessLookupFailureShowsNothing(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	rec := newStatusRecorder()
-	rec.connErr = errors.New("Bad Request: business connection not found")
+	rec.connErr = fmt.Errorf("%w, %s", bot.ErrorBadRequest, "Bad Request: business connection not found")
 	assertBusinessShowsNothing(t, rec)
 }
 
@@ -662,7 +663,9 @@ func TestBusinessNotesAllowed_CachesSuccessForTTL(t *testing.T) { //NOSONAR go:S
 	assert.False(t, b.businessNotesAllowed(ctx, "biz-2"))
 	assert.Equal(t, 3, rec.count(), "a successful lookup that denies notes is cached too")
 
-	rec.set(func(r *statusRecorder) { r.connErr = errors.New("Bad Request: business connection not found") })
+	rec.set(func(r *statusRecorder) {
+		r.connErr = fmt.Errorf("%w, %s", bot.ErrorBadRequest, "Bad Request: business connection not found")
+	})
 	assert.False(t, b.businessNotesAllowed(ctx, "biz-3"))
 	assert.False(t, b.businessNotesAllowed(ctx, "biz-3"))
 	assert.Equal(t, 5, rec.count(), "a failed lookup is not cached")

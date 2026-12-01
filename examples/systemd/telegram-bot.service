@@ -5,12 +5,42 @@ Description=Telegram Bot Service
 After=network.target
 
 [Service]
-# The user that runs the bot
-User=tibik
-# The directory where the bot is located
-WorkingDirectory=/home/tibik/go-telegram-bot
+# The user that runs the bot: a dedicated service user, not a human account,
+# as the ffmpeg runs' task cap counts every process of the user.
+# Create it once, with a group of its own and no home directory:
+#   sudo useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin telegram-bot
+# The bot's directory, its config directory and its binary, root's (each
+# install names the file it makes, with -T, so it never writes through a
+# link in its place):
+#   sudo install -d -m 0755 /opt/go-telegram-bot /opt/go-telegram-bot/config
+#   sudo install -T -m 0755 -o root -g root telegram-bot /opt/go-telegram-bot/telegram-bot
+# Its data directory (the database and the stored videos), its alone:
+#   sudo mkdir -p /opt/go-telegram-bot/data
+#   sudo chown telegram-bot:telegram-bot /opt/go-telegram-bot/data
+#   sudo chmod 0700 /opt/go-telegram-bot/data
+# Each bot's config file, which holds its tokens: root's, readable by the
+# service's group alone, installed from the clone's config/ (here
+# mybot.json; the template, default.json, is not needed):
+#   sudo install -T -m 0640 -o root -g telegram-bot config/mybot.json /opt/go-telegram-bot/config/mybot.json
+# Then delete the clone's copy, or make it yours alone:
+# rm config/mybot.json, or chmod 0600 config/mybot.json
+# The binary, /opt/go-telegram-bot, config/ and the config files stay
+# root's, so the bot can neither replace what it runs nor change its config.
+# An install made with the earlier steps (the user's home in the bot's
+# directory, config/ the user's) needs the README's "Upgrading a systemd
+# install" first, if you trust it. One whose bot may have been compromised,
+# or you can't tell, is reinstalled instead, with a new user and directory
+# (the README's "Reinstalling a systemd install after a suspected
+# compromise").
+User=telegram-bot
+Group=telegram-bot
+# The directory where the bot is located. systemd sets HOME to the user's
+# home, /nonexistent: nothing the bot runs needs one (the Anthropic SDK looks
+# there for a profile when a config has no anthropic_api_key, and finds
+# none).
+WorkingDirectory=/opt/go-telegram-bot
 # The command to start the bot
-ExecStart=/home/tibik/go-telegram-bot/telegram-bot
+ExecStart=/opt/go-telegram-bot/telegram-bot
 # Restart if crashed
 Restart=always
 # Delay between restarts to avoid resource exhaustion
@@ -21,6 +51,186 @@ StandardOutput=journal
 StandardError=journal
 # Identifier for journalctl filtering
 SyslogIdentifier=telegram-bot
+
+# A /tmp of the service's own, emptied when it stops: the video jobs'
+# downloads live there only while a job runs, and none outlives the service.
+# Required with video on. (It gives the service a /var/tmp of its own too,
+# where SQLite keeps its temp files.)
+PrivateTmp=yes
+# The bot and its processes never gain privileges (setuid, file capabilities).
+NoNewPrivileges=yes
+# Tasks (threads and processes) of the service: 64 for the bot, plus
+# 4 x toolThreadHeadroom (56 in sandbox_linux.go: what each of up to 4
+# concurrent ffmpeg runs may add), plus 64 spare: 352, rounded up to a
+# multiple of 64.
+TasksMax=384
+# No core dumps: the bot's would hold its tokens and chats, a crashed ffmpeg
+# run's a customer's video.
+LimitCORE=0
+# Every file and directory the bot makes (its database and its log, the
+# stored videos) is its user's alone.
+UMask=0077
+# The whole file system is read-only for the service, but for the data
+# directory below and the private /tmp and /var/tmp above. The config files
+# are read-only too, as Docker's :ro mount makes them: a /set_model cannot
+# save the new model (the bot's reply says the save failed), and a restart
+# runs the model the file names.
+# A TMPDIR of the bot's (outside its own directories), or a data/videos
+# that links outside data/, is read-only as well: add it to ReadWritePaths.
+ProtectSystem=strict
+ReadWritePaths=/opt/go-telegram-bot/data
+# Opt-in, for a /set_model that saves across restarts: use the commented
+# ReadWritePaths line below in place of the one above, and make the bot's
+# file writable by the service's group, with a find that follows no link:
+#   sudo find /opt/go-telegram-bot/config -maxdepth 1 -type f -links 1 -name mybot.json -exec chmod 0660 {} +
+# The file stays root's, and config/ itself needs no write: /set_model
+# rewrites the file in place. The trade-off: a compromised bot could then
+# make lasting changes to its own config, video.allow_unsandboxed among
+# them.
+#ReadWritePaths=/opt/go-telegram-bot/data /opt/go-telegram-bot/config
+# /run read-only, /run/lock (mode 1777, shared by every service) with it:
+# neither the bot nor ffmpeg writes there. ProtectSystem=strict alone
+# should do this, but with this unit's other options systemd 255 left /run
+# and /run/lock writable in the test container (Ubuntu 24.04's systemd;
+# bare metal was not tested), so it is said here. Connecting to a socket in
+# /run still works on the read-only mount.
+ReadOnlyPaths=/run
+# No access to home directories (/home, /root, /run/user): the bot needs
+# none. A bot installed under a home directory needs ProtectHome=read-only.
+ProtectHome=yes
+# Other users' processes are hidden in /proc: the service sees its own
+# user's alone. The ffmpeg runs' task cap counts that user's tasks only, and
+# finds by trying what /proc does not show; the self-test passes under it.
+ProtectProc=invisible
+# A /dev of the service's own, with the pseudo-devices only (null, zero,
+# full, random, urandom, tty, and ptmx with the host's /dev/pts): neither
+# the bot nor ffmpeg uses any other device.
+PrivateDevices=yes
+# PrivateDevices also binds in the host's /dev/shm, /dev/mqueue and
+# /dev/hugepages: neither the bot nor ffmpeg uses them, so they are hidden
+# (the gate passes without them). Hiding /dev/mqueue does not stop mq_open,
+# which makes a POSIX message queue by a system call: PrivateIPC below
+# keeps those off the host's.
+InaccessiblePaths=-/dev/shm -/dev/mqueue -/dev/hugepages
+# An IPC namespace of the service's own: the service cannot attach the
+# host's System V objects (one of mode 0666 included), and a POSIX message
+# queue it makes is not in the host's /dev/mqueue (tested). Neither the bot
+# nor ffmpeg uses System V or POSIX IPC.
+PrivateIPC=yes
+# The System V and POSIX IPC objects of the service's user go when it stops.
+RemoveIPC=yes
+# No setuid or setgid file can be made.
+RestrictSUIDSGID=yes
+# No namespace can be made or joined: the bot never makes one, and its
+# ffmpeg sandbox refuses them already.
+RestrictNamespaces=yes
+# The execution domain (personality) is fixed: nothing changes it.
+LockPersonality=yes
+# /proc/sys and the kernel's other tunables in /proc are read-only: nothing
+# writes them (the one write the bot makes in /proc, oom_score_adj for its
+# ffmpeg runs, is its own process's). /sys should be read-only too, but
+# systemd leaves it writable (tested on 255, Ubuntu 24.04's): its files are
+# root's, and the bot is a plain user with no capability.
+ProtectKernelTunables=yes
+# No kernel module loading, no kernel log, no cgroup change, no clock or
+# hostname change: the bot and ffmpeg need none.
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+# No realtime scheduling: neither the bot nor ffmpeg asks for it.
+RestrictRealtime=yes
+# The host's native system call ABI only (no 32-bit calls on a 64-bit host).
+SystemCallArchitectures=native
+# No capability, ever: the bot runs as a plain user and needs none.
+CapabilityBoundingSet=
+# The socket families socket() may make: AF_INET and AF_INET6, for the APIs
+# and DNS. This line filters socket() alone, not a socket made another way
+# (by socketpair(), or by io_uring's socket request), which the
+# SystemCallFilter= below refuses. Both hold on amd64 and arm64, where
+# socket() and socketpair() are system calls of their own; on 32-bit x86,
+# s390x, ppc64/ppc64le and mips, socketcall() makes sockets too, and
+# neither line stops it. Go's own resolver reads the hosts file and asks
+# DNS itself, with neither AF_UNIX nor AF_NETLINK, but Go hands a lookup to
+# glibc in some cases: a hosts line in /etc/nsswitch.conf with resolve,
+# mymachines or another module Go cannot read (the line Ubuntu 24.04
+# writes with libnss-resolve and libnss-mymachines installed has both); a
+# .local name, or any name once /etc/mdns.allow exists, under mdns;
+# localhost under myhostname; criteria other than the default on files or
+# dns; an option Go does not know in resolv.conf; LOCALDOMAIN, RES_OPTIONS,
+# HOSTALIASES or GODEBUG=netdns=cgo set. glibc's modules would then reach
+# their daemons over AF_UNIX, which this line leaves out. Without it the
+# hosts file and DNS give the same answers, each lookup within a few
+# milliseconds (a resolve line goes on to dns, through systemd-resolved's
+# stub or not), and nscd only goes unused, with the same answers, so it
+# needs no AF_UNIX.
+# These do (tested under this unit, with Ubuntu 24.04's modules and daemons
+# running):
+#  - a .local name under mdns (avahi), and so a proxy (HTTPS_PROXY) or an
+#    API host given by a .local name: it stops resolving;
+#  - a machine's name under mymachines (systemd-machined, over D-Bus): it
+#    stops resolving.
+# For them, use the commented line below in place of the one after it.
+# The cost: through AF_UNIX a compromised bot can connect to any local
+# socket its user may, on the read-only /run as well: the system D-Bus
+# (where it can read another unit's Environment=, for one), journald's
+# sockets, systemd's notify socket, those daemons' sockets, and any
+# abstract socket in the host's network namespace (tested). The bot's own
+# logs reach the journal either way: its stdout and stderr are handed to
+# it, not made with socket().
+# No AF_NETLINK either way: when Go hands a lookup to glibc, glibc's
+# netlink query is refused and the lookup goes on without it (tested under
+# this unit in each case above but another module and criteria on dns; a
+# lookup with one answer made no such query).
+#RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictAddressFamilies=AF_INET AF_INET6
+# No io_uring, and no socketpair(): either makes a socket past the line
+# above (io_uring's socket request, of any family: in a test, an AF_UNIX
+# one reached the system D-Bus; socketpair(), an AF_UNIX pair that can send
+# datagrams to journald's sockets in any program's name, though journald
+# keeps the trusted _SYSTEMD_UNIT field). Neither the bot nor ffmpeg makes
+# either call (tested with this line: the gate, the journal, a probe and a
+# render). This narrow deny list is not the general system call filter left
+# out below: it refuses these four calls alone, with EPERM, and the bot's
+# own seccomp filter and its self-test work under it (tested).
+SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register socketpair
+SystemCallErrorNumber=EPERM
+# No traffic to or from a link-local address (169.254.0.0/16, a cloud's
+# metadata service at 169.254.169.254 among them, and fe80::/64) or a
+# multicast one: the bot needs neither. Loopback, systemd-resolved's stub
+# at 127.0.0.53 with it, and every other address stay open. Tested: a TCP
+# connection to the metadata address or another link-local one, IPv4 or
+# IPv6, hangs until it times out (its packets are dropped), and a datagram
+# to the metadata address, or to a multicast group (IPv4 or IPv6), fails
+# at once (EPERM); 127.0.0.1, 127.0.0.53 and an ordinary address connect;
+# the gate passes. A resolv.conf that names a link-local DNS server itself
+# (Google Cloud's 169.254.169.254, on a host without systemd-resolved)
+# leaves the bot unable to look up any name (tested). There, point
+# resolv.conf at a local resolver instead, such as systemd-resolved's stub
+# (which asks that server in turn), so that this line stays whole. Taking
+# link-local off this line works too, but opens the metadata server to the
+# bot, and with it, on Google Cloud, the access tokens of the instance's
+# service account. A link-local IPv6 server (nameserver fe80::...%eth0) is
+# the same case, and the interface's name in it needs netlink, which the
+# bot cannot open: even with link-local off, it needs the interface's
+# number in its place (%2), or the stub. (The Docker deployment has no such
+# filter.) It needs systemd 235 or later, a kernel with cgroup BPF, and the
+# unified cgroup hierarchy (cgroup v2, or systemd's hybrid mode). Without
+# them systemd logs "unit configures an IP firewall, but ..." and starts
+# the bot without the filter; a systemd before 235 ignores the line with a
+# warning.
+IPAddressDeny=link-local multicast
+# Not set: a general SystemCallFilter= allow list (it risks the self-test
+# of the bot's own seccomp and Landlock; the deny list above is not one),
+# ProcSubset=pid (Go, ffmpeg may read more of /proc).
+# Optional: a memory limit for the service (the bot and its ffmpeg runs).
+# Measured: each ffprobe or ffmpeg run peaks at 48-124 MiB resident, about
+# 250 MiB at worst with the two video job slots busy; the bot's own Go heap
+# grows by about 40 MiB a video job, 80 MiB with both; a /tmp on tmpfs
+# counts as well. ffmpeg is the OOM killer's first pick, but a limit too
+# low still fails videos, so leave headroom:
+# MemoryMax=768M
 
 [Install]
 # The bot will start automatically at system boot

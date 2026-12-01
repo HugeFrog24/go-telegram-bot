@@ -94,12 +94,12 @@ func TestStopTurn_RequiresMatchingDraft(t *testing.T) { //NOSONAR go:S100 -- und
 	b, _ := setupBotForTest(t, 123)
 	turn, ctx, _ := b.beginTextTurn(textReq(5), 5)
 
-	assert.False(t, b.stopTurn(5, 1), "no draft shown yet: nothing to stop")
-	b.setTurnDraft(turn, "42")
-	assert.False(t, b.stopTurn(5, 41), "a stale draft id is ignored")
+	assert.False(t, b.stopTurn(chatKey(5), 1), "no draft shown yet: nothing to stop")
+	b.setTurnDraft(turn, "42", nil)
+	assert.False(t, b.stopTurn(chatKey(5), 41), "a stale draft id is ignored")
 	assert.NoError(t, ctx.Err())
 
-	assert.True(t, b.stopTurn(5, 42))
+	assert.True(t, b.stopTurn(chatKey(5), 42))
 	assert.ErrorIs(t, ctx.Err(), context.Canceled)
 	assert.Equal(t, cancelStop, b.turnReason(turn))
 	b.finishTurn(turn)
@@ -109,24 +109,37 @@ func TestFinishTurn_StopKeepsCollectedFlush(t *testing.T) { //NOSONAR go:S100 --
 	b, _ := setupBotForTest(t, 123)
 	turn, _, _ := b.beginTextTurn(textReq(6), 5)
 	b.markCommitted(turn)
-	b.setTurnDraft(turn, turn.draftIDString())
+	b.setTurnDraft(turn, turn.draftIDString(), nil)
 	_, _, ok := b.beginTextTurn(textReq(6), 7)
 	require.False(t, ok)
 
-	require.True(t, b.stopTurn(6, int(turn.seq)))
+	require.True(t, b.stopTurn(chatKey(6), int(turn.seq)))
 
 	assert.NotNil(t, b.finishTurn(turn), "a message sent before the Stop tap still deserves an answer")
 }
 
-func TestDiscardRerun_DropsCollectedFlush(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+// dropRerun drops the flush collected behind the chat's running turn, for a
+// test about the turn alone.
+func dropRerun(b *Bot, chatID int64) {
+	b.turnsMu.Lock()
+	defer b.turnsMu.Unlock()
+	if running, exists := b.turns[chatKey(chatID)]; exists {
+		running.rerun, running.rerunWant = nil, 0
+	}
+}
+
+func TestBeginClear_StopsTheTurnAndDropsItsRerun(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _ := setupBotForTest(t, 123)
-	turn, _, _ := b.beginTextTurn(textReq(8), 5)
+	turn, ctx, _ := b.beginTextTurn(textReq(8), 5)
 	b.markCommitted(turn)
 	_, _, ok := b.beginTextTurn(textReq(8), 7)
 	require.False(t, ok)
 
-	b.discardRerun(8)
+	_, err := b.beginClear(chatKey(8))
+	require.NoError(t, err)
 
+	assert.ErrorIs(t, ctx.Err(), context.Canceled, "the turn stops, committed or not")
+	assert.True(t, b.clearedTurn(turn))
 	assert.Nil(t, b.finishTurn(turn), "/clear must not let the collected flush rerun on an empty chat")
 }
 
@@ -188,28 +201,89 @@ func TestBeginTurn_WaitsForRunningTurn(t *testing.T) { //NOSONAR go:S100 -- unde
 	}
 }
 
-func TestBeginTurn_CancelledParentStillWaits(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+// H2: a media turn whose parent context ended gives up its wait for the
+// chat at once, rather than waiting for the running turn: it never
+// registers over that turn, and leaves no waiter behind.
+func TestBeginTurn_CancelledParentGivesUpWithoutRegistering(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _ := setupBotForTest(t, 123)
 	running, _, _ := b.beginTextTurn(textReq(13), 5)
 	parent, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	acquired := make(chan struct{})
+	gaveUp := make(chan *chatTurn, 1)
 	go func() {
 		turn, _ := b.beginTurn(parent, 13)
-		b.finishTurn(turn)
-		close(acquired)
+		gaveUp <- turn
 	}()
 
 	select {
-	case <-acquired:
-		t.Fatal("a cancelled parent must not register over the running turn")
-	case <-time.After(50 * time.Millisecond):
-	}
-	b.finishTurn(running)
-	select {
-	case <-acquired:
+	case turn := <-gaveUp:
+		assert.Nil(t, turn, "it owns no turn")
 	case <-time.After(time.Second):
-		t.Fatal("never acquired after the running turn finished")
+		t.Fatal("a cancelled parent must not wait for the running turn")
 	}
+	b.turnsMu.Lock()
+	assert.Same(t, running, b.turns[chatKey(13)], "the running turn keeps the chat")
+	assert.Empty(t, b.mediaWaiters[chatKey(13)], "no waiter is left")
+	b.turnsMu.Unlock()
+	b.finishTurn(running)
+}
+
+// beginTurn takes the chat for a committed turn the way a media turn does
+// (beginMediaTurn): someone else's media turn, for tests.
+func (b *Bot) beginTurn(parent context.Context, chatID int64) (*chatTurn, context.Context) {
+	return b.beginTurnIn(parent, chatKey(chatID))
+}
+
+// beginTurnIn is beginTurn in conversation k.
+func (b *Bot) beginTurnIn(parent context.Context, k convKey) (*chatTurn, context.Context) {
+	to := replyTarget{chatID: k.chatID, businessConnectionID: k.businessConnectionID, threadID: k.threadID, forum: k.threadID != 0}
+	m, _ := b.beginMediaTurn(parent, to, 0, Message{})
+	return m.turn, m.ctx
+}
+
+// forumTopic is topic thread's conversation in the test forum.
+func forumTopic(thread int) convKey { return convKey{chatID: forumChat, threadID: thread} }
+
+// beginTextTurn is beginTextTurnLocked taking the lock, for tests that pick
+// the flush's want themselves.
+func (b *Bot) beginTextTurn(req turnRequest, wantSeq uint64) (*chatTurn, context.Context, bool) {
+	chatMemory := b.getOrCreateChatMemory(req.conv())
+	b.turnsMu.Lock()
+	defer b.turnsMu.Unlock()
+	return b.beginTextTurnLocked(req, wantSeq, chatMemory)
+}
+
+// A turn restarted (here by an edit) whose model call finishes anyway before
+// it notices is abandoned all the same: nothing of it is sent or filed, and
+// its rerun answers.
+func TestRunTurn_ARestartedTurnWhoseCallFinishedFirstIsAbandoned(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	stub := newAnthropicStub(t, candleFarmStream())
+	b, tg := setupBotForTest(t, 123)
+	useAnthropicStub(b, stub)
+	sent := recordSends(tg)
+	const chatID = int64(-100800) // a group: segments, no draft
+	first := storeUserText(t, b, chatID, "hi")
+	turn, turnCtx, ok := b.beginTextTurn(textReq(chatID), first.Seq)
+	require.True(t, ok)
+	called, release := make(chan struct{}), make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.runTurn(turn, turnCtx, textReq(chatID), func(context.Context, replyOutput) (string, error) {
+			close(called)
+			<-release // the stream ends just as the restart lands
+			return "a reply to the old wording", nil
+		})
+	}()
+	<-called
+
+	require.True(t, b.restartForEdit(textReq(chatID), first.Seq))
+	close(release)
+	<-done
+	waitIdle(t, b, chatID)
+
+	assert.NotContains(t, memoryTexts(b, chatID), "a reply to the old wording", "nothing of it is filed")
+	assert.Len(t, stub.requestBetas(), 1, "its rerun asked the model")
+	assert.Equal(t, []string{"Open the Farm tab."}, sentTexts(sent), "and only the rerun's answer is sent")
 }

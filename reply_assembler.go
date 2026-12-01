@@ -26,6 +26,10 @@ type replySinks struct {
 	onSegment  func(string) error // an answer text block is final
 	onProgress func(string)       // the answer so far, for in-place redraws
 	onNote     func(string)       // a progress note; nil turns notes off for the turn
+	// onLookups gets the call's record of its frame lookups as the call
+	// ends, "" for none (getAnthropicResponse): for the turn's reply's row
+	// (lookupSink), never for a user.
+	onLookups func(string)
 }
 
 // replyAssembler decides, block by block, what in the model's stream is answer

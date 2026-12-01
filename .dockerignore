@@ -1,77 +1,20 @@
-# Git files
-.git
-.gitignore
-.gitattributes
+# The build context is an allowlist: everything is left out, then only what
+# the image is built from is let back in. The builder stage copies the
+# context whole (COPY . .), so a build run from a deploy directory must
+# never send what lies there: the database (data/bot.db and its -wal and
+# -shm files), the stored videos (data/videos/), the bots' configs and their
+# tokens (config/*.json), logs, notes or anything else (blind Task 8a #1).
+# config/ stays out whole, the template default.json too: the image ships
+# no config (see the Dockerfile).
+*
 
-# Documentation
-README.md
-*.md
+# The Go sources, the module files, and the self-test GIF that sandbox.go
+# embeds. These patterns match the top directory only: a Go file in a
+# subdirectory (a package of its own) must be let in here too.
+!*.go
+!go.mod
+!go.sum
+!selftest.gif
 
-# Docker files
-Dockerfile
-docker-compose.yml
-.dockerignore
-
-# Environment files
-.env
-.env.*
-
-# Log files
-*.log
-logs/
-
-# Database files
-*.db
-*.sqlite
-*.sqlite3
-bot.db
-
-# Config files (except default template)
-config/*
-!config/default.json
-
-# Test files
+# Tests stay out of the image.
 *_test.go
-test/
-tests/
-
-# Build artifacts
-telegram-bot
-*.exe
-*.dll
-*.so
-*.dylib
-
-# IDE files
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
-
-# OS files
-.DS_Store
-Thumbs.db
-
-# Go specific
-vendor/
-*.mod.backup
-*.sum.backup
-
-# Temporary files
-tmp/
-temp/
-*.tmp
-
-# Coverage files
-*.out
-coverage.html
-
-# CI/CD files
-.github/
-.gitlab-ci.yml
-.travis.yml
-
-# Examples and documentation
-examples/
-docs/

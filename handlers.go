@@ -1,133 +1,382 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
+	"unicode/utf16"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 	"golang.org/x/sync/errgroup"
+	"gorm.io/gorm"
 )
 
+// handleVoiceMessage answers a voice note as its own committed turn.
 func (b *Bot) handleVoiceMessage(ctx context.Context, message *models.Message, userMsg Message, to replyTarget, userID int64, username, firstName, lastName string, isPremium bool, languageCode string, messageTime int) {
+	if b.connectionDropped(to, "voice note") {
+		return
+	}
 	if b.config.ElevenLabsAPIKey == "" {
-		if err := b.sendResponse(ctx, to, "I don't understand voice messages."); err != nil {
-			ErrorLogger.Printf("Error sending voice-unsupported message: %v", err)
-		}
+		b.refuseVoice(ctx, to, "I don't understand voice messages.")
 		return
 	}
 
-	if !b.hasScope(userID, ScopeTTSUse) {
-		if err := b.sendResponse(ctx, to, "You don't have permission to use voice features."); err != nil {
-			ErrorLogger.Printf("Error sending permission denied message: %v", err)
-		}
+	if !b.hasScopeIn(to, userID, ScopeTTSUse) { // in a Business chat, an ordinary user's (T8)
+		b.refuseVoice(ctx, to, "You don't have permission to use voice features.")
 		return
 	}
 
-	// Voice is a committed turn: it waits for any running turn and is never
+	// The note is checked as a media item is (mediaItemLive), before its
+	// audio is downloaded and again once it is, before any of it goes to
+	// ElevenLabs (transcribeVoice's live): one a clear covers, or a deletion
+	// took, by then is not sent there. One taken while ElevenLabs
+	// transcribes it was sent, and is not recalled; the check once its
+	// transcript is back drops that.
+	if err := b.mediaItemLive(userMsg, message.ID, beforeFetch); err != nil {
+		InfoLogger.Printf("[%s] voice note %d in chat %v not transcribed: %v", b.config.ID, userMsg.ID, to.conv(), err)
+		return
+	}
+	// The note is transcribed before it asks for the chat (prepare first), so
+	// text sent meanwhile is answered first, by a turn of its own. A disable
+	// of its connection meanwhile cancels the transcription, so its audio
+	// never goes to ElevenLabs after it (S13).
+	transcribeCtx, transcribed := b.connectionWork(ctx, to.businessConnectionID)
+	transcript, err := b.withTyping(transcribeCtx, to, func() (string, error) {
+		return b.transcribeVoice(transcribeCtx, message.Voice.FileID, time.Duration(message.Voice.Duration)*time.Second,
+			func() error { return b.mediaItemLive(userMsg, message.ID, beforeUpload) })
+	})
+	transcribed()
+	if b.connectionDropped(to, "voice note") {
+		return // disabled while the note was transcribed
+	}
+	if err := b.mediaItemLive(userMsg, message.ID, beforeUpload); err != nil {
+		// Cleared or deleted while its audio downloaded (none of it was
+		// sent), or while it was transcribed: its transcript is not stored,
+		// no turn starts for it, and nothing is said.
+		InfoLogger.Printf("[%s] voice note %d in chat %v dropped: %v", b.config.ID, userMsg.ID, to.conv(), err)
+		return
+	}
+	if err == nil && strings.TrimSpace(transcript) == "" {
+		err = errors.New("empty transcript")
+	}
+	if err != nil {
+		ErrorLogger.Printf("Error transcribing voice message from user %d: %v", userID, err)
+		b.refuseVoice(ctx, to, "Sorry, I couldn't understand your voice message.")
+		return
+	}
+	userMsg.Text = transcript
+	written := b.db.Model(&Message{}).Where("id = ?", userMsg.ID).Update("text", transcript)
+	if err := written.Error; err != nil {
+		// The note would join as its placeholder, and its words be lost
+		// unsaid: its sender is told instead, as when its row's store fails,
+		// and its row stays aside (I4).
+		ErrorLogger.Printf("[%s] writing the transcript of voice note %d in chat %v: %v", b.config.ID, userMsg.ID, to.conv(), err)
+		b.sendNotice(ctx, to, "Sorry, I had trouble saving your message.")
+		return
+	}
+	if written.RowsAffected == 0 {
+		InfoLogger.Printf("[%s] voice note %d in chat %v dropped: a clear deleted it as its transcript was written", b.config.ID, userMsg.ID, to.conv())
+		return // no turn for it
+	}
+
+	// Voice is a committed media turn: it waits for the chat and is never
 	// restarted, so a text sent right after a voice note is answered afterwards.
 	deliverCtx := ctx // for the status message: ending the turn does not cancel it
-	turn, turnCtx := b.beginTurn(ctx, to.chatID)
+	media, ok := b.beginMediaTurn(ctx, to, userID, userMsg)
+	if !ok {
+		return // its update's context ended while it waited
+	}
+	turn := media.turn
 	defer b.endTurn(turn)
-	ctx = turnCtx
+	ctx = media.ctx
 
 	stopTyping := b.startChatAction(ctx, to, models.ChatActionTyping)
 	defer stopTyping()
 
-	transcript, err := b.transcribeVoice(ctx, message.Voice.FileID)
-	if err != nil {
-		ErrorLogger.Printf("Error transcribing voice message from user %d: %v", userID, err)
-		if err := b.sendResponse(ctx, to, "Sorry, I couldn't understand your voice message."); err != nil {
-			ErrorLogger.Printf("Error sending transcription error message: %v", err)
-		}
+	// The note joins the conversation only now, as its transcript: until then
+	// no other turn could read its placeholder, cover it, or answer it.
+	joinedNote, outcome := b.joinMedia(userMsg, &media)
+	if outcome != joinOK {
+		b.noticeJoinFailed(deliverCtx, to, outcome) // or /clear removed the note first
 		return
 	}
-
-	if err := b.db.Model(&userMsg).Update("text", transcript).Error; err != nil {
-		ErrorLogger.Printf("Error updating voice transcript in DB: %v", err)
-	}
-	b.chatMemoriesMu.Lock()
-	if mem, exists := b.chatMemories[to.chatID]; exists {
-		for i := len(mem.Messages) - 1; i >= 0; i-- {
-			if mem.Messages[i].ID == userMsg.ID {
-				mem.Messages[i].Text = transcript
-				break
-			}
-		}
-	}
-	b.chatMemoriesMu.Unlock()
 
 	// Notes show while the model works. Once it is done, notes end: one still
 	// waiting is dropped, so none first appears during speech synthesis. The
 	// deferred close removes a status message already shown once the audio,
 	// or its text fallback, is out.
-	var sinks replySinks
+	sinks := replySinks{onLookups: b.lookupSink(turn)}
 	freezeStatus, closeStatus := noStatus, noStatus
-	if status := b.startStatusLine(turnCtx, deliverCtx, to); status != nil {
+	if status := b.startStatusLine(media.ctx, deliverCtx, to); status != nil {
 		sinks.onNote = status.note
 		freezeStatus, closeStatus = status.freeze, status.close
 	}
 	defer closeStatus()
 
-	contextMessages := b.snapshotForTurn(turn, b.getOrCreateChatMemory(to.chatID))
-	response, err := b.getAnthropicResponse(ctx, to.chatID, contextMessages, false, username, firstName, lastName, isPremium, languageCode, messageTime, sinks)
-	freezeStatus()
-	if err != nil {
-		ErrorLogger.Printf("Error getting Anthropic response for voice: %v", err)
-		closeStatus()
-		if err := b.sendResponse(ctx, to, b.anthropicErrorResponse(err, userID)); err != nil {
-			ErrorLogger.Printf("Error sending anthropic error response: %v", err)
-		}
-		return
-	}
-
 	// Switch the indicator once the model is done and synthesis begins, so the
 	// client shows "recording audio" rather than "typing" for a voice reply.
-	stopTyping()
-	stopRecording := b.startChatAction(ctx, to, models.ChatActionUploadVoice)
-	defer stopRecording()
-
-	audioReader, err := b.generateSpeech(ctx, response)
-	if err != nil {
-		ErrorLogger.Printf("Error generating speech, falling back to text: %v", err)
-		if err := b.sendResponse(ctx, to, response); err != nil {
-			ErrorLogger.Printf("Error sending text fallback: %v", err)
-		}
-		return
+	stopRecording := noStatus
+	defer func() { stopRecording() }()
+	v := voiceAnswer{
+		turn: turn, to: to, noteSeq: joinedNote.Seq, freezeStatus: freezeStatus, closeStatus: closeStatus,
+		ask: func(ctx context.Context, history []anthropic.BetaMessageParam) (string, error) {
+			return b.getAnthropicResponse(ctx, to.conv(), history, false, username, firstName, lastName, isPremium, languageCode, messageTime, sinks)
+		},
+		failed: func(err error) string { return b.anthropicErrorReplyIn(to, err, userID) },
+		speaking: func() {
+			stopTyping()
+			stopRecording()
+			stopRecording = b.startChatAction(ctx, to, models.ChatActionUploadVoice)
+		},
 	}
-
-	if _, err := b.screenOutgoingMessage(to.chatID, response); err != nil {
-		ErrorLogger.Printf("Error storing assistant voice response: %v", err)
-	}
-
-	params := &bot.SendAudioParams{
-		ChatID:               to.chatID,
-		MessageThreadID:      to.threadID,
-		BusinessConnectionID: to.businessConnectionID,
-		Audio:                &models.InputFileUpload{Filename: "response.mp3", Data: audioReader},
-	}
-	if _, err := b.tgBot.SendAudio(ctx, params); err != nil {
-		ErrorLogger.Printf("Error sending audio to chat %d: %v", to.chatID, err)
+	for b.answerVoice(ctx, v) {
+		// A clear of the whole conversation caught the answer before it went
+		// out: it is written again, from what the clear left (claimReply).
 	}
 }
 
-func (b *Bot) uploadPhotoFromItem(ctx context.Context, item *models.Message, chatID int64) (string, error) {
+// voiceAnswer is what a try at a voice note's answer needs (answerVoice):
+// its turn, where it goes, the note's memory sequence, how to ask the model
+// and what to say when that fails, its status line's calls, and the switch
+// of the chat action to "recording audio".
+type voiceAnswer struct {
+	turn                      *chatTurn
+	to                        replyTarget
+	noteSeq                   uint64
+	ask                       func(ctx context.Context, history []anthropic.BetaMessageParam) (string, error)
+	failed                    func(err error) string
+	freezeStatus, closeStatus func()
+	speaking                  func()
+}
+
+// answerVoice is one try at a voice note's answer: it reads memory up to the
+// note, asks the model, and speaks the answer (speakReply), or sends the
+// error reply. It reports whether the answer must be written again
+// (errReplyRedo).
+func (b *Bot) answerVoice(ctx context.Context, v voiceAnswer) (again bool) {
+	contextMessages, unanswered := b.snapshotForMedia(v.turn, b.getOrCreateChatMemory(v.to.conv()), v.noteSeq)
+	if !unanswered || b.connectionDropped(v.to, "voice note") {
+		return false // its sender's /clear took the note out of memory, or its connection was disabled
+	}
+	response, err := v.ask(ctx, contextMessages)
+	v.freezeStatus()
+	if b.clearedTurn(v.turn) {
+		return false
+	}
+	if err != nil {
+		ErrorLogger.Printf("Error getting Anthropic response for voice: %v", err)
+		v.closeStatus()
+		err = b.sendErrorReply(ctx, v.turn, v.to, v.failed(err))
+	} else {
+		v.speaking()
+		err = b.speakReply(ctx, v.turn, v.to, response)
+	}
+	if errors.Is(err, errReplyRedo) {
+		return true
+	}
+	if err != nil {
+		ErrorLogger.Printf("[%s] sending the answer to a voice note in chat %v: %v", b.config.ID, v.to.conv(), err)
+	}
+	return false
+}
+
+// speakReply sends response as turn's voice reply, in pieces the speech
+// model takes in one request each (ttsCharLimit), split at paragraph, line
+// and word boundaries: a piece is spoken (generateSpeech) and sent as audio
+// before the next is spoken, and the reply is recorded once its audio is
+// out, as what went out (recordDelivered). Splitting rather than cutting the
+// reply short keeps every word of it; ElevenLabs says to split longer text
+// into several requests. At most media.voiceChars of it are spoken, cut at
+// a boundary, and its speech and audio sends end within media.voiceTimeout
+// in all (blind H-A #4). From the first piece that cannot be spoken, or
+// whose audio does not go out, in time or at all, and past the cap, the
+// rest goes out as text (sendTurnReply), recorded with the audio before it.
+// Nothing more goes out of a turn a clear stopped meanwhile. errReplyRedo: a
+// clear of the whole conversation caught the reply before any of it went
+// out.
+func (b *Bot) speakReply(ctx context.Context, turn *chatTurn, to replyTarget, response string) error {
+	spoken := response // what of it is spoken: up to the cap
+	if capped := splitText(response, b.media.voiceChars, oneUnit); len(capped) > 1 {
+		spoken = response[:capped[0].end]
+		InfoLogger.Printf("[%s] voice reply in chat %v is over %d characters: the rest goes out as text", b.config.ID, to.conv(), b.media.voiceChars)
+	}
+	speech, cancel := context.WithTimeout(ctx, b.media.voiceTimeout)
+	defer cancel()
+	start := 0 // where the reply not yet out begins
+	for _, piece := range splitText(spoken, b.ttsCharLimit(), oneUnit) {
+		audio, err := b.generateSpeech(speech, piece.text)
+		if b.clearedTurn(turn) {
+			b.recordDelivered(turn, to.conv()) // what went out before a disable (R-a); a cleared turn files nothing
+			return nil
+		}
+		if err == nil {
+			err = b.sendVoiceReply(speech, turn, to, piece.text, audio)
+			switch {
+			case err == nil:
+				start = piece.end
+				continue
+			case errors.Is(err, errStaleReply), errors.Is(err, errConnectionStopped):
+				b.recordDelivered(turn, to.conv())
+				return nil
+			case errors.Is(err, errReplyRedo):
+				return err
+			}
+			ErrorLogger.Printf("Error sending audio to chat %d, falling back to text: %v", to.chatID, err)
+		} else {
+			ErrorLogger.Printf("Error generating speech, falling back to text: %v", err)
+		}
+		return b.sendTurnReply(ctx, turn, to, response[start:])
+	}
+	if strings.TrimSpace(response[start:]) != "" {
+		return b.sendTurnReply(ctx, turn, to, response[start:]) // past the cap
+	}
+	b.recordDelivered(turn, to.conv())
+	return nil
+}
+
+// sendVoiceReply sends audio, the spoken text, as part of turn's reply, which
+// it holds whole (sendClaimed), sent again after a 429 (withFloodRetries);
+// the text is noted as gone out once Telegram took the audio, or may have
+// (mayHaveReached).
+func (b *Bot) sendVoiceReply(ctx context.Context, turn *chatTurn, to replyTarget, text string, audio []byte) error {
+	_, err := b.sendClaimed(turn, replyWhole, func(budget *floodBudget) (delivered, error) {
+		id, maybe, err := b.withFloodRetries(ctx, budget, func(ctx context.Context) (int, error) { return b.sendAudio(ctx, to, audio) })
+		if maybe {
+			// It may be out: it counts as sent, and nothing more goes out,
+			// its text fallback included, which could repeat it (R-b).
+			WarnLogger.Printf("[%s] an audio message to chat %v may have reached it before its send failed (%v): it counts as sent (R-b)",
+				b.config.ID, to.conv(), err)
+			return delivered{text: text, lost: true, maybe: true}, err
+		}
+		if err != nil {
+			return delivered{}, err
+		}
+		got := delivered{text: text}
+		if id != 0 {
+			got.ids = []int{id}
+		}
+		return got, nil
+	})
+	return err
+}
+
+// sendAudio sends audio to the target once, and returns the message's
+// Telegram id (0 when Telegram named none); never through a Business
+// connection the bot no longer serves (R6).
+func (b *Bot) sendAudio(ctx context.Context, to replyTarget, audio []byte) (int, error) {
+	if b.connectionStopped(to.businessConnectionID) {
+		ErrorLogger.Printf("[%s] not sending audio to chat %d: business connection %s %v", b.config.ID, to.chatID, to.businessConnectionID, errConnectionStopped)
+		return 0, errConnectionStopped
+	}
+	sent, err := b.tgBot.SendAudio(ctx, &bot.SendAudioParams{
+		ChatID:                to.chatID,
+		MessageThreadID:       to.messageThread(),
+		DirectMessagesTopicID: to.directMessagesTopic(),
+		BusinessConnectionID:  to.businessConnectionID,
+		Audio:                 &models.InputFileUpload{Filename: "response.mp3", Data: bytes.NewReader(audio)},
+	})
+	if err != nil || sent == nil {
+		return 0, err
+	}
+	return sent.ID, nil
+}
+
+// refuseVoice tells the user why a voice note will not be answered. Its row
+// stays aside: it never joins the conversation.
+func (b *Bot) refuseVoice(ctx context.Context, to replyTarget, notice string) {
+	if err := b.sendResponse(ctx, to, notice); err != nil {
+		ErrorLogger.Printf("Error sending voice notice: %v", err)
+	}
+}
+
+// uploadPhotoFromItem downloads the photo on ctx, then uploads it on a
+// context of its own (uploadItemImage). An upload does not start once ctx
+// has ended. The photo is checked on its own before its download and again
+// before its upload (mediaItemLive): one whose row is cleared, or whose own
+// message is deleted, by then is not fetched, or not uploaded
+// (errPhotoCleared, errItemDeleted).
+func (b *Bot) uploadPhotoFromItem(ctx context.Context, item *models.Message, row Message) (string, error) {
+	if err := b.mediaItemLive(row, item.ID, beforeFetch); err != nil {
+		return "", err // cleared or deleted before its download: never fetched
+	}
 	photo := largestPhotoSize(item.Photo)
 	data, err := b.downloadTelegramFile(ctx, photo.FileID)
 	if err != nil {
 		return "", fmt.Errorf("download %s: %w", photo.FileID, err)
 	}
-	filename := formatUploadFilename(b.botID, chatID, item.ID, "jpg")
-	return b.uploadImageToAnthropic(ctx, data, filename, "image/jpeg")
+	if err := b.mediaItemLive(row, item.ID, beforeUpload); err != nil {
+		return "", err // cleared, deleted, or its connection disabled, during the download: nothing is uploaded
+	}
+	if err := ctx.Err(); err != nil {
+		// Its album failed, or was cleared, while it was checked: an upload
+		// started now would only be deleted again.
+		return "", fmt.Errorf("download %s: %w", photo.FileID, err)
+	}
+	return b.uploadItemImage(ctx, row, item.ID, data)
 }
 
+// uploadItemImage uploads data, the JPEG of item itemID of media row row (a
+// photo, or a video's sheet), to the Files API on a context of its own:
+// once started, an upload is never cut off by ctx (a sibling's failure, or
+// a clear, cancels it), as the file could exist on the Files API with an id
+// that never comes back. It finishes, or times out. It does not start
+// before its journal entry is committed (UploadJournal), and it expires as
+// every upload of the bot's does (uploadExpiry).
+func (b *Bot) uploadItemImage(ctx context.Context, row Message, itemID int, data []byte) (string, error) {
+	uploadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), photoUploadTimeout)
+	defer cancel()
+	nonce, err := newUploadNonce()
+	if err != nil {
+		return "", err
+	}
+	filename := formatUploadFilename(b.install, b.botID, row.ChatID, itemID, nonce, "jpg")
+	// Its journal entry first (D10), with its name, nonce and all: an
+	// upload that never comes back keeps it, for the reconcile; one whose
+	// entry is not committed is not made, and fails as any upload does.
+	entry, err := b.openJournal(filename)
+	if err != nil {
+		return "", err
+	}
+	fileID, err := b.uploadImageToAnthropic(uploadCtx, data, filename, "image/jpeg")
+	if err != nil {
+		return "", err
+	}
+	b.uploadLanded(fileID, entry)
+	return fileID, nil
+}
+
+// photoUploadTimeout bounds one photo's upload, which nothing else cancels.
+const photoUploadTimeout = 2 * time.Minute
+
+// mediaRequest is the turn request a media message of userID's to answers
+// with: its sender, as the turn's system prompt and context name them.
+func mediaRequest(ctx context.Context, to replyTarget, userID int64, username, firstName, lastName string,
+	isPremium bool, languageCode string, messageTime int) turnRequest {
+	return turnRequest{
+		ctx: ctx, userID: userID,
+		username: username, firstName: firstName, lastName: lastName,
+		languageCode: languageCode, isPremium: isPremium, messageTime: messageTime,
+	}.to(to)
+}
+
+// handlePhotoMessage answers a single photo as its own committed turn
+// (handleMediaItems; items is its message). row is the message stored aside
+// on its arrival (storePhotoArrival); its upload is recorded on it by the
+// single message's record write (recordMediaRow, recordMedia), and a clear
+// that deleted it meanwhile refuses the photo.
 func (b *Bot) handlePhotoMessage(
 	ctx context.Context,
 	items []*models.Message,
+	row Message,
 	to replyTarget,
 	userID int64,
 	username, firstName, lastName string,
@@ -135,139 +384,477 @@ func (b *Bot) handlePhotoMessage(
 	languageCode string,
 	messageTime int,
 ) {
-	if len(items) == 0 {
+	b.handleMediaItems(ctx, items, row, to, mediaRequest(ctx, to, userID, username, firstName, lastName, isPremium, languageCode, messageTime), false)
+}
+
+// handleAlbumMessage answers an album, taken off its buffer (flushTaken),
+// as its own committed turn (handleMediaItems). row is its message, stored
+// aside as its first item arrived (storeAlbumArrival); its items' uploads
+// are recorded on it by the album's record write (recordMediaRow,
+// recordAlbum), routed so by this caller, never by the row's list (scoped
+// Task 5 r1 SM13).
+func (b *Bot) handleAlbumMessage(ctx context.Context, items []*models.Message, row Message, to replyTarget, req turnRequest) {
+	b.handleMediaItems(ctx, items, row, to, req, true)
+}
+
+// handleMediaItems uploads items, a photo's or an album's
+// (uploadPhotoItems), records them on row (recordMediaRow: an album's by
+// the album's write), and answers it (answerMedia); a clear that deleted
+// the row meanwhile refuses it.
+func (b *Bot) handleMediaItems(ctx context.Context, items []*models.Message, row Message, to replyTarget, req turnRequest, album bool) {
+	if len(items) == 0 || b.connectionDropped(to, "photo") {
 		return
+	}
+	// An album with videos holds its conversation's video job, as a single
+	// video does (takeVideoJob), from before its items are fetched until its
+	// record write ended, written or not (video Task 6, A2): one
+	// conversation's videos are watched and recorded one at a time, in the
+	// order they asked, an album's with its other items (Ruling 12, E4). Its
+	// video items take a slot each, one at a time (prepareAlbumVideo).
+	k, holding := to.conv(), false
+	if album && slices.ContainsFunc(items, func(m *models.Message) bool { _, ok := b.albumVideo(m); return ok }) {
+		if err := b.takeConversationJob(ctx, k); err != nil {
+			InfoLogger.Printf("[%s] album row %d in chat %v not answered: its update ended while it waited for its video job", b.config.ID, row.ID, k)
+			return
+		}
+		holding = true
+		defer func() {
+			if holding {
+				b.handOnConversationJob(k)
+			}
+		}()
 	}
 
 	// The Files API uploads depend on nothing the chat's running turn is doing,
 	// so they overlap it instead of queueing behind it. On an album this is the
 	// longest wait in the bot, and the typing indicator covers it.
-	stopTyping := b.startChatAction(ctx, to, models.ChatActionTyping)
-	finalUploaded, caption, err := b.uploadPhotoItems(ctx, items, to)
-	stopTyping()
-	if err != nil || len(finalUploaded) == 0 {
+	started := b.guardedNow() // the uploads expire no sooner than counted from now
+	var up photoUploads
+	_, err := b.withTyping(ctx, to, func() (string, error) {
+		var err error
+		up, err = b.uploadPhotoItems(ctx, items, row, to)
+		return "", err
+	})
+	if err == nil && len(up.fileIDs) == 0 {
+		// Every photo of it was deleted before its upload (errItemDeleted):
+		// the deletions apply to its row, which goes with its last photo
+		// (D4), its caption with it; a deletion owed goes when paid.
+		InfoLogger.Printf("[%s] photo message %d in chat %v not uploaded: its photos were deleted", b.config.ID, row.ID, to.conv())
+		b.discardIfDeleted(row)
 		return
 	}
-
-	req := turnRequest{
-		ctx: ctx, chatID: to.chatID, userID: userID,
-		username: username, firstName: firstName, lastName: lastName,
-		languageCode: languageCode, isPremium: isPremium, messageTime: messageTime,
-		businessConnectionID: to.businessConnectionID, threadID: to.threadID,
+	if err != nil {
+		return // its row stays aside
 	}
-	// Photos wait for any running turn and are never restarted.
-	turn, turnCtx := b.beginTurn(ctx, to.chatID)
+	rec := mediaRecord{images: up.fileIDs, items: up.messageIDs, labels: up.labels, expire: b.uploadsExpireAt(started)}
+	if album {
+		// The row stands for every item's message (R2): each picture's, and
+		// as its own Telegram id the one the caption is on, which an edit
+		// names.
+		rec.album, rec.text, rec.own = true, up.caption, up.captionID
+	}
+	kept, ok := b.recordMediaRow(ctx, row, rec, to, "photo")
+	if holding {
+		holding = false
+		b.handOnConversationJob(k) // the record write ended: the conversation's next video goes on
+	}
+	// The album's videos whose items its row no longer lists (its record
+	// not written, a deletion meanwhile) go with them (A3).
+	if lost := slices.DeleteFunc(slices.Clone(up.videos), func(v Video) bool {
+		return ok && slices.Contains(kept.TelegramMessageIDs, v.TelegramMessageID)
+	}); len(lost) > 0 {
+		b.dropVideos(lost, "its album item's record was not written")
+	}
+	if !ok {
+		return
+	}
+	b.answerMedia(ctx, kept, to, req, "photo")
+}
 
-	b.runTurn(turn, turnCtx, req, func(ctx context.Context, out replyOutput) (string, error) {
-		chatMemory := b.getOrCreateChatMemory(to.chatID)
-		userMessage := b.createMessage(to.chatID, userID, username, "user", caption, true)
-		userMessage.ImageFileIDs = finalUploaded
-		userMessage.TelegramMessageID = items[0].ID
-		if err := b.storeMessage(&userMessage); err != nil {
-			b.compensatingDelete(ctx, finalUploaded)
-			ErrorLogger.Printf("[%s] store photo message failed: %v", b.config.ID, err)
-			if sendErr := b.sendResponse(ctx, to, "Sorry, I had trouble saving your message."); sendErr != nil {
-				ErrorLogger.Printf("Error sending store failure message: %v", sendErr)
-			}
+// recordMediaRow records rec, what a media message's preparation made of it
+// (its uploads with their messages and labels, its notes, its caption), on
+// row, its row stored aside at its arrival, and returns the row as it is
+// kept, once the deletions handled meanwhile are applied to it (R1); false
+// when nothing of it is left to answer. A single message's row takes its
+// compare-and-set record write (recordMedia), an album's the album's
+// (recordAlbum), as rec says (rec.album, its caller's to say: scoped Task
+// 5 r1 SM13), so a caption edited during the preparation survives either
+// (SPA9). The uploads of an album's items a deletion took during its write
+// are deleted again: no row holds them. Its update's context ended, a write
+// that failed, and a row a clear or a deletion took meanwhile each end it:
+// rec's uploads are deleted again (no row holds them), and a write that
+// failed is told, as it always was. what names the media ("photo",
+// "video") in its logs.
+func (b *Bot) recordMediaRow(ctx context.Context, row Message, rec mediaRecord, to replyTarget, what string) (Message, bool) {
+	if ctx.Err() != nil {
+		// Its update's context ended while it uploaded (the bot is shutting
+		// down): no turn can run for it, and no reply would go out. Its row
+		// stays aside and unanswered, and its uploads go.
+		InfoLogger.Printf("[%s] %s message %d in chat %v dropped: its update ended during its upload", b.config.ID, what, row.ID, to.conv())
+		b.compensatingDelete(ctx, 0, rec.images) // not recorded on its row yet
+		return Message{}, false
+	}
+	id := row.ID
+	write := b.recordMedia
+	if rec.album {
+		write = b.recordAlbum
+	}
+	row, recorded, err := write(row, rec)
+	if err == nil && recorded {
+		if left := slices.DeleteFunc(slices.Clone(rec.images), func(fid string) bool { return slices.Contains(row.ImageFileIDs, fid) }); len(left) > 0 {
+			b.compensatingDelete(ctx, 0, left) // an album's items a deletion took meanwhile: no row holds their uploads
+		}
+		// A deletion of the album's photos handled during their upload,
+		// before the row named them (R1): they go, and the rest goes on.
+		kept, whole := b.discardIfDeleted(row)
+		return kept, !whole
+	}
+	b.compensatingDelete(ctx, 0, rec.images) // its row does not hold them
+	if err != nil {
+		ErrorLogger.Printf("[%s] recording the uploads of %s message %d failed: %v", b.config.ID, what, id, err)
+		b.sendNotice(ctx, to, "Sorry, I had trouble saving your message.")
+	} else {
+		// A /clear, or a deletion (a Business deletion among them), took
+		// its row while it was prepared: the record write found none.
+		InfoLogger.Printf("[%s] %s message row %d dropped: a clear or a deletion took it before its record was written", b.config.ID, what, id)
+	}
+	return Message{}, false
+}
+
+// answerMedia answers media message row, recorded and kept
+// (recordMediaRow), as its own committed media turn: it waits for the chat
+// and is never restarted (beginMediaTurn), joins memory as its row is then
+// (joinMedia, asStored: its images, their labels and its notes as recorded,
+// M8), and is answered from memory up to it. Uploads a turn that does not
+// get to answer it leaves unheld are deleted, its videos with its row's.
+// what names the media ("photo", "video") in its logs.
+func (b *Bot) answerMedia(ctx context.Context, row Message, to replyTarget, req turnRequest, what string) {
+	finalUploaded := row.ImageFileIDs
+	// Photos are committed media turns: they wait for the chat and are never
+	// restarted.
+	media, ok := b.beginMediaTurn(ctx, to, req.userID, row)
+	if !ok {
+		b.compensatingDelete(ctx, row.ID, finalUploaded) // its update's context ended while it waited
+		return
+	}
+	turn := media.turn
+
+	// The photo joins once; a turn that writes its reply again (claimReply)
+	// only reads memory again.
+	var joinedPhoto Message
+	joined := false
+	b.runTurn(turn, media.ctx, req, func(ctx context.Context, out replyOutput) (string, error) {
+		if !joined && req.ctx.Err() != nil {
+			// Its update's context ended before its turn could read it: as
+			// when it ended during the upload, the photo stays aside and
+			// unanswered, and its uploads go.
+			b.compensatingDelete(ctx, row.ID, finalUploaded)
 			return "", errTurnSilent
 		}
-		b.addMessageToChatMemory(chatMemory, userMessage)
+		var outcome joinOutcome
+		if !joined {
+			joinedPhoto, outcome = b.joinMedia(row, &media)
+			joined = outcome == joinOK
+		}
+		if !joined {
+			// Its row stays aside, and its uploads go; but a photo the
+			// business owner's hand reply answered keeps them with its row:
+			// if that reply is deleted, the photo is answered after all (D5),
+			// and if the photo is deleted, or cleared for good, they go with
+			// its row.
+			if outcome != joinAnswered {
+				b.compensatingDelete(ctx, row.ID, finalUploaded)
+			}
+			b.noticeJoinFailed(req.ctx, to, outcome)
+			return "", errTurnSilent
+		}
 
-		contextMessages := b.snapshotForTurn(turn, chatMemory)
-		return b.getAnthropicResponse(
-			ctx, to.chatID, contextMessages, false,
-			username, firstName, lastName, isPremium, languageCode, messageTime,
+		// The memory the photo just joined, which /clear may have replaced
+		// since this turn began.
+		contextMessages, unanswered := b.snapshotForMedia(turn, b.getOrCreateChatMemory(to.conv()), joinedPhoto.Seq)
+		if !unanswered {
+			b.compensatingDelete(ctx, row.ID, finalUploaded) // its sender's /clear took the photo out of memory
+			return "", errTurnSilent
+		}
+		if b.connectionDropped(to, what) {
+			return "", errTurnSilent // its row and uploads stay, for the connection's history
+		}
+		response, err := b.getAnthropicResponse(
+			ctx, to.conv(), contextMessages, false,
+			req.username, req.firstName, req.lastName, req.isPremium, req.languageCode, req.messageTime,
 			out.sinks(),
 		)
+		if b.clearedTurn(turn) && !b.photoRowLive(row) {
+			// A clear deleted the photo's row: its uploads go too. A turn
+			// stopped otherwise (its connection disabled) leaves the photo,
+			// uploads and all, in the conversation.
+			b.compensatingDelete(ctx, row.ID, finalUploaded)
+		}
+		return response, err
 	})
 }
 
 // uploadPhotoItems uploads every photo in items to the Files API in parallel
 // and returns their file ids with the album caption. On any failure it deletes
 // the uploads that did succeed, tells the user, and returns errTurnSilent.
-func (b *Bot) uploadPhotoItems(ctx context.Context, items []*models.Message, to replyTarget) ([]string, string, error) {
-	uploaded := make([]string, len(items))
-	caption := ""
+// A failed download cancels the downloads still running, never an upload
+// already started (uploadPhotoFromItem): every upload that started has come
+// back, with its id or not, before the deletes run.
+//
+// A photo a /clear deleted is not uploaded (mediaItemLive, checked before
+// and after each download); it fails nothing else, and calls off the album's
+// other downloads (H2): the uploads already started finish, every one that
+// came back is deleted, and nothing is said. An upload already in flight
+// when the clear lands is not cancelled by it either: no clear reaches it
+// (that would take a registry of each chat's uploads), so it finishes, and
+// the compensation after it deletes it (here, or recordMediaRow).
+//
+// A photo whose own message was deleted by then (errItemDeleted: its
+// tombstone, or its deletion owed) is dropped alone: the others go on, and
+// it leaves the album, its caption with it, as a photo deleted before the
+// album was flushed does (flushTaken).
+//
+// An album's videos (albumVideo, with video on) are prepared one at a
+// time, in item order, beside the photos' uploads (prepareAlbumVideo):
+// each gets its picture and label, a deleted one leaves the album as a
+// deleted photo does, and one that sees a clear calls off the photos'
+// downloads as a photo does. A video item's own failure is its picture,
+// never the album's failure; a picture's upload that fails fails the album
+// as a photo's does. No item begins once the album failed or was cleared,
+// and none already begun is cut off (its update's context alone ends it):
+// the album waits for it, then deletes what it uploaded and drops the
+// videos it saved.
+func (b *Bot) uploadPhotoItems(ctx context.Context, items []*models.Message, row Message, to replyTarget) (photoUploads, error) {
+	uploaded, labels := make([]string, len(items)), make([]string, len(items))
+	dropped := make([]bool, len(items))
+	var cleared atomic.Bool
 	g, gctx := errgroup.WithContext(ctx)
+	// The downloads' own context: an item that sees a clear calls off the
+	// others' downloads, as nothing of the album is uploaded any more, while
+	// the uploads already started go on (uploadPhotoFromItem), and are
+	// deleted once back.
+	downloads, stopDownloads := context.WithCancel(gctx)
+	defer stopDownloads()
 	for i, item := range items {
-		if item.Caption != "" {
-			caption = item.Caption
-		}
 		if len(item.Photo) == 0 {
 			continue
 		}
 		i, item := i, item
-		g.Go(func() error {
-			fileID, err := b.uploadPhotoFromItem(gctx, item, to.chatID)
-			if err != nil {
+		g.Go(func() (err error) {
+			defer func() {
+				if r := recover(); r != nil { // the panic boundary, with the upload failed
+					b.logPanic("photo upload", r)
+					err = errUploadPanicked
+				}
+			}()
+			fileID, err := b.uploadPhotoFromItem(downloads, item, row)
+			switch {
+			case errors.Is(err, errItemDeleted):
+				dropped[i] = true // that photo alone: the rest of the album goes on
+				return nil
+			case errors.Is(err, errPhotoCleared):
+				cleared.Store(true) // not a failure: the album's uploads already started go on
+				stopDownloads()
+				return nil
+			case err != nil:
 				return err
 			}
 			uploaded[i] = fileID
 			return nil
 		})
 	}
-	if err := g.Wait(); err != nil {
-		ErrorLogger.Printf("[%s] photo upload failed: %v", b.config.ID, err)
+	var videos []Video // the album's videos watched, saved and linked; the video items' goroutine's until the Wait
+	if slices.ContainsFunc(items, func(m *models.Message) bool { _, ok := b.albumVideo(m); return ok }) {
+		// Each video item is one message to its sender's limits (decision 1,
+		// round 2): the album's own admission, as its first item arrived,
+		// paid for its photos, or, with none, for its first video item. Once
+		// an item's wait for a slot ran out, the rest are busy at once
+		// (round 3, A).
+		av := &albumVideoItems{paid: !slices.ContainsFunc(items, func(m *models.Message) bool { return len(m.Photo) > 0 })}
+		g.Go(func() (err error) {
+			defer func() {
+				if r := recover(); r != nil { // the panic boundary, with the album failed
+					b.logPanic("album video", r)
+					err = errUploadPanicked
+				}
+			}()
+			for i, item := range items {
+				w, ok := b.albumVideo(item)
+				if !ok {
+					continue
+				}
+				if gctx.Err() != nil || cleared.Load() {
+					return nil // the album failed, or was cleared: no item more begins
+				}
+				pic, err := b.prepareAlbumVideo(ctx, row, item, w, senderOf(item).limitIn(to), av)
+				switch {
+				case errors.Is(err, errItemDeleted):
+					dropped[i] = true // that item alone: the rest of the album goes on
+				case errors.Is(err, errPhotoCleared):
+					cleared.Store(true)
+					stopDownloads()
+					return nil
+				case err != nil:
+					return err
+				default:
+					uploaded[i], labels[i] = pic.fileID, pic.label
+					if pic.video.ID != 0 {
+						videos = append(videos, pic.video)
+					}
+				}
+			}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil || cleared.Load() {
 		var successful []string
 		for _, fid := range uploaded {
 			if fid != "" {
 				successful = append(successful, fid)
 			}
 		}
-		b.compensatingDelete(ctx, successful)
+		b.compensatingDelete(ctx, 0, successful) // no row holds them yet
+		if len(videos) > 0 {
+			b.dropVideos(videos, "its album was not answered")
+		}
+		// A clear can land while the album downloads and still not be what
+		// failed it first (a download error came back before any item saw
+		// the clear): the album is cleared all the same, and nothing is said.
+		if cleared.Load() || !b.photoRowLive(row) {
+			InfoLogger.Printf("[%s] photo message %d in chat %d not uploaded: a clear deleted it", b.config.ID, row.ID, to.chatID)
+			return photoUploads{}, errTurnSilent
+		}
+		ErrorLogger.Printf("[%s] photo upload failed: %v", b.config.ID, err)
 		if sendErr := b.sendResponse(ctx, to, "Sorry, I couldn't process one of your images."); sendErr != nil {
 			ErrorLogger.Printf("Error sending photo failure message: %v", sendErr)
 		}
-		return nil, "", errTurnSilent
+		return photoUploads{}, errTurnSilent
 	}
-	finalUploaded := make([]string, 0, len(uploaded))
-	for _, fid := range uploaded {
-		if fid != "" {
-			finalUploaded = append(finalUploaded, fid)
+	up := keptUploads(items, uploaded, labels, dropped)
+	up.videos = videos
+	return up, nil
+}
+
+// keptUploads is what a photo or an album keeps of items once each is
+// prepared (uploadPhotoItems): every item kept with its picture (a photo's
+// upload; a video's sheet or its not-watched picture) and its label, in
+// item order, and the caption, from whichever item holds it, with the
+// message it is on, or else the first item kept, always an item it lists
+// (blind Task 3 r3 #1, scoped Task 4 r2 #2). An
+// item dropped as deleted keeps nothing, neither its picture, its message
+// nor its caption, and so does one with no picture. A photo's label is
+// none (""), and an album whose items have none has no labels (nil).
+func keptUploads(items []*models.Message, uploaded, labels []string, dropped []bool) photoUploads {
+	var up photoUploads
+	labelled := false
+	for i, item := range items {
+		if dropped[i] || uploaded[i] == "" {
+			continue // deleted, or no picture: neither its message nor its caption is kept
 		}
+		if up.captionID == 0 {
+			up.captionID = item.ID
+		}
+		if item.Caption != "" {
+			up.caption, up.captionID = item.Caption, item.ID
+		}
+		up.fileIDs, up.messageIDs = append(up.fileIDs, uploaded[i]), append(up.messageIDs, item.ID)
+		up.labels = append(up.labels, labels[i])
+		labelled = labelled || labels[i] != ""
 	}
-	return finalUploaded, caption, nil
+	if !labelled {
+		up.labels = nil
+	}
+	return up
+}
+
+// photoUploads is what uploadPhotoItems made of a photo or an album: each
+// picture kept, its upload with the Telegram message it came in and its
+// label (none, nil, when no item has one), the caption with the message it
+// is on (the first kept item's when there is none), and the album's videos
+// watched, saved and linked to its row.
+type photoUploads struct {
+	fileIDs    []string
+	messageIDs []int
+	labels     []string
+	caption    string
+	captionID  int
+	videos     []Video
 }
 
 // respondToChat runs one assistant turn against the chat's current memory and
-// streams the reply back. Both the immediate path and the debounced flush go
-// through here, so a coalesced turn is byte-for-byte the same request as a
-// single-message one: the messages were already written to memory at intake, and
-// the model simply sees more of them.
+// streams the reply back. The immediate path goes through here, and the
+// debounced flush through the same step (startBatch), so a coalesced turn is
+// byte-for-byte the same request as a single-message one: the messages joined
+// memory before they were buffered, and the model simply sees more of them.
 //
-// If a turn is already running for the chat, beginTextTurn decides whether this
-// flush is dropped, restarts it, or runs after it; see turn.go.
+// If a turn is already running for the chat, beginTextTurnLocked decides
+// whether this flush is dropped, restarts it, or runs after it; see turn.go.
 func (b *Bot) respondToChat(req turnRequest) {
-	wantID := b.newestUserMessageIDInChat(req.chatID)
-	if wantID == 0 {
-		// Nothing of the user's is in memory, for example because /clear
-		// landed after this flush was collected. There is nothing to answer.
-		InfoLogger.Printf("[%s] turn: chat %d has no user message to answer; skipping", b.config.ID, req.chatID)
-		return
+	wantSeq, memoryGen := b.flushWant(req.conv())
+	req.memoryGen = memoryGen
+	chatMemory := b.getOrCreateChatMemory(req.conv())
+	turn, turnCtx, ok := func() (*chatTurn, context.Context, bool) {
+		b.turnsMu.Lock()
+		defer b.turnsMu.Unlock()
+		return b.beginFlushLocked(req, wantSeq, chatMemory)
+	}()
+	if ok {
+		b.runTextTurn(turn, turnCtx, req)
 	}
-	turn, turnCtx, ok := b.beginTextTurn(req, wantID)
-	if !ok {
-		return
-	}
+}
 
+// beginFlushLocked registers or collects the text turn for req, which wants
+// wantSeq answered (beginTextTurnLocked), and puts the message that produced
+// req on record (landText) in the same step. A want of 0 means nothing of the
+// user's is in memory, for example because /clear landed after the flush was
+// collected: there is nothing to answer. The caller holds turnsMu.
+func (b *Bot) beginFlushLocked(req turnRequest, wantSeq uint64, chatMemory *ChatMemory) (*chatTurn, context.Context, bool) {
+	defer b.landText(req.conv(), req.joinedSeq)
+	if wantSeq == 0 {
+		InfoLogger.Printf("[%s] turn: chat %v has no user message to answer; skipping", b.config.ID, req.conv())
+		return nil, nil, false
+	}
+	return b.beginTextTurnLocked(req, wantSeq, chatMemory)
+}
+
+// runTextTurn runs a registered text turn: it reads memory and asks the model.
+// A flush whose want was read from a memory /clear has since replaced ends
+// silently once its snapshot shows the change: the history it was for is gone.
+func (b *Bot) runTextTurn(turn *chatTurn, turnCtx context.Context, req turnRequest) {
 	b.runTurn(turn, turnCtx, req, func(ctx context.Context, out replyOutput) (string, error) {
-		contextMessages := b.snapshotForTurn(turn, b.getOrCreateChatMemory(req.chatID))
+		contextMessages, unanswered := b.snapshotForTurn(turn, b.getOrCreateChatMemory(req.conv()))
+		if _, _, memoryGen := b.contextEnd(turn); req.memoryGen != 0 && memoryGen != req.memoryGen {
+			InfoLogger.Printf("[%s] turn %d for chat %d dropped: its history was cleared", b.config.ID, turn.seq, req.chatID)
+			return "", errTurnSilent
+		}
+		if !unanswered {
+			InfoLogger.Printf("[%s] turn %d for chat %d dropped: nothing is left to answer", b.config.ID, turn.seq, req.chatID)
+			return "", errTurnSilent
+		}
 		return b.getAnthropicResponse(
-			ctx, req.chatID, contextMessages, req.isEmojiOnly,
+			ctx, req.conv(), contextMessages, req.isEmojiOnly,
 			req.username, req.firstName, req.lastName, req.isPremium, req.languageCode, req.messageTime,
 			out.sinks(),
 		)
 	})
 }
 
-func (b *Bot) anthropicErrorResponse(err error, userID int64) string {
-	isElevated := b.hasScope(userID, ScopeModelSet)
+// anthropicErrorReplyIn is the reply to a failed model call for a sender in
+// the chat to: the raw error only for one who may change the model there,
+// which in a Business chat no sender may (hasScopeIn, T8).
+func (b *Bot) anthropicErrorReplyIn(to replyTarget, err error, userID int64) string {
+	return b.anthropicErrorReply(err, b.hasScopeIn(to, userID, ScopeModelSet))
+}
 
+// anthropicErrorReply is the reply to a failed model call: the raw error
+// for a sender who may change the model (isElevated), a plain apology for
+// anyone else.
+func (b *Bot) anthropicErrorReply(err error, isElevated bool) string {
 	if errors.Is(err, ErrModelNotFound) && isElevated {
 		return fmt.Sprintf(
 			"⚠️ Model `%s` is no longer available (deprecated or removed by Anthropic).\n"+
 				"Use /set_model <model-id> to switch. Current models: https://platform.claude.com/docs/en/about-claude/models/overview",
-			b.config.Model,
+			b.model(),
 		)
 	}
 
@@ -291,16 +878,41 @@ func (b *Bot) anthropicErrorResponse(err error, userID int64) string {
 }
 
 func (b *Bot) handleUpdate(ctx context.Context, tgBot *bot.Bot, update *models.Update) {
+	defer b.recoverPanic(updateKind(update))
+	b.noteUpdateTime(update) // the time Telegram says it is, for the retention sweep's clock check
 	if stopped := update.StoppedMessageGeneration; stopped != nil {
-		b.handleStopGeneration(stopped.Chat.ID, stopped.DraftID)
+		// Drafts stream only in a private chat with the bot: its
+		// conversation is the chat, or the topic of it the draft is in (D2).
+		b.handleStopGeneration(convKey{chatID: stopped.Chat.ID, threadID: stopped.MessageThreadID}, stopped.DraftID)
 		return
 	}
-	if edited := update.EditedMessage; edited != nil {
-		b.handleEditedMessage(ctx, edited)
+	// An update holds at most one of these (Bot API, Update): a
+	// business_connection update stands alone.
+	if conn := update.BusinessConnection; conn != nil {
+		b.handleBusinessConnection(conn, update.ID)
 		return
 	}
-	if edited := update.EditedBusinessMessage; edited != nil {
-		b.handleEditedMessage(ctx, edited)
+	if deleted := update.DeletedBusinessMessages; deleted != nil {
+		// Applied whether or not the bot still serves the connection: it only
+		// deletes, and only rows of that connection's own conversation, which
+		// exist only if the bot served it once (a customer's deletion after a
+		// disconnect still takes their messages); never a row stored before
+		// rows carried their connection, whose message IDs may be another
+		// chat's numbering (S1). It lays tombstones only for a connection the
+		// bot serves.
+		b.handleDeletedBusinessMessages(ctx, deleted)
+		return
+	}
+	for _, edited := range []*models.Message{update.EditedMessage, update.EditedBusinessMessage} {
+		if edited == nil {
+			continue
+		}
+		// The bot's own Business messages (its status line's edits among
+		// them) are no one's to correct.
+		ownEcho := edited.BusinessConnectionID != "" && b.sentByThisBot(edited)
+		if _, served := b.servedOrDirect(ctx, edited); served && !ownEcho {
+			b.handleEditedMessage(ctx, edited)
+		}
 		return
 	}
 
@@ -314,28 +926,45 @@ func (b *Bot) handleUpdate(ctx context.Context, tgBot *bot.Bot, update *models.U
 		return
 	}
 
-	var businessConnectionID string
-	if update.BusinessConnection != nil {
-		businessConnectionID = update.BusinessConnection.ID
-	} else if message.BusinessConnectionID != "" {
-		businessConnectionID = message.BusinessConnectionID
+	// A message through a Business connection is the business's only if the
+	// bot serves that connection (B8): otherwise nothing of it is stored,
+	// not even its sender.
+	businessConnectionID := message.BusinessConnectionID
+	conn, served := b.servedOrDirect(ctx, message)
+	if !served {
+		return
 	}
 
+	if topiclessDirectMessage(message) {
+		InfoLogger.Printf("[%s] message %d in direct-messages chat %d names no topic; left unanswered", b.config.ID, message.ID, message.Chat.ID)
+		return
+	}
 	to := targetFor(message, businessConnectionID)
 
 	if message.From == nil {
 		return
 	}
+	// The conversation is in flight while its update is handled: its memory
+	// is not unloaded meanwhile (L1). What outlives the handler holds it in
+	// its own way (a turn, a batch, an album, a deferred restart).
+	defer b.hold(to.conv())()
 
 	chatID := message.Chat.ID
-	userID := message.From.ID
-	username := message.From.Username
-	firstName := message.From.FirstName
-	lastName := message.From.LastName
-	languageCode := message.From.LanguageCode
-	isPremium := message.From.IsPremium
+	from := senderOf(message)
+	userID := from.id
+	username := from.username
+	firstName := from.firstName
+	lastName := from.lastName
+	languageCode := from.languageCode
+	isPremium := from.isPremium
 	messageTime := message.Date
 	text := message.Text
+
+	if businessConnectionID != "" && b.sentByThisBot(message) {
+		// One of this bot's own replies, sent on behalf of the business
+		// account: it was recorded when it was filed.
+		return
+	}
 
 	var isOwner bool
 	if b.db.Where("telegram_id = ? AND bot_id = ? AND is_owner = ?", userID, b.botID, true).First(&User{}).Error == nil {
@@ -355,146 +984,145 @@ func (b *Bot) handleUpdate(ctx context.Context, tgBot *bot.Bot, update *models.U
 		}
 	}
 
-	// Media never waits on the text debounce window. Cancelling here does not
-	// discard the buffered text: those messages are already in chat memory, so
-	// the turn this media triggers answers them too.
-	if message.MediaGroupID != "" && len(message.Photo) > 0 {
-		b.cancelIntake(chatID)
+	// What the business account itself sends the customer (by hand, or
+	// through another bot) is the business side of the conversation:
+	// context for later replies, never answered (B9).
+	if businessConnectionID != "" && (userID == conn.userID || message.SenderBusinessBot != nil) {
+		b.recordOwnerMessage(ctx, message, to, from)
+		return
+	}
+	// In a channel's direct-messages chat, what the channel itself sends (an
+	// admin replying on its behalf) is the channel's side of that user's
+	// conversation, as the owner's is in a Business chat (S11).
+	if to.directTopic && message.SenderChat != nil && message.SenderChat.Type == models.ChatTypeChannel {
+		b.recordChannelMessage(message, to, from)
+		return
+	}
+	// Another business the bot serves, writing to this one, is never
+	// answered (R4): kept as context, as the other party's words.
+	if businessConnectionID != "" && b.peerBusiness(userID, businessConnectionID) {
+		b.recordPeerMessage(message, to, from)
+		return
+	}
+
+	// Media never waits on the text debounce window. Once ready, it runs any
+	// text waiting there that it may not answer as a turn of its own first,
+	// and takes over a batch of its own sender's (beginMediaTurn). An album
+	// buffers its photos, and, with video on, its videos, GIFs and video
+	// files (albumVideo, video Task 6); with video off, its photos alone.
+	if _, albumVideo := b.albumVideo(message); message.MediaGroupID != "" && (len(message.Photo) > 0 || albumVideo) {
 		b.bufferAlbumItem(ctx, message, to, userID, username, firstName, lastName,
 			isPremium, languageCode, messageTime)
 		return
 	}
-	if len(message.Photo) > 0 {
-		b.cancelIntake(chatID)
-		if !b.checkRateLimits(userID) {
-			b.sendRateLimitExceededMessage(ctx, to)
+	// A single video the bot watches (its video feature on: watchesVideo) is
+	// media as a photo is, stored aside at its arrival and answered in a
+	// committed media turn (Task 5); with video off it is stored as it
+	// always was, below, aside and unanswered.
+	w, video := b.watchesVideo(message)
+	if len(message.Photo) > 0 || video {
+		what := "photo"
+		if video {
+			what = "video"
+		}
+		if !b.admitted(ctx, to, from.limitIn(to), b.mediaArrival(message, to, message.ID, nil)) {
+			return // refused before anything of it is stored (B1-1)
+		}
+		row, err := b.storePhotoArrival(message, to)
+		if err != nil {
+			ErrorLogger.Printf("[%s] store %s message failed: %v", b.config.ID, what, err)
+			b.sendNotice(ctx, to, "Sorry, I had trouble saving your message.")
 			return
 		}
-		b.handlePhotoMessage(ctx, []*models.Message{message},
+		if _, deleted := b.discardIfGone(row); deleted {
+			return // deleted before it was stored (R1), or cleared (S12)
+		}
+		if video {
+			b.handleVideoMessage(ctx, w, row, to, mediaRequest(ctx, to, userID, username, firstName, lastName, isPremium, languageCode, messageTime))
+			return
+		}
+		b.handlePhotoMessage(ctx, []*models.Message{message}, row,
 			to, userID, username, firstName, lastName,
 			isPremium, languageCode, messageTime)
 		return
 	}
 
-	userMsg, err := b.screenIncomingMessage(message)
+	// A command for another bot is no message to the bot; a command the bot
+	// handles is refused, when it is, before anything of it is stored, as any
+	// other message is by its sender's rate limit (B1-1, scoped H-B1 M5).
+	command, elsewhere := handledCommand(message, b.username)
+	if elsewhere {
+		InfoLogger.Printf("[%s] command for another bot in chat %d ignored", b.config.ID, chatID)
+		b.noteRefused(to, message.ID)
+		return
+	}
+	incoming := b.incomingMessage(message, to)
+	if command != "" {
+		if !b.commandAdmitted(ctx, to, user, from.limitIn(to), command, incoming) {
+			return
+		}
+	} else if !b.admitted(ctx, to, from.limitIn(to), incoming) {
+		return
+	}
+	userMsg, err := b.storeIncoming(message, to, incoming)
 	if err != nil {
 		ErrorLogger.Printf("Error storing user message: %v", err)
 		return
 	}
-
-	if message.Entities != nil {
-		for _, entity := range message.Entities {
-			if entity.Type == "bot_command" {
-				command := strings.TrimSpace(message.Text[entity.Offset : entity.Offset+entity.Length])
-				switch command {
-				case "/stats":
-					parts := strings.Fields(message.Text)
-
-					if len(parts) == 1 {
-						b.sendStats(ctx, to, userID, 0)
-						return
-					}
-
-					if len(parts) >= 2 && parts[1] == "user" {
-						targetUserID := userID
-
-						if len(parts) >= 3 {
-							var parseErr error
-							targetUserID, parseErr = strconv.ParseInt(parts[2], 10, 64)
-							if parseErr != nil {
-								InfoLogger.Printf("User %d provided invalid user ID format: %s", userID, parts[2])
-								if err := b.sendResponse(ctx, to, "Invalid user ID format. Usage: /stats user [user_id]"); err != nil {
-									ErrorLogger.Printf("Error sending response: %v", err)
-								}
-								return
-							}
-						}
-
-						b.sendStats(ctx, to, userID, targetUserID)
-						return
-					}
-
-					if err := b.sendResponse(ctx, to, "Invalid command format. Usage: /stats or /stats user [user_id]"); err != nil {
-						ErrorLogger.Printf("Error sending response: %v", err)
-					}
-					return
-				case "/whoami":
-					b.sendWhoAmI(ctx, to, userID, username)
-					return
-				case "/clear", "/clear_hard":
-					targetUserID, targetChatID, errReply := parseClearArgs(command, strings.Fields(message.Text))
-					if errReply != "" {
-						InfoLogger.Printf("User %d sent invalid arguments to %s: %s", userID, command, errReply)
-						if err := b.sendResponse(ctx, to, errReply); err != nil {
-							ErrorLogger.Printf("Error sending response: %v", err)
-						}
-						return
-					}
-					b.clearChatHistory(ctx, to, userID, targetUserID, targetChatID, command == "/clear_hard")
-					return
-				case "/set_model":
-					if !b.hasScope(userID, ScopeModelSet) {
-						if err := b.sendResponse(ctx, to, "Permission denied. Only admins and owners can change the model."); err != nil {
-							ErrorLogger.Printf("Error sending response: %v", err)
-						}
-						return
-					}
-					parts := strings.Fields(message.Text)
-					if len(parts) < 2 || strings.TrimSpace(parts[1]) == "" {
-						if err := b.sendResponse(ctx, to, "Usage: /set_model <model-id>"); err != nil {
-							ErrorLogger.Printf("Error sending response: %v", err)
-						}
-						return
-					}
-					newModel := strings.TrimSpace(parts[1])
-					if err := b.config.PersistModel(newModel); err != nil {
-						ErrorLogger.Printf("Failed to persist model change: %v", err)
-						if err := b.sendResponse(ctx, to, fmt.Sprintf("Model updated in memory to `%s`, but failed to save to config file: %v", newModel, err)); err != nil {
-							ErrorLogger.Printf("Error sending response: %v", err)
-						}
-						return
-					}
-					InfoLogger.Printf("Model changed to %s by user %d", newModel, userID)
-					if err := b.sendResponse(ctx, to, fmt.Sprintf("✅ Model updated to `%s` and saved to config.", newModel)); err != nil {
-						ErrorLogger.Printf("Error sending response: %v", err)
-					}
-					return
-				}
-			}
-		}
+	if _, deleted := b.discardIfDeleted(userMsg); deleted {
+		return // deleted before it was stored (R1)
 	}
-
-	if !b.checkRateLimits(userID) {
-		b.sendRateLimitExceededMessage(ctx, to)
+	// A message sent before a /clear but handled after it goes as that clear
+	// deleted the rest (S12). A command the bot handles still runs (T1): a
+	// /clear_hard handled after a later /clear deletes for good what that
+	// clear only soft-deleted, and no clear is ever lost to the order a
+	// batch's updates happen to be handled in.
+	if b.discardIfCleared(userMsg) && command == "" {
+		return
+	}
+	if command != "" {
+		b.runCommand(ctx, to, command, message, from)
 		return
 	}
 
 	if message.Voice != nil {
-		b.cancelIntake(chatID)
 		b.handleVoiceMessage(ctx, message, userMsg, to, userID, username, firstName, lastName, isPremium, languageCode, messageTime)
 		return
 	}
 
 	if message.Sticker != nil {
-		b.cancelIntake(chatID)
-		turn, turnCtx := b.beginTurn(ctx, chatID)
-		defer b.endTurn(turn)
-		contextMessages := b.snapshotForTurn(turn, b.getOrCreateChatMemory(chatID))
-		b.handleStickerMessage(turnCtx, to, userMsg, message, contextMessages)
+		// A video sticker the bot watches (its video feature on) has its
+		// sheet prepared and recorded before its turn (Task 6); every other
+		// sticker, and a video one with video off, is answered as always.
+		if w, ok := b.watchesSticker(message); ok {
+			b.handleVideoSticker(ctx, w, userMsg, to, message)
+			return
+		}
+		b.runStickerTurn(ctx, to, userMsg, message)
 		return
 	}
 
 	if text == "" {
+		// Media the bot does not read yet never joins: its row stays aside.
 		InfoLogger.Printf("Received a non-text message from user %d in chat %d", userID, chatID)
 		return
 	}
 
+	// The text passed the command and rate-limit checks: it joins the
+	// conversation, unless /clear removed it first. Until its batch or turn
+	// is on record, media turns wait for it (joinText).
+	held, outcome := b.joinText(userMsg)
+	if outcome != joinOK {
+		b.noticeJoinFailed(ctx, to, outcome)
+		return
+	}
+	defer b.landText(to.conv(), held.Seq) // given up, if nothing put it on record
 	req := turnRequest{
-		ctx: ctx, chatID: chatID, userID: userID, isEmojiOnly: isOnlyEmojis(text),
+		ctx: ctx, userID: userID, isEmojiOnly: isOnlyEmojis(text),
 		username: username, firstName: firstName, lastName: lastName,
 		isPremium: isPremium, languageCode: languageCode, messageTime: messageTime,
-		businessConnectionID: to.businessConnectionID, threadID: to.threadID,
-	}
+		joinedSeq: held.Seq, firstSeq: held.Seq,
+	}.to(to)
 
 	// Plain text is the only thing that debounces: it is what users fragment
 	// across several sends, and it is the only kind whose meaning survives being
@@ -507,82 +1135,505 @@ func (b *Bot) handleUpdate(ctx context.Context, tgBot *bot.Bot, update *models.U
 	b.respondToChat(req)
 }
 
+// connectionDropped reports, and logs, that the Business connection a media
+// message (what) came through was stopped since its update was let in: its
+// work ends there, before any download, upload or model call (R6).
+func (b *Bot) connectionDropped(to replyTarget, what string) bool {
+	if !b.connectionStopped(to.businessConnectionID) {
+		return false
+	}
+	InfoLogger.Printf("[%s] %s in chat %v dropped: its business connection was disabled", b.config.ID, what, to.conv())
+	return true
+}
+
+// servedOrDirect is businessServed for an update through Business
+// connection id, and serves an update with no connection.
+func (b *Bot) servedOrDirect(ctx context.Context, msg *models.Message) (businessConn, bool) {
+	if msg.BusinessConnectionID == "" {
+		return businessConn{}, true
+	}
+	return b.businessServed(ctx, msg.BusinessConnectionID, msg.Chat.ID, msg.ID)
+}
+
 // handleEditedMessage applies a Telegram edit to the stored copy of a user
-// message. Mobile clients deliver autocorrect fixes as edits within a few
-// seconds of the send, so the model should see the corrected text. What
-// happens next depends on where the message is:
+// message: the one in the edit's own conversation (its chat, Business
+// connection and topic), with its Telegram message id, from its sender. A
+// Business chat shares its chat ID with the customer's private chat with the
+// bot, and with their chats with other businesses, so an id alone could name
+// a message in another conversation. Edits arrive as edited_message and as
+// edited_business_message, each carrying its connection. Mobile clients
+// deliver autocorrect fixes as edits within a few seconds of the send, so the
+// model should see the corrected text. What happens next depends on where
+// the message is:
 //
 //   - still in its quiet window: the window restarts as if it had just arrived;
 //   - being read by a turn that has shown nothing yet: that turn restarts;
 //   - already answered, or shown: only the record is corrected.
+//
+// An edit never puts back what a deletion of its message took (R1, D4). A
+// deletion can land after the edit's first look at the tombstones, while
+// the edit is applied: memory refuses the edit of a message deleted by then,
+// or whose deletion is owed (editInMemory); the row written is the one that
+// still stands for the message; and once written, the rows are read again
+// and the deletions handled meanwhile applied to them (reapplyDeletions), as
+// to a row stored late. An album trimmed of its captioned photo keeps its row
+// and its own message (cutRow), so without this the deleted caption, as
+// edited, would come back. Every edit's write, in memory and to the row,
+// goes besides only to a row that stands for the edited message (J1,
+// standsForItem; video Task 6's decision 3): one that lists items must list
+// it. So a deletion no tombstone remembers (a connection not served as it
+// was handled, blind Task 3 r5 #1; past R1's bounds, 500 a chat or 30
+// minutes, SPA8; between the edit's look and its write, Task 3 r5
+// deviation 1; or a deletion whose rows' read again failed, scoped Task 3
+// r5 #1) never has the caption it took written back: its trim took the
+// message out of the list. Its cost, by design: an album row that a strip
+// took the captioned item's picture out of (a dead or expired upload, m-1)
+// no longer lists that item, and an edit of its caption is refused; the row
+// and memory keep the caption they had. A row of a single message lists its
+// own message or none, so its edits are applied as ever. A message found
+// deleted re-arms no window, restarts no turn and costs no rate limit.
 func (b *Bot) handleEditedMessage(ctx context.Context, edited *models.Message) {
 	text := edited.Text
 	if text == "" {
 		text = edited.Caption
 	}
-	if edited.From == nil || text == "" {
+	if edited.From == nil || text == "" || topiclessDirectMessage(edited) {
 		return
 	}
-	chatID := edited.Chat.ID
+	from := senderOf(edited)
+	to := targetFor(edited, edited.BusinessConnectionID)
+	k := to.conv()
+	defer b.hold(k)() // in flight while it is applied (L1)
+	if b.buried(k, edited.ID) {
+		return // a deleted message's edit does nothing (R1)
+	}
 
-	// Memory is the gate: only a message still in memory can influence a turn,
-	// and the check is cheap. It also keeps edits from chats this bot never
-	// stored off the database; a business connection delivers every edit on
-	// the whole account.
-	var msgID uint
-	answered := false
-	b.chatMemoriesMu.Lock()
-	if mem, exists := b.chatMemories[chatID]; exists {
-		for i := len(mem.Messages) - 1; i >= 0; i-- {
-			m := &mem.Messages[i]
-			if m.IsUser && m.TelegramMessageID == edited.ID {
-				m.Text = text
-				msgID = m.ID
-				break
-			}
-			if !m.IsUser {
-				answered = true
-			}
+	// Memory is the gate: only a message still in memory can influence a
+	// turn. A conversation whose memory is not loaded (unloaded while idle,
+	// L1, or not loaded since a restart) is loaded first when it has the
+	// message, so the edit is applied as it would have been; a message
+	// memory no longer holds (the window moved past it) has its row
+	// corrected all the same (editRow), and acts on nothing. An edit of a
+	// chat this bot never stored touches nothing: a business connection
+	// delivers every edit on the whole account.
+	if b.loadedChatMemory(k) == nil && b.editRow(k, edited.ID, from.id, "", false) {
+		b.getOrCreateChatMemory(k)
+	}
+	msgID, msgSeq, memoryGen, answered, deleted, unlisted := b.editInMemory(k, edited.ID, from.id, text)
+	if deleted {
+		InfoLogger.Printf("[%s] edit to message %d in chat %v not applied: the message was deleted", b.config.ID, edited.ID, k)
+		return
+	}
+	if unlisted { // memory's copy of its row no longer stands for it (J1): the edit goes nowhere
+		if edited.Text == "" {
+			b.logCaptionEditNotApplied(k, edited.ID, from.id)
 		}
+		return
 	}
-	b.chatMemoriesMu.Unlock()
 	if msgID == 0 {
+		if !b.editRow(k, edited.ID, from.id, text, true) && edited.Text == "" {
+			b.logCaptionEditNotApplied(k, edited.ID, from.id)
+		}
 		return
 	}
 
-	if err := b.db.Model(&Message{}).Where("id = ?", msgID).Update("text", text).Error; err != nil {
-		ErrorLogger.Printf("[%s] applying edit to message %d in chat %d: %v", b.config.ID, edited.ID, chatID, err)
+	if b.editHeldRow(k, msgID, edited.ID, from.id, text) {
+		InfoLogger.Printf("[%s] edit to message %d in chat %v acts on nothing: the message was deleted as it was applied", b.config.ID, edited.ID, k)
+		return
 	}
-	if answered {
+	if answered || !b.editWouldAct(k, msgSeq) {
+		return
+	}
+	// An edit that would re-arm a quiet window or restart a turn passes its
+	// sender's rate limit first (B6): an edit loop costs what the messages
+	// would. Over the limit, only the record is corrected, and the sender is
+	// not banned for it (R12).
+	if !b.editToken(from.limitIn(to)) {
+		InfoLogger.Printf("[%s] edit to message %d in chat %v only corrects the record: its sender is over the rate limit",
+			b.config.ID, edited.ID, k)
 		return
 	}
 
 	isEmojiOnly := isOnlyEmojis(text)
-	if b.touchIntake(chatID, isEmojiOnly) {
-		InfoLogger.Printf("[%s] edit to message %d re-armed the quiet window for chat %d", b.config.ID, edited.ID, chatID)
+	if b.touchIntake(k, isEmojiOnly) {
+		InfoLogger.Printf("[%s] edit to message %d re-armed the quiet window for chat %v", b.config.ID, edited.ID, k)
 		return
 	}
 
-	to := targetFor(edited, edited.BusinessConnectionID)
 	req := turnRequest{
-		ctx: ctx, chatID: chatID, userID: edited.From.ID,
-		username: edited.From.Username, firstName: edited.From.FirstName, lastName: edited.From.LastName,
-		languageCode: edited.From.LanguageCode, isPremium: edited.From.IsPremium, messageTime: edited.Date,
-		businessConnectionID: to.businessConnectionID, threadID: to.threadID, isEmojiOnly: isEmojiOnly,
+		ctx: ctx, userID: from.id,
+		username: from.username, firstName: from.firstName, lastName: from.lastName,
+		languageCode: from.languageCode, isPremium: from.isPremium, messageTime: edited.Date,
+		isEmojiOnly: isEmojiOnly, memoryGen: memoryGen, joinedSeq: msgSeq, firstSeq: msgSeq,
+	}.to(to)
+	if b.restartForEdit(req, msgSeq) {
+		InfoLogger.Printf("[%s] edit to message %d restarted the running turn for chat %v", b.config.ID, edited.ID, k)
 	}
-	if b.restartForEdit(req, msgID) {
-		InfoLogger.Printf("[%s] edit to message %d restarted the running turn for chat %d", b.config.ID, edited.ID, chatID)
+}
+
+// editRow is the row of the message with Telegram id telegramID that
+// senderID sent in conversation k (a user's message, or a business
+// owner's, as editInMemory edits): with apply, its text becomes text (the
+// old one marked erased), only on a row that stands for the message (J1,
+// rowListsItem: one that lists items must list it), and the rows written
+// are read again by the same lookup for the deletions handled meanwhile
+// (reapplyDeletions); without, it is only looked up. It reports whether
+// there is one, and with apply whether it wrote one.
+func (b *Bot) editRow(k convKey, telegramID int, senderID int64, text string, apply bool) bool {
+	scope, args := b.convScope(k)
+	row := func() *gorm.DB {
+		return b.db.Model(&Message{}).Where(scope, args...).
+			Where("telegram_message_id = ? AND user_id = ? AND (is_user = ? OR user_role = ?)", telegramID, senderID, true, roleBusinessOwner)
 	}
+	if !apply {
+		var n int64
+		if err := row().Limit(1).Count(&n).Error; err != nil {
+			ErrorLogger.Printf("[%s] looking up edited message %d in chat %v: %v", b.config.ID, telegramID, k, err)
+		}
+		return n > 0
+	}
+	result := row().Where(rowListsItem, telegramID).Update("text", text)
+	if result.Error != nil {
+		ErrorLogger.Printf("[%s] applying edit to message %d in chat %v: %v", b.config.ID, telegramID, k, result.Error)
+		return false
+	}
+	if result.RowsAffected > 0 {
+		b.markErased() // the text edited away is in the log
+		b.reapplyDeletions(k, telegramID, row())
+	}
+	return result.RowsAffected > 0
+}
+
+// logCaptionEditNotApplied logs, by the row's id and the message's alone,
+// an edit of the caption of Telegram message telegramID that senderID sent
+// in conversation k that wrote no row (editRow): the message is an item of
+// an album's row other than the one its caption is on, the row's own
+// message (scoped Task 3 r5 Info 7: an album keeps one caption, and an
+// edit of another item's is not applied, as before); or it is the row's
+// own message, which the row's list no longer names (the J1 guard: a strip
+// took its picture, m-1, or a deletion its item). An edit of a message no
+// row stands for logs nothing (a Business connection delivers every edit
+// on the whole account).
+func (b *Bot) logCaptionEditNotApplied(k convKey, telegramID int, senderID int64) {
+	scope, args := b.convScope(k)
+	var rows []Message
+	if err := b.db.Select("id", "telegram_message_id").Where(scope, args...).
+		Where("user_id = ? AND ((telegram_message_id IS NOT ? AND EXISTS (SELECT 1 FROM json_each("+rowItemsJSON+") WHERE json_each.value = ?)) "+
+			"OR (telegram_message_id = ? AND NOT "+rowListsItem+"))", senderID, telegramID, telegramID, telegramID, telegramID).
+		Limit(1).Find(&rows).Error; err != nil || len(rows) == 0 {
+		return
+	}
+	if rows[0].TelegramMessageID == telegramID {
+		InfoLogger.Printf("[%s] edit to the caption of message %d in chat %v not applied: album row %d no longer lists it",
+			b.config.ID, telegramID, k, rows[0].ID)
+		return
+	}
+	InfoLogger.Printf("[%s] edit to the caption of message %d in chat %v not applied: it is an item of album row %d other than the row's own message",
+		b.config.ID, telegramID, k, rows[0].ID)
+}
+
+// editHeldRow writes an edit's text, text, onto row msgID, whose copy in
+// conversation k's memory editInMemory edited, of the message telegramID
+// that senderID sent: only while the row still stands for that message (a
+// deletion that took it out of an album's row before its uploads zeroes the
+// row's own message, cutRow; one that took it out of the album's list, once
+// recorded, leaves the row's own message but not its list: J1,
+// rowListsItem; either way the write then finds nothing). The row written
+// is read again by its id for the deletions handled meanwhile
+// (reapplyDeletions). It reports whether the message is deleted by now: its
+// edit then acts on nothing.
+func (b *Bot) editHeldRow(k convKey, msgID uint, telegramID int, senderID int64, text string) (deleted bool) {
+	scope, args := b.convScope(k)
+	result := b.db.Model(&Message{}).Where(scope, args...).
+		Where("id = ? AND telegram_message_id = ? AND user_id = ?", msgID, telegramID, senderID).Where(rowListsItem, telegramID).
+		Update("text", text)
+	if result.Error != nil {
+		ErrorLogger.Printf("[%s] applying edit to message %d in chat %v: %v", b.config.ID, telegramID, k, result.Error)
+	} else {
+		b.markErased() // the text edited away is in the log
+	}
+	if result.RowsAffected > 0 {
+		b.reapplyDeletions(k, telegramID, b.db.Where(scope, args...).Where("id = ?", msgID))
+	}
+	return b.buried(k, telegramID)
+}
+
+// reapplyDeletions reads again, live (the default scope: a row a clear
+// deleted meanwhile is left as the clear left it), the rows an edit of
+// Telegram message telegramID in conversation k just wrote, by written,
+// and passes each to discardIfDeleted: a deletion of the message handled
+// since the edit's look at the tombstones (R1) is applied to the text the
+// edit wrote, as to a row stored late. A deletion that lays its tombstone
+// after this reads the rows after the edit's write, and its own trim
+// (trimAlbumRow) takes the text written. Its caller holds no memory lock;
+// it writes only through discardIfDeleted.
+func (b *Bot) reapplyDeletions(k convKey, telegramID int, written *gorm.DB) {
+	var rows []Message
+	if err := written.Find(&rows).Error; err != nil {
+		ErrorLogger.Printf("[%s] reading the row of edited message %d in chat %v again: %v", b.config.ID, telegramID, k, err)
+		return
+	}
+	for _, row := range rows {
+		b.discardIfDeleted(row)
+	}
+}
+
+// editInMemory applies an edit to the memory copy of the user message with
+// Telegram id telegramID that senderID sent, in conversation k, under the
+// memory lock, and reports that message: its row id (0 when memory does not
+// hold it), sequence, memory generation, and whether a reply already covers
+// it. It changes nothing, and reports deleted, for a message a deletion
+// left its tombstone for since the edit's first look (R1, under the memory
+// lock as placeJoining checks it), or one whose deletion is owed (M2): an
+// edited copy that owedView would hide, or whose text it would change, as a
+// deletion owed, purge, trim or unread deletion does. It changes nothing
+// either, and reports unlisted, for a copy that no longer stands for the
+// message (J1, standsForItem: its list leaves it out; decision 3): the
+// edit goes nowhere, neither to memory nor to the row, whose list a cut or
+// a strip of the message took it out of too, or will.
+func (b *Bot) editInMemory(k convKey, telegramID int, senderID int64, text string) (msgID uint, msgSeq, memoryGen uint64, answered, deleted, unlisted bool) {
+	b.chatMemoriesMu.Lock()
+	defer b.chatMemoriesMu.Unlock()
+	if b.buried(k, telegramID) {
+		return 0, 0, 0, false, true, false
+	}
+	mem, exists := b.chatMemories[k]
+	if !exists {
+		return 0, 0, 0, false, false, false
+	}
+	for i := len(mem.Messages) - 1; i >= 0; i-- {
+		m := &mem.Messages[i]
+		if (!m.IsUser && !ownerSide(*m)) || m.TelegramMessageID != telegramID || m.UserID != senderID {
+			continue
+		}
+		edited := *m
+		edited.Text = text
+		if view, ok := b.owedView(k, edited); !ok || view.Text != text {
+			return 0, 0, 0, false, true, false
+		}
+		if !standsForItem(*m, telegramID) {
+			return 0, 0, 0, false, false, true
+		}
+		m.Text = text
+		// A business owner's message answers nothing and waits for nothing:
+		// its edit only corrects the record.
+		return m.ID, m.Seq, mem.generation, ownerSide(*m) || m.Seq <= mem.answeredThrough.Load(), false, false
+	}
+	return 0, 0, 0, false, false, false
 }
 
 // handleStopGeneration routes Telegram's stopped_message_generation update,
 // sent when the user taps Stop under a streaming draft.
-func (b *Bot) handleStopGeneration(chatID int64, draftID int) {
-	if b.stopTurn(chatID, draftID) {
-		InfoLogger.Printf("[%s] user stopped generation in chat %d (draft %d)", b.config.ID, chatID, draftID)
+func (b *Bot) handleStopGeneration(k convKey, draftID int) {
+	if b.stopTurn(k, draftID) {
+		InfoLogger.Printf("[%s] user stopped generation in chat %v (draft %d)", b.config.ID, k, draftID)
 		return
 	}
-	InfoLogger.Printf("[%s] stop for chat %d ignored: draft %d is not the running turn", b.config.ID, chatID, draftID)
+	InfoLogger.Printf("[%s] stop for chat %v ignored: draft %d is not the running turn", b.config.ID, k, draftID)
+}
+
+// handledCommands are the commands the bot answers itself. Any other /command
+// is ordinary text for the model.
+var handledCommands = map[string]bool{
+	"/stats": true, "/whoami": true, "/clear": true, "/clear_hard": true, "/set_model": true,
+}
+
+// handledCommand is the command the bot handles itself that message starts
+// with, or "" when there is none. A command anywhere else ("what does /stats
+// do?") is part of what the user is saying, and goes to the model as text.
+//
+// A command addressed to a bot by name counts only when the name is this
+// bot's, botUsername, compared without regard to case: /stats@thisbot is
+// /stats. elsewhere
+// reports a message that starts with a command addressed to another bot, or
+// to any bot while this one's name is unknown: in a group with several bots
+// it is meant for that one, so it is neither run nor answered as text.
+func handledCommand(message *models.Message, botUsername string) (command string, elsewhere bool) {
+	var byteAt []int
+	for _, entity := range message.Entities {
+		if entity.Type != "bot_command" || entity.Offset != 0 {
+			continue
+		}
+		if byteAt == nil {
+			byteAt = utf16ByteOffsets(message.Text)
+		}
+		name, addressee, addressed := strings.Cut(entityText(message.Text, byteAt, entity.Offset, entity.Length), "@")
+		if addressed && (botUsername == "" || !strings.EqualFold(addressee, botUsername)) {
+			return "", true
+		}
+		if handledCommands[name] {
+			return name, false
+		}
+	}
+	return "", false
+}
+
+// utf16ByteOffsets maps each UTF-16 code unit position in text, and its end,
+// to a byte offset: Telegram measures entities in UTF-16 code units. A
+// position inside a surrogate pair maps to -1.
+func utf16ByteOffsets(text string) []int {
+	byteAt := make([]int, 0, len(text)+1)
+	for i, r := range text {
+		byteAt = append(byteAt, i)
+		if utf16.RuneLen(r) == 2 {
+			byteAt = append(byteAt, -1)
+		}
+	}
+	return append(byteAt, len(text))
+}
+
+// entityText is the trimmed text of the entity at offset and length (UTF-16
+// units), or "" when the range is out of bounds or splits a character. The
+// check cannot overflow, however large the values Telegram, or anyone
+// posing as it, sends.
+func entityText(text string, byteAt []int, offset, length int) string {
+	n := len(byteAt) - 1
+	if offset < 0 || length <= 0 || offset > n || length > n-offset {
+		return ""
+	}
+	start, end := byteAt[offset], byteAt[offset+length]
+	if start < 0 || end < 0 {
+		return ""
+	}
+	return strings.TrimSpace(text[start:end])
+}
+
+// elevatedInBusiness reports whether command, as text has it, is a form
+// that needs a scope its sender, userID, does not have in the Business chat
+// to (hasScopeIn): another user's statistics or history, or the model. In a
+// Business chat such a form is kept aside, never run, and gets no reply, not
+// even a refusal (T8); elsewhere it is never so, and is refused with a
+// notice when its sender lacks the scope.
+func (b *Bot) elevatedInBusiness(to replyTarget, command, text string, userID int64) bool {
+	if to.businessConnectionID == "" {
+		return false
+	}
+	scope := elevatedScope(command, text, userID, to.chatID)
+	return scope != "" && !b.hasScopeIn(to, userID, scope)
+}
+
+// elevatedScope is the scope a form of a handled command needs beyond its
+// sender's own (userID, in chat chatID), or "" for none: /set_model;
+// /stats user with another user's ID; /clear or /clear_hard with any
+// arguments but the sender's own ID, and this chat's.
+func elevatedScope(command, text string, userID, chatID int64) string {
+	parts := strings.Fields(text)
+	switch command {
+	case "/set_model":
+		return ScopeModelSet
+	case "/stats":
+		if len(parts) >= 3 && parts[1] == "user" && parts[2] != strconv.FormatInt(userID, 10) {
+			return ScopeStatsViewAny
+		}
+	case "/clear", "/clear_hard":
+		target, chat, errReply := parseClearArgs(command, parts)
+		if errReply == "" && (target == 0 || target == userID && (chat == 0 || chat == chatID)) {
+			return ""
+		}
+		if command == "/clear_hard" {
+			return ScopeHistoryClearHardAny
+		}
+		return ScopeHistoryClearAny
+	}
+	return ""
+}
+
+// runCommand answers a handled command from from. The command and every
+// reply here are aside: they never join the conversation.
+func (b *Bot) runCommand(ctx context.Context, to replyTarget, command string, message *models.Message, from profile) {
+	userID, username, text := from.id, from.username, message.Text
+	reply := func(notice string) {
+		if err := b.sendResponse(ctx, to, notice); err != nil {
+			ErrorLogger.Printf("Error sending response: %v", err)
+		}
+	}
+	switch command {
+	case "/stats":
+		parts := strings.Fields(text)
+		switch {
+		case len(parts) <= 1:
+			b.sendStats(ctx, to, userID, 0)
+		case parts[1] == "user":
+			targetUserID := userID
+			if len(parts) >= 3 {
+				var parseErr error
+				if targetUserID, parseErr = strconv.ParseInt(parts[2], 10, 64); parseErr != nil {
+					InfoLogger.Printf("User %d provided invalid user ID format: %s", userID, parts[2])
+					reply("Invalid user ID format. Usage: /stats user [user_id]")
+					return
+				}
+			}
+			b.sendStats(ctx, to, userID, targetUserID)
+		default:
+			reply("Invalid command format. Usage: /stats or /stats user [user_id]")
+		}
+	case "/whoami":
+		b.sendWhoAmI(ctx, to, userID, username)
+	case "/clear", "/clear_hard":
+		targetUserID, targetChatID, errReply := parseClearArgs(command, strings.Fields(text))
+		if errReply != "" {
+			InfoLogger.Printf("User %d sent invalid arguments to %s: %s", userID, command, errReply)
+			reply(errReply)
+			return
+		}
+		b.clearChatHistory(ctx, to, from, targetUserID, targetChatID, command == "/clear_hard", message.ID)
+	case "/set_model":
+		b.setModel(text, userID, reply)
+	}
+}
+
+// model is the bot's Anthropic model: its config's, or the one a
+// /set_model set since (useModel), saved or not. Turns read it while a
+// /set_model may write it, so under modelMu.
+func (b *Bot) model() string {
+	b.modelMu.RLock()
+	defer b.modelMu.RUnlock()
+	return b.config.Model
+}
+
+// useModel makes model the bot's Anthropic model, in memory, until the next
+// restart or /set_model (model).
+func (b *Bot) useModel(model string) {
+	b.modelMu.Lock()
+	defer b.modelMu.Unlock()
+	b.config.Model = model
+}
+
+// switchModel makes model the bot's model in memory, then saves it to its
+// config file (PersistModel), as one step under setModelMu: concurrent
+// /set_models each take it in turn, so the model memory holds and the
+// model the file holds end the same (blind Task 6 r2 #4). In memory first,
+// whether or not the save succeeds: a /set_model lasts until the next
+// restart (the user's decision), so a failed save's reply, "updated in
+// memory", is true (Task 8b r2). The save rewrites the file in place
+// (rewriteInPlace): config/ is root's in both documented layouts, so there
+// is no temp file to rename over it.
+func (b *Bot) switchModel(model string) error {
+	b.setModelMu.Lock()
+	defer b.setModelMu.Unlock()
+	b.useModel(model)
+	return b.config.PersistModel(model)
+}
+
+// setModel handles /set_model, answering through reply.
+func (b *Bot) setModel(text string, userID int64, reply func(string)) {
+	if !b.hasScope(userID, ScopeModelSet) {
+		reply("Permission denied. Only admins and owners can change the model.")
+		return
+	}
+	parts := strings.Fields(text)
+	if len(parts) < 2 || strings.TrimSpace(parts[1]) == "" {
+		reply("Usage: /set_model <model-id>")
+		return
+	}
+	newModel := strings.TrimSpace(parts[1])
+	if err := b.switchModel(newModel); err != nil {
+		ErrorLogger.Printf("Failed to persist model change: %v", err)
+		reply(fmt.Sprintf("Model updated in memory to `%s`, but failed to save to config file: %v", newModel, err))
+		return
+	}
+	InfoLogger.Printf("Model changed to %s by user %d", newModel, userID)
+	reply(fmt.Sprintf("✅ Model updated to `%s` and saved to config.", newModel))
 }
 
 func (b *Bot) sendRateLimitExceededMessage(ctx context.Context, to replyTarget) {
@@ -591,9 +1642,64 @@ func (b *Bot) sendRateLimitExceededMessage(ctx context.Context, to replyTarget) 
 	}
 }
 
-func (b *Bot) handleStickerMessage(ctx context.Context, to replyTarget, userMessage Message, message *models.Message, contextMessages []anthropic.BetaMessageParam) {
+// runStickerTurn answers a sticker as its own committed turn, after any turn
+// already running on the chat. The sticker joins the conversation inside
+// that turn, so no other turn can read or cover it. A video sticker's sheet,
+// uploaded before its turn (handleVideoSticker), goes as a photo's uploads
+// go when its turn does not get to answer it (answerMedia; scoped Task 6
+// F1): its update's context ended while it waited, it did not join (but for
+// a hand reply that answered it, which keeps it with its row, D5), its
+// sender's /clear took it out of memory, or a clear deleted its row
+// (handleStickerMessage); a disabled connection keeps it, for the
+// connection's history. Any other sticker has no upload to delete.
+func (b *Bot) runStickerTurn(ctx context.Context, to replyTarget, userMsg Message, message *models.Message) {
+	media, ok := b.beginMediaTurn(ctx, to, userMsg.UserID, userMsg)
+	if !ok {
+		b.dropStickerSheet(ctx, userMsg) // its update's context ended while it waited
+		return
+	}
+	turn := media.turn
+	defer b.endTurn(turn)
+	joinedSticker, outcome := b.joinMedia(userMsg, &media)
+	if outcome != joinOK {
+		if outcome != joinAnswered {
+			b.dropStickerSheet(ctx, userMsg)
+		}
+		b.noticeJoinFailed(ctx, to, outcome) // or /clear removed the sticker first
+		return
+	}
+	// A sticker answers in emoji, unless it took over text of its sender's
+	// that was not emoji only.
+	emojiOnly := media.folded == nil || media.folded.allEmojiOnly
+	for {
+		contextMessages, unanswered := b.snapshotForMedia(turn, b.getOrCreateChatMemory(to.conv()), joinedSticker.Seq)
+		if !unanswered {
+			b.dropStickerSheet(ctx, userMsg) // its sender's /clear took the sticker out of memory
+			return
+		}
+		if b.connectionDropped(to, "sticker") {
+			return // its connection was disabled: its row and its sheet stay, for the connection's history
+		}
+		if !b.handleStickerMessage(media.ctx, turn, to, userMsg, message, contextMessages, emojiOnly) {
+			return
+		}
+		// A clear of the whole conversation caught the answer before it went
+		// out: it is written again, from what the clear left (claimReply).
+	}
+}
 
-	response, err := b.generateStickerResponse(ctx, to, userMessage, contextMessages)
+// handleStickerMessage answers the sticker from contextMessages, and reports
+// whether the answer must be written again (errReplyRedo).
+func (b *Bot) handleStickerMessage(ctx context.Context, turn *chatTurn, to replyTarget, userMessage Message, message *models.Message, contextMessages []anthropic.BetaMessageParam, emojiOnly bool) (again bool) {
+	response, err := b.generateStickerResponse(ctx, to, userMessage, contextMessages, emojiOnly, replySinks{onLookups: b.lookupSink(turn)})
+	if b.clearedTurn(turn) {
+		if len(userMessage.ImageFileIDs) > 0 && !b.photoRowLive(userMessage) {
+			// A clear deleted the sticker's row: its sheet's upload goes too. A
+			// turn stopped otherwise (its connection disabled) leaves it.
+			b.dropStickerSheet(ctx, userMessage)
+		}
+		return false
+	}
 	if err != nil {
 		ErrorLogger.Printf("Error generating sticker response: %v", err)
 		if message.Sticker.IsAnimated {
@@ -605,19 +1711,32 @@ func (b *Bot) handleStickerMessage(ctx context.Context, to replyTarget, userMess
 		}
 	}
 
-	if err := b.sendResponse(ctx, to, response); err != nil {
+	err = b.sendTurnReply(ctx, turn, to, response)
+	if errors.Is(err, errReplyRedo) {
+		return true
+	}
+	if err != nil {
 		ErrorLogger.Printf("Error sending response: %v", err)
-		return
+	}
+	return false
+}
+
+// dropStickerSheet deletes the upload of video sticker sticker's sheet, the
+// one its row recorded (handleVideoSticker), when its turn does not get to
+// answer it (runStickerTurn); nothing for a sticker without one.
+func (b *Bot) dropStickerSheet(ctx context.Context, sticker Message) {
+	if len(sticker.ImageFileIDs) > 0 {
+		b.compensatingDelete(ctx, sticker.ID, sticker.ImageFileIDs)
 	}
 }
 
-func (b *Bot) generateStickerResponse(ctx context.Context, to replyTarget, message Message, contextMessages []anthropic.BetaMessageParam) (string, error) {
+func (b *Bot) generateStickerResponse(ctx context.Context, to replyTarget, message Message, contextMessages []anthropic.BetaMessageParam, emojiOnly bool, sinks replySinks) (string, error) {
 	stopTyping := b.startChatAction(ctx, to, models.ChatActionTyping)
 	defer stopTyping()
 
 	if message.StickerFileID != "" {
 		messageTime := int(message.Timestamp.Unix())
-		response, err := b.getAnthropicResponse(ctx, message.ChatID, contextMessages, true, message.Username, "", "", false, "", messageTime, replySinks{})
+		response, err := b.getAnthropicResponse(ctx, message.conv(), contextMessages, emojiOnly, message.Username, "", "", false, "", messageTime, sinks)
 		if err != nil {
 			return "", err
 		}
@@ -645,119 +1764,307 @@ func parseClearArgs(command string, parts []string) (targetUserID, targetChatID 
 	return targetUserID, targetChatID, ""
 }
 
-func (b *Bot) clearChatHistory(ctx context.Context, to replyTarget, currentUserID int64, targetUserID int64, targetChatID int64, hardDelete bool) {
-	chatID := to.chatID
-	if targetUserID != 0 && targetUserID != currentUserID {
-		requiredScope := ScopeHistoryClearAny
-		if hardDelete {
-			requiredScope = ScopeHistoryClearHardAny
-		}
-		if !b.hasScope(currentUserID, requiredScope) {
-			InfoLogger.Printf("User %d attempted to clear history for user %d without permission", currentUserID, targetUserID)
-			if err := b.sendResponse(ctx, to, "Permission denied. Only admins and owners can clear other users' histories."); err != nil {
-				ErrorLogger.Printf("Error sending response: %v", err)
-			}
-			return
-		}
+// anonymousClearRefused answers an anonymous admin's bare /clear in a group:
+// Telegram sends every anonymous admin as the group itself, so the bot cannot
+// tell whose messages are whose.
+const anonymousClearRefused = "Anonymous admins can't clear only their own messages: Telegram shows them all as the group. Post as yourself to /clear, or ask a bot admin to clear the chat."
 
-		var targetUser User
-		err := b.db.Where("telegram_id = ? AND bot_id = ?", targetUserID, b.botID).First(&targetUser).Error
-		if err != nil {
-			ErrorLogger.Printf("Error finding target user %d: %v", targetUserID, err)
-			if err := b.sendResponse(ctx, to, fmt.Sprintf("User with ID %d not found.", targetUserID)); err != nil {
-				ErrorLogger.Printf("Error sending response: %v", err)
-			}
-			return
-		}
-	} else {
-		targetUserID = currentUserID
+// deleteClearedRows deletes the rows of a cleared scope the clear reaches
+// (clearReach: up to its cutoff, none sent after it): soft, or with
+// /clear_hard permanently, files included. pending are those of the files
+// that could not be deleted yet (hardDeleteScope).
+func (b *Bot) deleteClearedRows(ctx context.Context, hard bool, reach clearReach, query string, args ...any) (pending undeleted, err error) {
+	if hard {
+		return b.hardDeleteScope(ctx, reach, query, args...)
 	}
+	return undeleted{}, reach.rows(b.db.Where(query, args...)).Delete(&Message{}).Error
+}
 
-	var err error
+// pendingDeletionNote is what a clear's confirmation adds when uploads it
+// deleted could not be deleted from the Files API yet (each counted once,
+// however often the clear's steps met it): the truth (EXT-6). For those
+// recorded for the cleanup job (FileCleanup), that their deletion goes on;
+// for those handed to it untried, past the inline pace's wait (L7), that
+// it is queued; for those whose record could not be stored either (scoped
+// H-B1 M4), only that they could not be deleted.
+func pendingDeletionNote(u undeleted) string {
+	return countedNote(u.pending, " One uploaded file could not be deleted yet: its deletion is pending and will be retried.",
+		" %d uploaded files could not be deleted yet: their deletion is pending and will be retried.") +
+		countedNote(u.queued, " One uploaded file is not deleted yet: its deletion is queued.",
+			" %d uploaded files are not deleted yet: their deletion is queued.") +
+		countedNote(u.lost, " One uploaded file could not be deleted.", " %d uploaded files could not be deleted.")
+}
+
+// countedNote is one when files names one file, many (with their count)
+// when it names more, and "" for none; each file is counted once.
+func countedNote(files []string, one, many string) string {
+	distinct := make(map[string]bool, len(files))
+	for _, fid := range files {
+		distinct[fid] = true
+	}
+	switch n := len(distinct); n {
+	case 0:
+		return ""
+	case 1:
+		return one
+	default:
+		return fmt.Sprintf(many, n)
+	}
+}
+
+// clearChatHistory runs /clear or /clear_hard. Every branch checks its own
+// scope (history:clear:own and history:clear:any; for /clear_hard,
+// history:clear_hard:own and history:clear_hard:any). A bare clear reaches
+// only the conversation it was sent in (convKey: its chat, its Business
+// connection, its forum topic):
+//
+//   - bare (or naming the sender, and this chat or none) in a private chat
+//     with the bot: the whole conversation, which is the sender's own
+//     history (own);
+//   - bare in a chat other people share (a group, a supergroup, a Business
+//     chat): the whole conversation (any), or else the sender's own messages
+//     there (own; clearOwnMessages);
+//   - /clear <user_id> [chat_id]: that user's own rows, in every conversation
+//     with that chat ID (every Business connection's and every topic's) or in
+//     every chat, never anyone else's (any; clearUserMessages); a form that
+//     covers the user's private chat with the bot (the conversation with
+//     their ID and no connection) clears that one whole. A Business chat
+//     with the user as the customer has the same chat ID, but only their
+//     own rows go there: the business owner's messages and the bot's
+//     Business replies stay.
+//
+// A role without the scope a branch needs is refused, and so is an anonymous
+// admin's clear of their own messages in a shared chat: Telegram sends every
+// anonymous admin as the group itself, so theirs cannot be told apart (B11).
+//
+// msgID is the /clear command's Telegram message, in the conversation it
+// clears: a message of the senders it covers sent before it but handled
+// after it is cleared too (siblingCleared, R1). An admin's form that names
+// another chat has no such message there; it covers only rows stored before
+// its cutoff.
+func (b *Bot) clearChatHistory(ctx context.Context, to replyTarget, from profile, targetUserID int64, targetChatID int64, hardDelete bool, msgID int) {
+	currentUserID := from.id
+	mark := clearMark{msgID: msgID, hard: hardDelete}
+	ownScope, anyScope := ScopeHistoryClearOwn, ScopeHistoryClearAny
 	if hardDelete {
-		if targetUserID == currentUserID {
-			err = b.hardDeleteScope(ctx, "chat_id = ? AND bot_id = ?", chatID, b.botID)
-			InfoLogger.Printf("User %d permanently deleted their own chat history in chat %d", currentUserID, chatID)
-		} else {
-			if targetChatID != 0 {
-				err = b.hardDeleteScope(ctx, "chat_id = ? AND bot_id = ?", targetChatID, b.botID)
-				InfoLogger.Printf("Admin/owner %d permanently deleted chat history for user %d in chat %d", currentUserID, targetUserID, targetChatID)
-			} else {
-				err = b.hardDeleteScope(ctx,
-					"bot_id = ? AND (user_id = ? OR (chat_id = ? AND is_user = ?))",
-					b.botID, targetUserID, targetUserID, false)
-				InfoLogger.Printf("Admin/owner %d permanently deleted all chat history for user %d", currentUserID, targetUserID)
-			}
-		}
-	} else {
-		if targetUserID == currentUserID {
-			err = b.db.Where("chat_id = ? AND bot_id = ?", chatID, b.botID).Delete(&Message{}).Error
-			InfoLogger.Printf("User %d soft deleted their own chat history in chat %d", currentUserID, chatID)
-		} else {
-			if targetChatID != 0 {
-				err = b.db.Where("chat_id = ? AND bot_id = ?", targetChatID, b.botID).Delete(&Message{}).Error
-				InfoLogger.Printf("Admin/owner %d soft deleted chat history for user %d in chat %d", currentUserID, targetUserID, targetChatID)
-			} else {
-				err = b.db.Where("bot_id = ? AND user_id = ?", b.botID, targetUserID).Delete(&Message{}).Error
-				if err == nil {
-					err = b.db.Where("chat_id = ? AND bot_id = ? AND is_user = ?", targetUserID, b.botID, false).Delete(&Message{}).Error
-				}
-				InfoLogger.Printf("Admin/owner %d soft deleted all chat history for user %d", currentUserID, targetUserID)
-			}
-		}
+		ownScope, anyScope = ScopeHistoryClearHardOwn, ScopeHistoryClearHardAny
 	}
-
-	if err != nil {
-		ErrorLogger.Printf("Error clearing chat history: %v", err)
-		if err := b.sendResponse(ctx, to, "Sorry, I couldn't clear the chat history."); err != nil {
-			ErrorLogger.Printf("Error sending response: %v", err)
+	if targetUserID == 0 || (targetUserID == currentUserID && (targetChatID == 0 || targetChatID == to.chatID)) {
+		switch {
+		case to.shared && b.hasScopeIn(to, currentUserID, anyScope):
+			b.clearWholeChat(ctx, to, currentUserID, mark)
+		case !b.hasScopeIn(to, currentUserID, ownScope):
+			InfoLogger.Printf("User %d attempted to clear their history without the %s scope", currentUserID, ownScope)
+			b.sendNotice(ctx, to, "Permission denied. Your role can't clear chat history.")
+		case to.shared && from.anonymous:
+			InfoLogger.Printf("[%s] anonymous admin's own clear in chat %v refused", b.config.ID, to.conv())
+			b.sendNotice(ctx, to, anonymousClearRefused)
+		case to.shared:
+			b.clearOwnMessages(ctx, to, currentUserID, mark)
+		default:
+			b.clearWholeChat(ctx, to, currentUserID, mark)
 		}
 		return
 	}
 
-	// Drop any armed intake buffer for the same chat before clearing memory.
-	// Otherwise the debounce timer fires moments later and repopulates the chat
-	// with the very messages that were just deleted — the openclaw/openclaw#51046
-	// failure mode, but with a privacy consequence rather than a stray reply.
-	clearedChatID := chatID
-	if targetUserID != currentUserID {
-		clearedChatID = targetChatID
-		if clearedChatID == 0 {
-			clearedChatID = targetUserID
-		}
+	if !b.hasScopeIn(to, currentUserID, anyScope) {
+		InfoLogger.Printf("User %d attempted to clear history for user %d without permission", currentUserID, targetUserID)
+		b.sendNotice(ctx, to, "Permission denied. Only admins and owners can clear other users' histories.")
+		return
 	}
-	if discarded := b.cancelIntake(clearedChatID); discarded > 0 {
-		InfoLogger.Printf("[%s] discarded %d buffered message(s) for chat %d on history clear",
-			b.config.ID, discarded, clearedChatID)
+	var targetUser User
+	if err := b.db.Where("telegram_id = ? AND bot_id = ?", targetUserID, b.botID).First(&targetUser).Error; err != nil {
+		ErrorLogger.Printf("Error finding target user %d: %v", targetUserID, err)
+		b.sendNotice(ctx, to, fmt.Sprintf("User with ID %d not found.", targetUserID))
+		return
 	}
-	// Likewise a flush collected behind a running turn: rerun against the
-	// emptied chat, it would call the model with no user message at all.
-	b.discardRerun(clearedChatID)
+	var cutoff uint
+	var pending, more undeleted
+	var err error
+	// The target's private chat with the bot (the conversation with their ID
+	// and no Business connection) is wholly theirs: a form that covers it
+	// clears it whole, the bot's replies, which echo what was deleted,
+	// included (F3). A Business chat with the target as the customer has the
+	// same chat ID but is shared with the business: there, as in a group,
+	// only the target's own rows go (B3). Only a user has a private chat with
+	// the bot: a negative ID is a sender chat (a channel posting in a group,
+	// or the group itself for its anonymous admins), whose ID is the chat's
+	// own or no chat's, so only that sender's rows go (R8).
+	if targetUserID > 0 && (targetChatID == 0 || targetChatID == targetUserID) {
+		cutoff, pending, err = b.clearDirectChat(ctx, hardDelete, targetUserID)
+	}
+	if err == nil {
+		cutoff, more, err = b.clearUserMessages(ctx, hardDelete, userClear{userID: targetUserID, chatID: targetChatID})
+		pending = pending.with(more)
+	}
+	if !b.clearSucceeded(ctx, to, err) {
+		return
+	}
+	InfoLogger.Printf("User %d cleared the messages (hard=%v) of user %d in chat %d (0: every chat) up to message %d",
+		currentUserID, hardDelete, targetUserID, targetChatID, cutoff)
+	confirmation := fmt.Sprintf("Chat history for user with ID %d has been cleared.", targetUserID)
+	if targetUser.Username != "" {
+		confirmation = fmt.Sprintf("Chat history for user @%s (ID: %d) has been cleared.", targetUser.Username, targetUserID)
+	}
+	b.sendNotice(ctx, to, confirmation+pendingDeletionNote(pending))
+}
 
-	b.chatMemoriesMu.Lock()
-	if targetUserID == currentUserID {
-		delete(b.chatMemories, chatID)
-	} else if targetChatID != 0 {
-		delete(b.chatMemories, targetChatID)
-	} else {
-		delete(b.chatMemories, targetUserID)
+// clearWholeChat clears the chat /clear was sent in, everyone's messages and
+// the bot's: in one step the conversation is replaced and its turn cancelled
+// before any row goes (beginClear), then the rows up to the cutoff go.
+func (b *Bot) clearWholeChat(ctx context.Context, to replyTarget, userID int64, mark clearMark) {
+	hardDelete := mark.hard
+	cutoff, pending, err := b.clearChat(ctx, hardDelete, to.conv(), mark)
+	if err == nil {
+		// The chat's rows from before rows carried their conversation: a
+		// private chat's, and a group's that has no topics, are all the
+		// conversation's (D3); in a forum, or in a channel's direct-messages
+		// chat, which keys a conversation per user's topic as a forum does
+		// per topic (S11), or a Business chat, which shares its chat ID with
+		// the customer's private chat, only the clearer's own can be told
+		// apart.
+		whole := !to.shared || (to.businessConnectionID == "" && !to.forumChat && !to.directTopic)
+		var more undeleted
+		more, err = b.clearLegacyRows(ctx, hardDelete, cutoff, legacyRows{chatID: to.chatID, userID: userID, whole: whole})
+		pending = pending.with(more)
 	}
-	b.chatMemoriesMu.Unlock()
+	if !b.clearSucceeded(ctx, to, err) {
+		return
+	}
+	InfoLogger.Printf("User %d cleared chat history (hard=%v) in chat %v up to message %d",
+		userID, hardDelete, to.conv(), cutoff)
+	b.sendNotice(ctx, to, "Your chat history has been cleared."+pendingDeletionNote(pending))
+}
 
-	var confirmationMessage string
-	if targetUserID == currentUserID {
-		confirmationMessage = "Your chat history has been cleared."
-	} else {
-		var targetUser User
-		err := b.db.Where("telegram_id = ? AND bot_id = ?", targetUserID, b.botID).First(&targetUser).Error
-		if err == nil && targetUser.Username != "" {
-			confirmationMessage = fmt.Sprintf("Chat history for user @%s (ID: %d) has been cleared.", targetUser.Username, targetUserID)
-		} else {
-			confirmationMessage = fmt.Sprintf("Chat history for user with ID %d has been cleared.", targetUserID)
-		}
+// clearChat clears conversation k whole, everyone's messages and the bot's,
+// files too for a hard clear: beginClear's one step, then the rows up to its
+// cutoff. pending are the files that could not be deleted yet.
+func (b *Bot) clearChat(ctx context.Context, hardDelete bool, k convKey, mark clearMark) (cutoff uint, pending undeleted, err error) {
+	cutoff, release, err := b.beginClearHolding(func(convKey) bool { return false }, k, mark)
+	if err != nil {
+		return 0, undeleted{}, err
 	}
+	defer func() { release(err == nil) }()
+	scope, args := b.convScope(k)
+	scope, args = b.leavingAlbums(k, mark.msgID, scope, args)
+	pending, err = b.deleteClearedRows(ctx, hardDelete, clearReach{through: cutoff, msgID: mark.msgID}, scope, args...)
+	return cutoff, pending, err
+}
 
-	if err := b.sendResponse(ctx, to, confirmationMessage); err != nil {
-		ErrorLogger.Printf("Error sending response: %v", err)
+// leavingAlbums is a clear's scope, query and args, narrowed to leave the
+// rows of conversation k's albums in flight that the clear, sent there as
+// Telegram message msgID, leaves: those sent after it, by their items
+// (albumsSentAfter), whose rows may not name them yet. Those rows are one
+// argument, a JSON array of their ids, however many there are: one argument
+// each would fail the clear past SQLite's limit of 32,766 in a statement
+// (blind H-C1 #2), and a failed clear keeps its memory pinned.
+func (b *Bot) leavingAlbums(k convKey, msgID int, query string, args []any) (string, []any) {
+	if keep := b.albumsSentAfter(k, msgID); len(keep) > 0 {
+		ids, _ := json.Marshal(keep) // a []uint always marshals
+		return query + " AND id NOT IN (SELECT value FROM json_each(?))", append(args, string(ids))
 	}
+	return query, args
+}
+
+// clearDirectChat clears user's private chat with the bot whole, for an
+// admin's /clear <user_id>: every conversation of it (the chat outside
+// topics and each of its topics, D2), everyone's messages and the bot's, in
+// one step (beginClear), then their rows up to its cutoff. pending are the
+// files that could not be deleted yet.
+func (b *Bot) clearDirectChat(ctx context.Context, hardDelete bool, user int64) (cutoff uint, pending undeleted, err error) {
+	inChat := func(k convKey) bool { return k.businessConnectionID == "" && k.chatID == user }
+	cutoff, release, err := b.beginClearHolding(inChat, convKey{chatID: user}, clearMark{})
+	if err != nil {
+		return 0, undeleted{}, err
+	}
+	defer func() { release(err == nil) }()
+	pending, err = b.deleteClearedRows(ctx, hardDelete, clearReach{through: cutoff},
+		"bot_id = ? AND business_connection_id = ? AND chat_id = ?", b.botID, "", user)
+	if err != nil {
+		return 0, pending, err
+	}
+	more, err := b.clearLegacyRows(ctx, hardDelete, cutoff, legacyRows{chatID: user, whole: true}) // D3
+	return cutoff, pending.with(more), err
+}
+
+// legacyRows is the scope of a clear among a chat's rows stored before rows
+// carried their conversation (a NULL business_connection_id, which no
+// conversation loads: convScope): the rows of one user in it, or with whole
+// every row in it, the bot's replies included (R3).
+type legacyRows struct {
+	chatID, userID int64
+	whole          bool
+}
+
+// clearLegacyRows deletes the legacy rows of scope l up to cutoff, as a clear
+// deletes the rest: soft, or for a hard clear permanently, rows soft-deleted
+// before included, with their Files API uploads. They are in no memory.
+//
+// A private chat with the bot had one conversation then as now: a clear of
+// it takes its legacy rows whole, the bot's old replies included, though
+// some of those may be old Business replies to the same customer, which
+// had the same chat ID and cannot be told apart (user decision D3). pending
+// are the files that could not be deleted yet.
+func (b *Bot) clearLegacyRows(ctx context.Context, hardDelete bool, cutoff uint, l legacyRows) (pending undeleted, err error) {
+	query, args := "bot_id = ? AND business_connection_id IS NULL AND chat_id = ?", []any{b.botID, l.chatID}
+	if !l.whole {
+		query, args = query+" AND user_id = ?", append(args, l.userID)
+	}
+	return b.deleteClearedRows(ctx, hardDelete, clearReach{through: cutoff}, query, args...)
+}
+
+// clearOwnMessages is a bare /clear or /clear_hard in a chat other people
+// share from someone with only the :own scope: their own messages in this
+// chat go (clearUserMessages), and the conversation goes on for everyone else.
+func (b *Bot) clearOwnMessages(ctx context.Context, to replyTarget, userID int64, mark clearMark) {
+	k, hardDelete := to.conv(), mark.hard
+	cutoff, pending, err := b.clearUserMessages(ctx, hardDelete, userClear{userID: userID, conv: &k, mark: mark})
+	if err == nil {
+		var more undeleted
+		more, err = b.clearLegacyRows(ctx, hardDelete, cutoff, legacyRows{chatID: to.chatID, userID: userID})
+		pending = pending.with(more)
+	}
+	if !b.clearSucceeded(ctx, to, err) {
+		return
+	}
+	InfoLogger.Printf("User %d cleared their own messages (hard=%v) in chat %v up to message %d",
+		userID, hardDelete, k, cutoff)
+	b.sendNotice(ctx, to, "Your messages in this chat were cleared."+pendingDeletionNote(pending))
+}
+
+// clearUserMessages deletes the user's own rows (user_id = c.userID) in the
+// conversations c covers, from the database and from memory, up to the
+// cutoff beginUserClear takes. In that same step a running turn and a
+// waiting batch that hold their messages are dealt with
+// (stopForRemovalLocked): one answering only their messages, or their own
+// media message, ends silently; one that also answers others restarts
+// without them if it has shown nothing, or else finishes with its reply
+// stored aside; a waiting batch of theirs alone is dropped. pending are the
+// files that could not be deleted yet.
+func (b *Bot) clearUserMessages(ctx context.Context, hardDelete bool, c userClear) (cutoff uint, pending undeleted, err error) {
+	cutoff, err = b.beginUserClear(c)
+	if err != nil {
+		return 0, undeleted{}, err
+	}
+	query, args := c.rows(b)
+	if c.conv != nil {
+		query, args = b.leavingAlbums(*c.conv, c.mark.msgID, query, args)
+	}
+	pending, err = b.deleteClearedRows(ctx, hardDelete, clearReach{through: cutoff, msgID: c.mark.msgID}, query, args...)
+	if err != nil {
+		b.userClearFailed(c, cutoff) // its cutoff kept for the process's life (L1)
+		return 0, pending, err
+	}
+	return cutoff, pending, nil
+}
+
+// clearSucceeded reports whether a clear's err is nil, and otherwise tells
+// the user it failed.
+func (b *Bot) clearSucceeded(ctx context.Context, to replyTarget, err error) bool {
+	if err == nil {
+		return true
+	}
+	ErrorLogger.Printf("Error clearing chat history: %v", err)
+	b.sendNotice(ctx, to, "Sorry, I couldn't clear the chat history.")
+	return false
 }

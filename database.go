@@ -1,9 +1,11 @@
 package main
 
 import (
+	"database/sql"
 	"fmt"
 	"log"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -54,20 +56,12 @@ func initDB() (*gorm.DB, error) {
 		},
 	)
 
-	db, err := gorm.Open(sqlite.Open("data/bot.db?_journal_mode=WAL&_busy_timeout=5000&_foreign_keys=on"), &gorm.Config{
-		Logger: newLogger,
-	})
+	db, err := openDB("data/bot.db", newLogger)
 	if err != nil {
-		return nil, fmt.Errorf("failed to connect to database: %w", err)
+		return nil, err
 	}
 
-	sqlDB, err := db.DB()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get underlying sql.DB: %w", err)
-	}
-	sqlDB.SetMaxOpenConns(1)
-
-	err = db.AutoMigrate(&BotModel{}, &ConfigModel{}, &Message{}, &User{}, &Role{}, &Scope{})
+	err = db.AutoMigrate(schemaModels()...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to migrate database schema: %w", err)
 	}
@@ -86,7 +80,82 @@ func initDB() (*gorm.DB, error) {
 		return nil, fmt.Errorf("createDefaultScopes: %w", err)
 	}
 
+	// What a process that ended uncleanly erased in its last minute is
+	// still in the log (blind H-B1 r3 #4).
+	truncateAtStart(db)
+
 	return db, nil
+}
+
+// openDB opens the SQLite database at path as the bot runs it: WAL, a busy
+// timeout, foreign keys, secure delete, a bounded log, and one connection,
+// logging through log (none given: GORM's silent logger).
+//
+// Secure delete (blind H-B1 #4) has SQLite overwrite with zeros what a
+// statement deletes, on its page and on a page it frees: a message deleted
+// for good (a /clear_hard, a Business deletion, the retention sweep) leaves
+// no copy of its text in the file. FAST would leave whole pages freed with
+// their content, as the sweep frees them; the price of on is writing those
+// pages. The write-ahead log keeps a copy until the maintenance loop
+// truncates it (checkpointErased); every connection keeps it to
+// journalSizeLimit. Content deleted before secure delete was on stays in
+// the file's free pages until an operator runs VACUUM (README, Storage).
+func openDB(path string, log ...logger.Interface) (*gorm.DB, error) {
+	config := &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)}
+	if len(log) > 0 {
+		config.Logger = log[0]
+	}
+	dsn := fmt.Sprintf("%s?_journal_mode=WAL&_busy_timeout=%d&_foreign_keys=on&_secure_delete=on", path, dbBusyTimeout)
+	connector, err := sqliteConnector(dsn, fmt.Sprintf("PRAGMA journal_size_limit = %d", journalSizeLimit))
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to database: %w", err)
+	}
+	db, err := gorm.Open(sqlite.New(sqlite.Config{Conn: sql.OpenDB(connector)}), config)
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to database: %w", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get underlying sql.DB: %w", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	return db, nil
+}
+
+// chunkRows is how many rows one statement of a long write that runs on
+// its own (dropStaleJournal, blankOldKeptRows) changes at most, and
+// chunkRowsPerRun how many one run of it changes: neither ever holds the
+// bot's only connection long while the bot polls (scoped H-B1 r3 F7), and
+// what is left goes to the next run.
+const (
+	chunkRows       = deletionChunk
+	chunkRowsPerRun = 20 * chunkRows
+)
+
+// inChunks changes rows chunkRows at a time: next reads the IDs of the
+// next chunk's rows, in order, and change changes those rows, until a
+// chunk is short, a statement fails, or chunkRowsPerRun rows are changed.
+// It returns how many were, and more, set when it stopped at that bound.
+func inChunks(next func() ([]uint, error), change func(ids []uint) error) (changed int64, more bool, err error) {
+	for changed < chunkRowsPerRun {
+		ids, err := next()
+		if err == nil && len(ids) > 0 {
+			err = change(slices.Compact(ids))
+		}
+		if err != nil {
+			return changed, false, err
+		}
+		changed += int64(len(ids))
+		if len(ids) < chunkRows {
+			return changed, false, nil
+		}
+	}
+	return changed, true, nil
+}
+
+// schemaModels are the models the database holds a table of.
+func schemaModels() []any {
+	return []any{&BotModel{}, &ConfigModel{}, &Message{}, &User{}, &Role{}, &Scope{}, &FileCleanup{}, &Install{}, &UploadJournal{}, &Video{}}
 }
 
 func createDefaultScopes(db *gorm.DB) error {

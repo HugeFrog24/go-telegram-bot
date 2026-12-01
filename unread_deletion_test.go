@@ -1,0 +1,323 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/go-telegram/bot/models"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// Q1 (H-B2 r5, scoped SR4-1, blind r4 #1 and #3): a Business deletion whose
+// rows cannot be read does all the handler does once it reads them: the
+// possibly delivered step (ruling R-f), at once in memory and on the
+// running turn, and on the tick from the rows it reads; the deletion; and
+// the hand replies' restoration (D5), off the tick. Its possibly delivered
+// step takes no reply filed after it.
+
+// maybeReplyIn files, in shopChat, a reply that may have gone out with no
+// Telegram id (PossiblyDelivered), answering the customer's message tg,
+// question, stored first.
+func maybeReplyIn(t *testing.T, b *Bot, tg int, question, text string) Message {
+	t.Helper()
+	storeTgIn(t, b, shopChat, tg, question)
+	return fileMaybeReply(t, b, text)
+}
+
+// fileMaybeReply files, in shopChat, a reply that may have gone out with no
+// Telegram id, answering what is waiting there.
+func fileMaybeReply(t *testing.T, b *Bot, text string) Message {
+	t.Helper()
+	turn := filingTurn(t, b, shopChat)
+	b.noteSent(turn, delivered{text: text, maybe: true})
+	reply, err := b.recordTurnReply(turn, shopChat, text)
+	require.NoError(t, err)
+	b.finishTurn(turn)
+	require.Contains(t, memoryIn(b, shopChat), text)
+	return reply
+}
+
+// unloadShop drops shopChat's memory, as an unload would, its debt kept:
+// the next read loads it.
+func unloadShop(b *Bot) {
+	b.chatMemoriesMu.Lock()
+	defer b.chatMemoriesMu.Unlock()
+	delete(b.chatMemories, shopChat)
+}
+
+// Scoped SP1 and blind r4 BP1a, inverted: message 900, which no row stands
+// for and may be the reply's, takes it out of memory at once, and the tick
+// deletes it for good.
+func TestDeletionDebt_APossiblyDeliveredReplyGoesWithADeletionWhoseRowsReadFails(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	maybeReplyIn(t, b, 31, "QUESTION", "REPLY THAT MAY HAVE GONE OUT")
+	reads := failRowsRead(t, b.db, "json_each")
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 900))
+	waitAllIdle(t, b)
+	assert.NotContains(t, memoryIn(b, shopChat), "REPLY THAT MAY HAVE GONE OUT", "out of memory at once")
+	unloadShop(b)
+	assert.NotContains(t, memoryIn(b, shopChat), "REPLY THAT MAY HAVE GONE OUT", "a load leaves it out")
+	reads.Store(false)
+	b.payDebts()
+	assert.False(t, owes(b, shopChat))
+	assert.False(t, storedAnywhere(t, b, "REPLY THAT MAY HAVE GONE OUT"), "deleted for good")
+	assert.Equal(t, []string{"QUESTION"}, memoryIn(restarted(t, b), shopChat))
+}
+
+// Scoped SP1b and blind r4 BP1b, inverted: the reply still in flight as
+// that deletion comes finds the note it leaves on its turn
+// (noteUnplacedDeletion), and goes once filed.
+func TestDeletionDebt_AnInFlightPossiblyDeliveredReplyGoesWithADeletionWhoseRowsReadFails(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	storeTgIn(t, b, shopChat, 31, "QUESTION")
+	turn := filingTurn(t, b, shopChat)
+	b.noteSent(turn, delivered{text: "REPLY IN FLIGHT", maybe: true})
+	reads := failRowsRead(t, b.db, "json_each")
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 900))
+	reads.Store(false)
+	_, err := b.recordTurnReply(turn, shopChat, "REPLY IN FLIGHT")
+	require.NoError(t, err)
+	b.finishTurn(turn)
+	waitAllIdle(t, b)
+	b.payDebts()
+	assert.False(t, owes(b, shopChat))
+	assert.False(t, storedAnywhere(t, b, "REPLY IN FLIGHT"), "the note took it")
+	assert.NotContains(t, memoryIn(b, shopChat), "REPLY IN FLIGHT")
+	assert.Equal(t, []string{"QUESTION"}, memoryIn(restarted(t, b), shopChat))
+}
+
+// Scoped SP2, inverted: the owner's hand reply deleted while the rows' read
+// fails: once the tick applies the deletion, what it answered is unanswered
+// again and the bot answers it (D5), off the tick.
+func TestDeletionDebt_AHandReplyDeletedAsItsRowsReadFailsBringsBackTheQuestion(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	stub := newAnthropicStub(t, candleFarmStream())
+	b, _ := historyTestBot(t, stub)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	b.config.DebounceMs = int(bufferOnly / time.Millisecond)
+	b.handleUpdate(context.Background(), nil, businessText("bc1", 80, customer, "CUSTOMER: price?"))
+	b.handleUpdate(context.Background(), nil, ownerText(81, "OWNER: wrong chat, sorry"))
+	require.False(t, b.hasPendingIntake(shopChat), "stood down")
+	reads := failRowsRead(t, b.db, "json_each")
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 81))
+	settle(t, b)
+	assert.Empty(t, stub.requestBetas(), "not before its rows are read")
+	reads.Store(false)
+	b.payDebts()
+	b.maintaining.Wait() // the hand replies' step, off the tick
+	settle(t, b)
+	assert.False(t, owes(b, shopChat))
+	assert.False(t, storedAnywhere(t, b, "OWNER: wrong chat, sorry"), "the hand reply went for good")
+	require.Len(t, stub.requestBetas(), 1, "the question is answered")
+	row := storedRow(t, b, customer.ID, "CUSTOMER: price?")
+	assert.Zero(t, row.StoodDownBy)
+	assert.NotNil(t, row.AnsweredOn, "by the bot now")
+}
+
+// Blind r4 #3 (BP8), inverted: a possibly delivered reply filed after a
+// deletion whose lookup failed cannot be the message it deleted: neither
+// the debt's hide (as it joins, on a load) nor its payment takes it, while
+// the one filed before goes (the later one answers an older message: a
+// turn restarted, say). Each lookup's failure: the rows', and the
+// possibly delivered replies'.
+func TestDeletionDebt_APossiblyDeliveredReplyFiledAfterAnUnreadDeletionStays(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, read := range []string{"json_each", "possibly_delivered"} {
+		t.Run(read, func(t *testing.T) {
+			b, _ := historyTestBot(t, nil)
+			_ = captureInfo(t)
+			_ = captureErrors(t)
+			maybeReplyIn(t, b, 31, "QUESTION", "EARLIER REPLY")
+			storeTgIn(t, b, shopChat, 32, "QUESTION 2")
+			reads := failRowsRead(t, b.db, read)
+			b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 900))
+			waitAllIdle(t, b)
+			reads.Store(false)
+			require.True(t, owes(b, shopChat))
+			fileMaybeReply(t, b, "LATER REPLY, NOT DELETED") // the first row stored since
+			unloadShop(b)
+			assert.Equal(t, []string{"QUESTION", "QUESTION 2", "LATER REPLY, NOT DELETED"}, memoryIn(b, shopChat), "a load keeps the later one")
+			b.payDebts()
+			assert.False(t, owes(b, shopChat))
+			assert.False(t, storedAnywhere(t, b, "EARLIER REPLY"), "the earlier one went")
+			assert.True(t, storedAnywhere(t, b, "LATER REPLY, NOT DELETED"), "the later one stays")
+			assert.Equal(t, []string{"QUESTION", "QUESTION 2", "LATER REPLY, NOT DELETED"}, memoryIn(restarted(t, b), shopChat))
+		})
+	}
+}
+
+// The bound starts from the rows stored before the bot started: after a
+// restart, before it stores anything, a deletion whose rows' read fails
+// still takes the possibly delivered reply filed before.
+func TestDeletionDebt_AfterARestartAnUnreadDeletionReachesTheRepliesFiledBefore(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	maybeReplyIn(t, b, 31, "QUESTION", "EARLIER REPLY")
+	b = restarted(t, b)
+	reads := failRowsRead(t, b.db, "json_each")
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 900))
+	waitAllIdle(t, b)
+	require.True(t, owes(b, shopChat))
+	reads.Store(false)
+	b.payDebts()
+	assert.False(t, owes(b, shopChat))
+	assert.False(t, storedAnywhere(t, b, "EARLIER REPLY"), "taken")
+}
+
+// The payment does the handler's possibly delivered step on the rows it
+// reads (newestUnplaced): a record of message 900 alone, owed with no
+// possibly delivered replies of its own (as for a message the bot refused
+// as the deletion came) and no bound on them, takes the reply 900 may be,
+// as no row stands for it.
+func TestDeletionDebt_ThePaymentTakesTheRepliesAMessageNoRowStandsForMayBe(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	maybeReplyIn(t, b, 31, "QUESTION", "REPLY THAT MAY HAVE GONE OUT")
+	b.owe(shopChat, owedUnread, []uint{900}, owedWrite{gone: map[int]bool{900: true}})
+	b.payDebts()
+	assert.False(t, owes(b, shopChat))
+	assert.False(t, storedAnywhere(t, b, "REPLY THAT MAY HAVE GONE OUT"), "taken at the payment")
+}
+
+// Scoped M4: the payment's read of the possibly delivered replies fails:
+// the record stays owed, and the next tick pays it.
+func TestDeletionDebt_APaymentWhosePossiblyDeliveredReadFailsStaysOwed(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	maybeReplyIn(t, b, 31, "QUESTION", "REPLY THAT MAY HAVE GONE OUT")
+	rowsRead := failRowsRead(t, b.db, "json_each")
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 900))
+	waitAllIdle(t, b)
+	rowsRead.Store(false)
+	maybeRead := failRowsRead(t, b.db, "possibly_delivered")
+	assert.Zero(t, b.payDebts())
+	assert.True(t, owes(b, shopChat), "still owed")
+	assert.True(t, storedAnywhere(t, b, "REPLY THAT MAY HAVE GONE OUT"))
+	maybeRead.Store(false)
+	b.payDebts()
+	assert.False(t, owes(b, shopChat))
+	assert.False(t, storedAnywhere(t, b, "REPLY THAT MAY HAVE GONE OUT"), "deleted for good")
+}
+
+// Q5 (blind r4 #6 BP9, inverted): a photo whose deletion is owed, its rows'
+// read having failed (or its soft delete), is not live for its upload: it
+// is neither uploaded nor, after its download, kept.
+func TestDeletionDebt_APhotoWhoseDeletionIsOwedIsNotUploaded(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, owed := range []string{"unread", "delete"} {
+		t.Run(owed, func(t *testing.T) {
+			b, _ := historyTestBot(t, newAnthropicStub(t))
+			_ = captureInfo(t)
+			_ = captureErrors(t)
+			b.getOrCreateChatMemory(shopChat)
+			to := replyTarget{chatID: shopChat.chatID, businessConnectionID: shopChat.businessConnectionID}
+			row, err := b.storeMediaArrival(&models.Message{ID: 55, From: customer, Chat: models.Chat{ID: customer.ID, Type: models.ChatTypePrivate}, Caption: "PHOTO"}, to, 55, nil)
+			require.NoError(t, err)
+			require.True(t, b.photoRowLive(row))
+			var arm interface{ Store(bool) }
+			if owed == "unread" {
+				arm = failRowsRead(t, b.db, "json_each")
+			} else {
+				arm = failMessageDeletes(t, b.db, true, true)
+			}
+			b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 55))
+			waitAllIdle(t, b)
+			arm.Store(false)
+			require.True(t, owes(b, shopChat))
+			assert.False(t, b.photoRowLive(row), "its deletion is owed")
+		})
+	}
+}
+
+// Q7 (scoped SR4-8 M2): an unread deletion owed again under the same key
+// (a deletion of the same first message) keeps the messages it owed: the
+// payment deletes them all.
+func TestDeletionDebt_AnUnreadDeletionOwedAgainKeepsWhatItOwed(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	for _, tg := range []int{5, 6, 7} {
+		storeTgIn(t, b, shopChat, tg, fmt.Sprintf("MESSAGE %d", tg))
+	}
+	reads := failRowsRead(t, b.db, "json_each")
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 5, 6))
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 5, 7))
+	waitAllIdle(t, b)
+	assert.Empty(t, memoryIn(b, shopChat))
+	reads.Store(false)
+	b.payDebts()
+	assert.False(t, owes(b, shopChat))
+	for _, tg := range []int{5, 6, 7} {
+		assert.False(t, storedAnywhere(t, b, fmt.Sprintf("MESSAGE %d", tg)), "message %d deleted for good", tg)
+	}
+}
+
+// Q7 (scoped SR4-8 M3): owed again with an older newest message, an unread
+// deletion keeps the possibly delivered replies it hides: a load still
+// leaves the reply out.
+func TestDeletionDebt_AnUnreadDeletionOwedAgainKeepsTheRepliesItHides(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	storeTgIn(t, b, shopChat, 5, "MESSAGE 5")
+	maybeReplyIn(t, b, 31, "QUESTION", "REPLY THAT MAY HAVE GONE OUT")
+	reads := failRowsRead(t, b.db, "json_each")
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 5, 900))
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 5))
+	waitAllIdle(t, b)
+	unloadShop(b)
+	assert.Equal(t, []string{"QUESTION"}, memoryIn(b, shopChat), "a load leaves the reply out")
+	reads.Store(false)
+	b.payDebts()
+	assert.False(t, owes(b, shopChat))
+	assert.False(t, storedAnywhere(t, b, "REPLY THAT MAY HAVE GONE OUT"))
+}
+
+// Q7 (scoped SR4-8 M6): an unread deletion's payment counts 2 against the
+// tick's cap: after 63 payments of one, it waits for the next tick.
+func TestDeletionDebt_AnUnreadPaymentCountsTwoAgainstTheCap(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	storeTgIn(t, b, shopChat, 21, "DELETED")
+	reads := failRowsRead(t, b.db, "json_each")
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 21))
+	waitAllIdle(t, b)
+	reads.Store(false)
+	for c := range debtTickStatements - 1 { // paid before shopChat's
+		b.owe(chatKey(int64(60000+c)), owedDelete, []uint{uint(900000 + c)}, owedWrite{})
+	}
+	assert.Equal(t, debtTickStatements-1, b.payDebts())
+	assert.Equal(t, 1, unreadRecords(b), "past the cap")
+	b.payDebts()
+	assert.False(t, owes(b, shopChat))
+	assert.False(t, storedAnywhere(t, b, "DELETED"))
+}
+
+// Q7 (scoped SR4-8 M12): the possibly delivered step's boundary: a reply
+// that answers the newest message the deletion names went out after it,
+// so it is not that message: the deletion of the question alone, its rows
+// unread, leaves the reply in memory and its row.
+func TestDeletionDebt_AnUnreadDeletionOfTheQuestionLeavesItsPossiblyDeliveredReply(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	maybeReplyIn(t, b, 31, "QUESTION", "REPLY THAT MAY HAVE GONE OUT")
+	reads := failRowsRead(t, b.db, "json_each")
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 31))
+	waitAllIdle(t, b)
+	assert.Equal(t, []string{"REPLY THAT MAY HAVE GONE OUT"}, memoryIn(b, shopChat), "the question alone left")
+	reads.Store(false)
+	b.payDebts()
+	assert.False(t, owes(b, shopChat))
+	assert.False(t, storedAnywhere(t, b, "QUESTION"))
+	assert.True(t, storedAnywhere(t, b, "REPLY THAT MAY HAVE GONE OUT"))
+}

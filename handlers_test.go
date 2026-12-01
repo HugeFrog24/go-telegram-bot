@@ -12,6 +12,7 @@ import (
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 	"github.com/stretchr/testify/assert"
+	"golang.org/x/time/rate"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
@@ -58,6 +59,7 @@ func TestHandleUpdate_NewChat(t *testing.T) {
 
 	b, err := NewBot(db, config, mockClock, mockTgClient)
 	assert.NoError(t, err)
+	useAnthropicStub(b, newAnthropicStub(t, candleFarmStream()))
 
 	testCases := []struct {
 		name       string
@@ -67,12 +69,12 @@ func TestHandleUpdate_NewChat(t *testing.T) {
 		{
 			name:       "Owner First Message",
 			userID:     123,
-			wantSubstr: "Anthropic call failed:",
+			wantSubstr: "Open the Farm tab.",
 		},
 		{
 			name:       "Regular User First Message",
 			userID:     456,
-			wantSubstr: "I'm sorry, I'm having trouble processing your request right now.",
+			wantSubstr: "Open the Farm tab.",
 		},
 	}
 
@@ -327,7 +329,7 @@ func TestClearChatHistory(t *testing.T) {
 				return &models.Message{}, nil
 			}
 
-			b.clearChatHistory(context.Background(), replyTarget{chatID: chatID, businessConnectionID: tc.businessConnID}, tc.currentUserID, tc.targetUserID, tc.targetChatID, tc.hardDelete)
+			b.clearChatHistory(context.Background(), replyTarget{chatID: chatID, businessConnectionID: tc.businessConnID}, profile{id: tc.currentUserID}, tc.targetUserID, tc.targetChatID, tc.hardDelete, 0)
 
 			assert.Equal(t, tc.expectedMsg, sentMessage)
 
@@ -559,13 +561,30 @@ func getUsernameByID(id int64) string {
 	}
 }
 
-func setupTestDB(t *testing.T) *gorm.DB {
+// openTestDB opens an in-memory database for the test, closed when the test
+// ends: one left open per test kept every row of every test in memory, gigabytes
+// over a long -count run.
+func openTestDB(t *testing.T) (*gorm.DB, error) {
+	t.Helper()
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		return nil, err
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		return nil, err
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	return db, nil
+}
+
+func setupTestDB(t *testing.T) *gorm.DB {
+	db, err := openTestDB(t)
 	if err != nil {
 		t.Fatalf("Failed to open test database: %v", err)
 	}
 
-	err = db.AutoMigrate(&BotModel{}, &ConfigModel{}, &Message{}, &User{}, &Role{}, &Scope{})
+	err = db.AutoMigrate(schemaModels()...)
 	if err != nil {
 		t.Fatalf("Failed to migrate database schema: %v", err)
 	}
@@ -580,6 +599,10 @@ func setupTestDB(t *testing.T) *gorm.DB {
 
 	return db
 }
+
+// testShopID is the business account whose connections test Business chats
+// come through.
+const testShopID = int64(4242)
 
 func setupBotForTest(t *testing.T, ownerID int64) (*Bot, *MockTelegramClient) {
 	t.Helper()
@@ -597,7 +620,15 @@ func setupBotForTest(t *testing.T, ownerID int64) (*Bot, *MockTelegramClient) {
 		SystemPrompts:   make(map[string]string),
 		Active:          true,
 	}
+	// Business chats in tests come through connections the test shop made,
+	// which the bot serves (B8).
+	config.Business = &BusinessConfig{AllowedConnectionUsers: []int64{testShopID}}
 	mockTgClient := &MockTelegramClient{}
+	mockTgClient.GetBusinessConnectionFunc = func(_ context.Context, p *bot.GetBusinessConnectionParams) (*models.BusinessConnection, error) {
+		id, _ := p.BusinessConnectionID.(string)
+		return &models.BusinessConnection{ID: id, User: models.User{ID: testShopID}, IsEnabled: true,
+			Rights: &models.BusinessBotRights{CanReply: true, CanDeleteSentMessages: true}}, nil
+	}
 	botModel := &BotModel{Identifier: config.ID, Name: config.ID}
 	assert.NoError(t, db.Create(botModel).Error)
 	assert.NoError(t, db.Create(&ConfigModel{
@@ -613,6 +644,15 @@ func setupBotForTest(t *testing.T, ownerID int64) (*Bot, *MockTelegramClient) {
 	b, err := NewBot(db, config, mockClock, mockTgClient)
 	assert.NoError(t, err)
 	if b != nil {
+		// Telegram's time, as getMe's answer gives it at startup.
+		b.noteServerTime(mockClock.Now())
+		b.lookupBackoff = 5 * time.Millisecond // a failed connection lookup's retries
+		// The inline Files deletes at no pace (the process's is shared by
+		// every test): a test of the pace sets its own.
+		b.inlinePace = rate.NewLimiter(rate.Inf, 1)
+		// The video store in a directory of the test's own, never the
+		// repository's data/videos.
+		b.videoRoot = filepath.Join(t.TempDir(), "videos")
 		t.Cleanup(func() { stopPendingTimers(b) })
 	}
 	return b, mockTgClient
@@ -623,9 +663,9 @@ func setupBotForTest(t *testing.T, ownerID int64) (*Bot, *MockTelegramClient) {
 // run and drive a turn against that test's mocks.
 func stopPendingTimers(b *Bot) {
 	b.intakeBuffersMu.Lock()
-	chats := make([]int64, 0, len(b.intakeBuffers))
-	for chatID := range b.intakeBuffers {
-		chats = append(chats, chatID)
+	chats := make([]convKey, 0, len(b.intakeBuffers))
+	for k := range b.intakeBuffers {
+		chats = append(chats, k)
 	}
 	b.intakeBuffersMu.Unlock()
 	for _, chatID := range chats {
@@ -638,6 +678,9 @@ func stopPendingTimers(b *Bot) {
 	for mediaGroupID, album := range b.albumBuffers {
 		if album.timer != nil {
 			album.timer.Stop()
+		}
+		if album.release != nil {
+			album.release()
 		}
 		delete(b.albumBuffers, mediaGroupID)
 	}
@@ -707,7 +750,7 @@ func TestAnthropicErrorResponse(t *testing.T) { //NOSONAR go:S100 -- underscore 
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			resp := b.anthropicErrorResponse(tc.err, tc.userID)
+			resp := b.anthropicErrorReplyIn(replyTarget{chatID: tc.userID}, tc.err, tc.userID)
 			assert.Contains(t, resp, tc.wantSubstr)
 			if tc.wantMissing != "" {
 				assert.NotContains(t, resp, tc.wantMissing)

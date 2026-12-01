@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"strings"
+	"errors"
 	"sync"
 	"time"
 
@@ -19,9 +19,6 @@ const (
 	// untouched; whether updates extend it is undocumented, so this keeps
 	// well inside that either way.
 	draftKeepaliveInterval = 10 * time.Second
-	// telegramMessageLimit is the text cap, in characters, for both drafts
-	// and sent messages.
-	telegramMessageLimit = 4096
 )
 
 // draftEligible reports whether a turn may stream into a Telegram draft.
@@ -42,6 +39,10 @@ func (b *Bot) draftEligible(to replyTarget) bool {
 // text and signals; the sender throttles, keeps the draft alive through silent
 // stretches, and goes quiet after the first failure so a broken draft degrades
 // to a plain final message.
+//
+// Before each call the sender hands the draft over (hand): from then on it
+// counts as shown, whether or not the call comes back, as Telegram may show
+// it either way (blind H-A #1). d.mu may be taken under Bot.turnsMu.
 type draftStream struct {
 	b         *Bot
 	to        replyTarget
@@ -49,7 +50,9 @@ type draftStream struct {
 	interval  time.Duration
 	keepalive time.Duration
 	after     func(time.Duration) <-chan time.Time // how the sender sleeps; time.After outside tests
-	onFirst   func()
+	// hand is asked, right before a draft of text goes out, whether it may
+	// (Bot.handDraft); nil lets every draft go.
+	hand func(text string) bool
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -65,7 +68,7 @@ type draftStream struct {
 
 // newDraftStream builds the stream; start launches the sender. The two are
 // separate so tests can shorten the intervals before anything runs.
-func (b *Bot) newDraftStream(parent context.Context, to replyTarget, draftID string, onFirst func()) *draftStream {
+func (b *Bot) newDraftStream(parent context.Context, to replyTarget, draftID string, hand func(text string) bool) *draftStream {
 	ctx, cancel := context.WithCancel(parent)
 	return &draftStream{
 		b:         b,
@@ -74,7 +77,7 @@ func (b *Bot) newDraftStream(parent context.Context, to replyTarget, draftID str
 		interval:  b.draftInterval,
 		keepalive: b.draftKeepalive,
 		after:     b.draftAfter,
-		onFirst:   onFirst,
+		hand:      hand,
 		ctx:       ctx,
 		cancel:    cancel,
 		kick:      make(chan struct{}, 1),
@@ -91,22 +94,42 @@ func (d *draftStream) start() { go d.run() }
 // draft showed turned out to be a progress note. From then on current is ""
 // and the draft is not kept alive, until answer text arrives again.
 func (d *draftStream) update(text string) {
-	d.mu.Lock()
-	d.latest = text
-	if text == "" {
-		d.shown = ""
-	}
-	d.mu.Unlock()
+	d.setLatest(text)
 	select {
 	case d.kick <- struct{}{}:
 	default:
 	}
 }
 
+// setLatest records text as the newest reply text, under d.mu.
+func (d *draftStream) setLatest(text string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.latest = text
+	if text == "" {
+		d.shown = ""
+	}
+}
+
+// isLatest reports whether text is still the newest reply text, under d.mu.
+func (d *draftStream) isLatest(text string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.latest == text
+}
+
+// texts is the newest reply text and the text on screen, under d.mu.
+func (d *draftStream) texts() (latest, shown string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.latest, d.shown
+}
+
 // run is the sender loop: wake on new text or on the keepalive deadline,
 // respect the throttle, send the newest text, repeat until closed or failed.
 func (d *draftStream) run() {
 	defer close(d.done)
+	defer d.b.recoverPanic("draft")
 
 	var lastSend time.Time
 	for {
@@ -131,9 +154,7 @@ func (d *draftStream) run() {
 			}
 		}
 
-		d.mu.Lock()
-		text, shown := d.latest, d.shown
-		d.mu.Unlock()
+		text, shown := d.texts()
 		if text == "" {
 			// Nothing to show, and an empty draft is never sent. Disarm the
 			// keepalive until answer text arrives; that send is a first one.
@@ -151,21 +172,26 @@ func (d *draftStream) run() {
 }
 
 // send performs one sendMessageDraft call and reports whether the draft is
-// still usable afterwards.
+// still usable afterwards. A draft its turn will not have shown any more
+// (hand) is not sent; the draft stays usable.
 func (d *draftStream) send(text string) bool {
-	text = clampRunes(text, telegramMessageLimit)
+	if hook := d.b.beforeDraft.Load(); hook != nil {
+		(*hook)()
+	}
+	if d.hand != nil && !d.hand(text) {
+		return true
+	}
+	text = clampToTelegram(text)
 	_, err := d.b.tgBot.SendMessageDraft(d.ctx, &bot.SendMessageDraftParams{
 		ChatID:          d.to.chatID,
-		MessageThreadID: d.to.threadID,
+		MessageThreadID: d.to.messageThread(),
 		DraftID:         d.draftID,
 		Text:            text,
 		CanStop:         true,
 		KeepOnStop:      true,
 	})
 	if err != nil {
-		d.mu.Lock()
-		d.failed = true
-		d.mu.Unlock()
+		d.markFailed()
 		if d.ctx.Err() == nil {
 			// Cosmetic from here on: the final message is still sent.
 			InfoLogger.Printf("[%s] draft %s for chat %d failed, falling back to final message only: %v",
@@ -174,16 +200,26 @@ func (d *draftStream) send(text string) bool {
 		return false
 	}
 
+	d.markShown(text)
+	return true
+}
+
+// markFailed records that a draft call failed, under d.mu.
+func (d *draftStream) markFailed() {
 	d.mu.Lock()
-	first := d.shown == ""
-	if d.latest != "" { // else the text became a progress note while in flight
+	defer d.mu.Unlock()
+	d.failed = true
+}
+
+// markShown records text as on screen after a draft call, unless the reply
+// became a progress note, or a redo dropped it, while the call was in
+// flight, under d.mu.
+func (d *draftStream) markShown(text string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.latest != "" {
 		d.shown = text
 	}
-	d.mu.Unlock()
-	if first && d.onFirst != nil {
-		d.onFirst()
-	}
-	return true
 }
 
 // current returns the answer text the user has actually seen.
@@ -215,11 +251,12 @@ type replyOutput struct {
 	partial    func() string
 	dropStatus func() // delete the status message now and end notes; idempotent; no-op when off
 	close      func()
+	onLookups  func(string) // the call's record of its lookups, for the reply's row (lookupSink)
 }
 
 // sinks is what the turn's model call writes into.
 func (o replyOutput) sinks() replySinks {
-	return replySinks{onSegment: o.onSegment, onProgress: o.onProgress, onNote: o.onNote}
+	return replySinks{onSegment: o.onSegment, onProgress: o.onProgress, onNote: o.onNote, onLookups: o.onLookups}
 }
 
 // newReplyOutput builds the turn's sink. With notes on, the status line's
@@ -232,6 +269,7 @@ func (b *Bot) newReplyOutput(turnCtx context.Context, turn *chatTurn, req turnRe
 	if status := b.startStatusLine(turnCtx, req.ctx, to); status != nil {
 		out = out.withStatus(status, drafting)
 	}
+	out.onLookups = b.lookupSink(turn)
 	return out
 }
 
@@ -240,14 +278,19 @@ func (b *Bot) newReplyOutput(turnCtx context.Context, turn *chatTurn, req turnRe
 func (b *Bot) newAnswerOutput(turnCtx context.Context, turn *chatTurn, to replyTarget, drafting bool) replyOutput {
 	if drafting {
 		draftID := turn.draftIDString()
-		d := b.newDraftStream(turnCtx, to, draftID, func() { b.markCommitted(turn) })
-		b.setTurnDraft(turn, draftID)
+		var d *draftStream
+		d = b.newDraftStream(turnCtx, to, draftID, func(text string) bool { return b.handDraft(turn, d, text) })
+		b.setTurnDraft(turn, draftID, func() { d.setLatest("") })
 		d.start()
 		return replyOutput{
 			onProgress: d.update,
 			finish: func(ctx context.Context, joined string) error {
 				d.close()
-				return b.sendLongMessage(ctx, to, joined)
+				// A /clear that landed while the last draft call was out
+				// stopped the turn: its reply answers a history that is
+				// gone, and does not go out (claimReply).
+				_, err := b.sendReply(ctx, turn, to, joined, replyPart)
+				return err
 			},
 			partial:    d.current,
 			dropStatus: noStatus,
@@ -257,8 +300,16 @@ func (b *Bot) newAnswerOutput(turnCtx context.Context, turn *chatTurn, to replyT
 
 	return replyOutput{
 		onSegment: func(seg string) error {
-			b.markCommitted(turn)
-			return b.sendOneSegment(turnCtx, to, seg)
+			if turnCtx.Err() != nil {
+				// Cancelled (restart, Stop, /clear): the stream may still hold
+				// text that arrived first, but nothing more goes out.
+				return nil
+			}
+			_, err := b.sendReply(turnCtx, turn, to, seg, replyPart)
+			if errors.Is(err, errDeliveryBroken) {
+				return nil // a segment before it was lost, and logged: nothing more goes out
+			}
+			return err
 		},
 		finish:     func(context.Context, string) error { return nil },
 		partial:    func() string { return "" },
@@ -340,49 +391,6 @@ func (b *Bot) startStatusLine(turnCtx, deliverCtx context.Context, to replyTarge
 	status := b.newStatusLine(turnCtx, deliverCtx, to)
 	status.start()
 	return status
-}
-
-// sendLongMessage delivers text as one message, or as few as the character
-// cap allows, splitting on paragraph and line boundaries before cutting words.
-func (b *Bot) sendLongMessage(ctx context.Context, to replyTarget, text string) error {
-	for _, chunk := range splitTelegramMessage(text, telegramMessageLimit) {
-		if err := b.sendOneSegment(ctx, to, chunk); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// splitTelegramMessage splits text into pieces of at most limit runes,
-// preferring paragraph breaks, then line breaks, then spaces.
-func splitTelegramMessage(text string, limit int) []string {
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return nil
-	}
-	var out []string
-	for {
-		off := runeOffset(text, limit)
-		if off < 0 {
-			return append(out, text)
-		}
-		window := text[:off]
-		cut := -1
-		for _, sep := range []string{"\n\n", "\n", " "} {
-			if i := strings.LastIndex(window, sep); i > 0 {
-				cut = i
-				break
-			}
-		}
-		if cut < 0 {
-			cut = off
-		}
-		out = append(out, strings.TrimSpace(text[:cut]))
-		text = strings.TrimSpace(text[cut:])
-		if text == "" {
-			return out
-		}
-	}
 }
 
 // runeOffset returns the byte offset just past the n-th rune of s, or -1 when

@@ -16,3 +16,6 @@ bot.db
 # All config files except for the default
 config/*
 !config/default.json
+
+# Stored videos (the video store, data/videos by default)
+data/videos/

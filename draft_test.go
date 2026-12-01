@@ -45,20 +45,20 @@ const testDraftInterval = 40 * time.Millisecond
 
 // buildTestDraft builds a draft stream against rec without starting its
 // sender, so a test can adjust it first.
-func buildTestDraft(t *testing.T, rec *draftRecorder, onFirst func()) *draftStream {
+func buildTestDraft(t *testing.T, rec *draftRecorder, hand func(string) bool) *draftStream {
 	t.Helper()
 	b, mockTg := setupBotForTest(t, 123)
 	mockTg.SendMessageDraftFunc = rec.send
-	d := b.newDraftStream(context.Background(), replyTarget{chatID: 123}, "7", onFirst)
+	d := b.newDraftStream(context.Background(), replyTarget{chatID: 123}, "7", hand)
 	d.interval = testDraftInterval
 	d.keepalive = time.Hour
 	t.Cleanup(d.close)
 	return d
 }
 
-func newTestDraft(t *testing.T, rec *draftRecorder, onFirst func()) *draftStream {
+func newTestDraft(t *testing.T, rec *draftRecorder, hand func(string) bool) *draftStream {
 	t.Helper()
-	d := buildTestDraft(t, rec, onFirst)
+	d := buildTestDraft(t, rec, hand)
 	d.start()
 	return d
 }
@@ -123,11 +123,26 @@ func TestDraftStream_ParamsCarryStopButton(t *testing.T) { //NOSONAR go:S100 -- 
 	assert.True(t, p.KeepOnStop)
 }
 
-func TestDraftStream_OnFirstFiresOnce(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	rec := &draftRecorder{}
+// Blind H-A #1: every draft is handed over, its turn told, before its call
+// goes to Telegram, not once the call comes back.
+func TestDraftStream_EachDraftIsHandedOverBeforeItsCall(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	var mu sync.Mutex
-	fired := 0
-	d := newTestDraft(t, rec, func() { mu.Lock(); fired++; mu.Unlock() })
+	var handed []string
+	rec := &draftRecorder{}
+	d := buildTestDraft(t, rec, func(text string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		handed = append(handed, text)
+		return true
+	})
+	b := d.b
+	b.tgBot.(*MockTelegramClient).SendMessageDraftFunc = func(ctx context.Context, p *bot.SendMessageDraftParams) (bool, error) {
+		mu.Lock()
+		assert.Equal(t, p.Text, handed[len(handed)-1], "handed over before its call")
+		mu.Unlock()
+		return rec.send(ctx, p)
+	}
+	d.start()
 
 	d.update("a")
 	eventuallyCalls(t, rec, 1)
@@ -136,13 +151,27 @@ func TestDraftStream_OnFirstFiresOnce(t *testing.T) { //NOSONAR go:S100 -- under
 
 	mu.Lock()
 	defer mu.Unlock()
-	assert.Equal(t, 1, fired)
+	assert.Equal(t, []string{"a", "ab"}, handed)
+}
+
+// A draft its turn refuses to have shown (a redo dropped it, or a clear
+// stopped the turn) never goes to Telegram; the stream goes on.
+func TestDraftStream_ARefusedDraftIsNotSent(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	rec := &draftRecorder{}
+	d := newTestDraft(t, rec, func(text string) bool { return text != "stale" })
+
+	d.update("stale")
+	time.Sleep(3 * testDraftInterval)
+	assert.Zero(t, rec.count(), "the refused draft is not sent")
+	d.update("fresh")
+	eventuallyCalls(t, rec, 1)
+	assert.Equal(t, []string{"fresh"}, rec.texts())
 }
 
 func TestDraftStream_FailureStopsFurtherSends(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	rec := &draftRecorder{err: errors.New("TEXTDRAFT_PEER_INVALID")}
-	fired := false
-	d := newTestDraft(t, rec, func() { fired = true })
+	var handed atomic.Bool
+	d := newTestDraft(t, rec, func(string) bool { handed.Store(true); return true })
 
 	d.update("a")
 	eventuallyCalls(t, rec, 1)
@@ -150,8 +179,8 @@ func TestDraftStream_FailureStopsFurtherSends(t *testing.T) { //NOSONAR go:S100 
 	time.Sleep(3 * testDraftInterval)
 
 	assert.Equal(t, 1, rec.count(), "after a failure the draft goes quiet")
-	assert.False(t, fired, "a rejected draft never commits the turn")
-	assert.Equal(t, "", d.current(), "nothing was shown to the user")
+	assert.True(t, handed.Load(), "a draft handed to Telegram counts as shown, though it was refused (blind H-A #1)")
+	assert.Equal(t, "", d.current(), "but nothing is known to be on screen")
 }
 
 func TestDraftStream_ClampsToTelegramLimit(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
@@ -229,22 +258,45 @@ func TestDraftEligible(t *testing.T) {
 	assert.False(t, b.draftEligible(replyTarget{chatID: -100123}), "groups keep segments")
 }
 
-func TestSplitTelegramMessage(t *testing.T) {
-	assert.Nil(t, splitTelegramMessage("   ", 10))
-	assert.Equal(t, []string{"short"}, splitTelegramMessage("short", 10))
+// chunkTexts is text split to limit characters (splitText), as the pieces'
+// texts.
+func chunkTexts(text string, limit int) []string {
+	var out []string
+	for _, c := range splitText(text, limit, oneUnit) {
+		out = append(out, c.text)
+	}
+	return out
+}
 
-	parts := splitTelegramMessage("para one\n\npara two\n\npara three", 20)
+func TestSplitTelegramMessage(t *testing.T) {
+	assert.Nil(t, chunkTexts("   ", 10))
+	assert.Equal(t, []string{"short"}, chunkTexts("short", 10))
+
+	parts := chunkTexts("para one\n\npara two\n\npara three", 20)
 	assert.Equal(t, []string{"para one\n\npara two", "para three"}, parts, "prefers paragraph breaks")
 
-	words := splitTelegramMessage("one two three four", 9)
+	words := chunkTexts("one two three four", 9)
 	assert.Equal(t, []string{"one two", "three", "four"}, words, "falls back to spaces")
 
-	for _, p := range splitTelegramMessage(strings.Repeat("a", 25), 10) {
+	for _, p := range chunkTexts(strings.Repeat("a", 25), 10) {
 		assert.LessOrEqual(t, len([]rune(p)), 10, "hard cut when there is no separator")
 	}
 
-	multibyte := splitTelegramMessage(strings.Repeat("é", 12), 5)
+	multibyte := chunkTexts(strings.Repeat("é", 12), 5)
 	assert.Len(t, multibyte, 3, "limits count runes, not bytes")
+
+	units := splitText(strings.Repeat("😀", 5), 4, utf16Units)
+	require.Len(t, units, 3)
+	assert.Equal(t, []string{"😀😀", "😀😀", "😀"}, []string{units[0].text, units[1].text, units[2].text},
+		"Telegram's limit counts UTF-16 code units: an emoji takes two")
+
+	text := "  one two three\n\nfour  "
+	pieces := splitText(text, 9, oneUnit)
+	require.Len(t, pieces, 3)
+	for _, c := range pieces {
+		assert.True(t, strings.HasSuffix(strings.TrimSpace(text[:c.end]), c.text), "piece %q ends where its end says", c.text)
+	}
+	assert.Equal(t, "one two three\n\nfour", strings.TrimSpace(text[:pieces[2].end]), "the last piece ends the text")
 }
 
 func TestClampRunes(t *testing.T) {
@@ -259,4 +311,45 @@ func TestJoinNonEmpty(t *testing.T) {
 	assert.Equal(t, "a", joinNonEmpty("a", ""))
 	assert.Equal(t, "b", joinNonEmpty("", "b"))
 	assert.Equal(t, "a\n\nb", joinNonEmpty("a", "b"))
+}
+
+// S14 (scoped r2 mutation S12): a reply too long for one message goes out in
+// several, and its row records each of them (R2).
+func TestDraft_ALongReplyRecordsEveryMessageItWentOutAs(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	long := strings.Repeat("candle ", telegramMessageLimit/7+50) // over one message's limit
+	stub := newAnthropicStub(t, evStream(evTextBlock(0, long), evMessageEnd("end_turn")))
+	b, _ := historyTestBot(t, stub)
+	b.config.StreamDrafts = true
+	numberSends(b.tgBot.(*MockTelegramClient))
+	b.handleUpdate(context.Background(), nil, directText(1, customer, "tell me about candles"))
+	waitAllIdle(t, b)
+
+	var reply Message
+	require.NoError(t, b.db.Where("chat_id = ? AND is_user = ?", customer.ID, false).First(&reply).Error)
+	assert.Equal(t, []int{1001, 1002}, reply.TelegramMessageIDs, "both messages")
+	assert.Equal(t, 1001, reply.TelegramMessageID)
+}
+
+// Scoped H-A r2 N1: a turn cancelled for any reason, a clear, the user's
+// Stop or a restart, hands no draft over: nothing more of it is shown, and
+// it is not marked shown, drafted or committed. A running turn's is.
+func TestDraft_ACancelledTurnHandsNoDraftOver(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := setupBotForTest(t, 123)
+	for _, reason := range []cancelReason{cancelRestart, cancelStop, cancelClear, cancelNone} {
+		b.turnsMu.Lock()
+		turn, _ := b.registerTurnLocked(context.Background(), chatKey(customer.ID), 0, false)
+		delete(b.turns, chatKey(customer.ID))
+		turn.reason = reason
+		b.turnsMu.Unlock()
+		d := b.newDraftStream(context.Background(), replyTarget{chatID: customer.ID}, turn.draftIDString(), nil)
+		d.setLatest("Open the")
+
+		handed := b.handDraft(turn, d, "Open the")
+
+		b.turnsMu.Lock()
+		marked := turn.drafted || turn.shown || turn.committed
+		b.turnsMu.Unlock()
+		assert.Equal(t, reason == cancelNone, handed, "reason %d: handed over", reason)
+		assert.Equal(t, reason == cancelNone, marked, "reason %d: marked shown", reason)
+	}
 }

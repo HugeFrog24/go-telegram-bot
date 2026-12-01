@@ -1,0 +1,165 @@
+package main
+
+import (
+	"slices"
+	"sync"
+	"time"
+)
+
+const (
+	// ownMessagesPerChat is how many of the bot's own messages one Business
+	// chat keeps the ids of (ownMessages): the newest. As many messages it
+	// refused unstored are kept, in a table of their own (noteRefused).
+	ownMessagesPerChat = 64
+	// ownMessageChats is how many Business chats each table keeps: past
+	// it, the chat noted least recently is dropped from it.
+	ownMessageChats = 1024
+)
+
+// ownMessages holds, per Business chat, the Telegram ids of the bot's own
+// messages there that no row stands for, as its status line's, and of those
+// it deleted itself, newest last (noteOwnMessages); and, in a table of their
+// own, those of the messages it refused before storing anything of them,
+// for a tombstone's life (noteRefused). A deletion that names one of them
+// is the bot's own, or of a message that was never a reply: it takes no
+// possibly delivered reply (blind H-A r3 #4, ruling R-f, scoped H-B1 M6).
+// The tables are bounded apart, so refusals in more chats than one holds
+// push out only other refusals, never a chat's own ids (blind H-B1 r2 #5).
+// Guarded by mu, which nothing else is taken under: it may be taken under
+// any other lock.
+type ownMessages struct {
+	mu      sync.Mutex
+	chats   chatTable[[]int]
+	refused chatTable[[]refusedMessage]
+}
+
+// chatTable is a table of up to ownMessageChats Business chats' entries:
+// past it, the chat noted least recently is dropped. Its owner's lock
+// guards it.
+type chatTable[T any] struct {
+	entries map[tombstoneChat]*chatEntry[T]
+	seq     uint64
+}
+
+// chatEntry is one chat's entry of a chatTable, and when it was last noted.
+type chatEntry[T any] struct {
+	value T
+	used  uint64
+}
+
+// noted is chat c's entry, made (dropping the chat noted least recently
+// when there are too many) if there is none, and noted as used now.
+func (t *chatTable[T]) noted(c tombstoneChat) *T {
+	if t.entries == nil {
+		t.entries = make(map[tombstoneChat]*chatEntry[T])
+	}
+	entry := t.entries[c]
+	if entry == nil {
+		if len(t.entries) >= ownMessageChats {
+			t.dropLeastRecent()
+		}
+		entry = &chatEntry[T]{}
+		t.entries[c] = entry
+	}
+	t.seq++
+	entry.used = t.seq
+	return &entry.value
+}
+
+// get is chat c's entry, nil for none.
+func (t *chatTable[T]) get(c tombstoneChat) *T {
+	if entry := t.entries[c]; entry != nil {
+		return &entry.value
+	}
+	return nil
+}
+
+// dropLeastRecent drops the chat noted least recently.
+func (t *chatTable[T]) dropLeastRecent() {
+	var oldest tombstoneChat
+	var used uint64
+	found := false
+	for c, entry := range t.entries {
+		if !found || entry.used < used {
+			oldest, used, found = c, entry.used, true
+		}
+	}
+	delete(t.entries, oldest)
+}
+
+// refusedMessage is a message the bot refused before storing anything of
+// it, and when.
+type refusedMessage struct {
+	id int
+	at time.Time
+}
+
+// noteOwnMessages records ids as the bot's own messages in to's Business
+// chat, which no row stands for or the bot deleted itself; none outside a
+// Business chat, where no unplaced deletion is applied.
+func (b *Bot) noteOwnMessages(to replyTarget, ids ...int) {
+	if to.businessConnectionID == "" {
+		return
+	}
+	b.ownMessages.note(tombstoneChat{conn: to.businessConnectionID, chatID: to.chatID}, ids)
+}
+
+func (o *ownMessages) note(c tombstoneChat, ids []int) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	own := o.chats.noted(c)
+	for _, id := range ids {
+		if id > 0 && !slices.Contains(*own, id) {
+			*own = append(*own, id)
+		}
+	}
+	if over := len(*own) - ownMessagesPerChat; over > 0 {
+		*own = slices.Delete(*own, 0, over)
+	}
+}
+
+// noteRefused records ids as messages the bot refused in to's Business chat
+// before storing anything of them (the rate limit, the command limit, a
+// command for another bot), for tombstoneTTL: their row never existed, but
+// a customer's deletion of one is not of a message the bot knows nothing of
+// (scoped H-B1 M6). None outside a Business chat, where no unplaced
+// deletion is applied. The newest ownMessagesPerChat are kept a chat.
+func (b *Bot) noteRefused(to replyTarget, ids ...int) {
+	if to.businessConnectionID == "" {
+		return
+	}
+	o := &b.ownMessages
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	refused := o.refused.noted(tombstoneChat{conn: to.businessConnectionID, chatID: to.chatID})
+	now := b.clock.Now()
+	for _, id := range ids {
+		if id > 0 {
+			*refused = append(*refused, refusedMessage{id: id, at: now})
+		}
+	}
+	*refused = slices.DeleteFunc(*refused, func(r refusedMessage) bool { return now.Sub(r.at) >= tombstoneTTL })
+	if over := len(*refused) - ownMessagesPerChat; over > 0 {
+		*refused = slices.Delete(*refused, 0, over)
+	}
+}
+
+// notOwn is ids without those noted as the bot's own in conversation k's
+// chat (noteOwnMessages), and those it refused there within tombstoneTTL
+// (noteRefused).
+func (b *Bot) notOwn(k convKey, ids []int) []int {
+	o := &b.ownMessages
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	c := tombstoneChat{conn: k.businessConnectionID, chatID: k.chatID}
+	own, refused := o.chats.get(c), o.refused.get(c)
+	if own == nil && refused == nil {
+		return ids
+	}
+	now := b.clock.Now()
+	isOwn := func(id int) bool { return own != nil && slices.Contains(*own, id) }
+	wasRefused := func(id int) bool {
+		return refused != nil && slices.ContainsFunc(*refused, func(r refusedMessage) bool { return r.id == id && now.Sub(r.at) < tombstoneTTL })
+	}
+	return slices.DeleteFunc(slices.Clone(ids), func(id int) bool { return isOwn(id) || wasRefused(id) })
+}

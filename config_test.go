@@ -7,13 +7,50 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
 
+// testStandIns are harmless tools played by the test binary itself: put on
+// PATH under one of these names (a symlink to the test binary), it runs the
+// function instead of the tests. sandbox_linux_test.go fills it.
+var testStandIns = map[string]func(args []string) int{}
+
 func TestMain(m *testing.M) {
+	// The test binary is also the media sandbox helper: newToolCmd re-execs
+	// /proc/self/exe, which here is this binary (see main).
+	if len(os.Args) > 1 && os.Args[1] == mediaSandboxArg {
+		os.Exit(runMediaSandbox(os.Args[2:]))
+	}
+	if run, ok := testStandIns[filepath.Base(os.Args[0])]; ok {
+		// A stand-in runs under the tool's task cap (RLIMIT_NPROC): a Go
+		// runtime with a P for each of many CPUs could start more threads
+		// than the cap leaves, and dies when one cannot start.
+		runtime.GOMAXPROCS(2)
+		os.Exit(run(os.Args[1:]))
+	}
 	initLoggers()
-	os.Exit(m.Run())
+	os.Exit(runIsolated(m))
+}
+
+// runIsolated runs the tests cut off from every real API (isolateFromRealAPIs)
+// and fails the run if any test tried to leave this machine.
+func runIsolated(m *testing.M) int {
+	cleanup, err := isolateFromRealAPIs()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "test isolation:", err)
+		return 1
+	}
+	defer cleanup()
+	code := m.Run()
+	if n := blockedRequests.Load(); n > 0 {
+		fmt.Fprintln(os.Stderr, "test isolation:", n, "request(s) to another machine were blocked")
+		if code == 0 {
+			code = 1
+		}
+	}
+	return code
 }
 
 func TestBotConfig_UnmarshalJSON(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
@@ -750,8 +787,10 @@ func TestBotConfig_PersistModel(t *testing.T) { //NOSONAR go:S100 -- underscore 
 		t.Fatalf("PersistModel() unexpected error: %v", err)
 	}
 
-	if string(config.Model) != "claude-sonnet-4-6" {
-		t.Errorf("in-memory model: got %q, want %q", config.Model, "claude-sonnet-4-6")
+	// PersistModel saves alone: the model in memory is setModel's to set,
+	// whether or not the save succeeds (Task 6 r2, M).
+	if string(config.Model) != "claude-v1" {
+		t.Errorf("in-memory model: got %q, want %q (left alone)", config.Model, "claude-v1")
 	}
 
 	data, err := os.ReadFile(configPath)
@@ -1034,6 +1073,25 @@ func TestValidateConfig_Video(t *testing.T) { //NOSONAR go:S100 -- underscore se
 		}
 		if cfg.Video == nil || cfg.Video.MaxDurationSeconds != 90 || cfg.Video.FontFile != "f.ttf" {
 			t.Errorf("Video = %+v, want max_duration_seconds 90 and font_file f.ttf", cfg.Video)
+		}
+		if cfg.Video.AllowUnsandboxed {
+			t.Error("allow_unsandboxed defaults to false: no sandbox, no video")
+		}
+	})
+
+	t.Run("allow_unsandboxed loads, needs no bounds and survives the defaults", func(t *testing.T) {
+		var cfg BotConfig
+		if err := json.Unmarshal([]byte(`{"video": {"allow_unsandboxed": true}}`), &cfg); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if cfg.Video == nil || !cfg.Video.AllowUnsandboxed {
+			t.Fatalf("Video = %+v, want allow_unsandboxed true", cfg.Video)
+		}
+		if err := validate(cfg.Video); err != nil {
+			t.Errorf("validateConfig(video.allow_unsandboxed) = %v, want nil", err)
+		}
+		if !cfg.Video.withDefaults().AllowUnsandboxed {
+			t.Error("withDefaults dropped allow_unsandboxed")
 		}
 	})
 }

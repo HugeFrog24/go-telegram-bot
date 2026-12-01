@@ -1,0 +1,722 @@
+package main
+
+import (
+	"context"
+	"maps"
+	"slices"
+
+	"gorm.io/gorm"
+)
+
+// M2 (H-B2 r2, blind #1): a conversation's debt is the database writes it
+// still owes, those of a Business deletion (or a reply's fix-up, M3) that
+// failed: a row to delete (soft: it leaves the history), to delete for good
+// (its content), an album row to trim. Memory had it out at once; the debt
+// keeps it out of every load of the conversation (owedView), keeps its
+// memory from being unloaded (evictableLocked) and is written again each
+// tidy tick (payDebts) until the write goes through. It is kept in memory
+// only: a database failure followed by a restart leaves the row as it was,
+// as before eviction; and so do the narrow windows where a write goes
+// through just as a deletion of its row is owed (P7): a settle's retry
+// writing a reply live (written aside again by the same tick, P2, or first
+// by the next when the cap falls between), a join's second step making a
+// row live (put back aside at once, unless that write fails too, P4), a
+// reply's first settle writing it live after its decision (settleNow) as
+// its deletion is owed: nothing puts that row back aside; the deletion's
+// payment removes it. A restart within one of them, before the debt is
+// paid, loads the row.
+
+// owedOp is a write a conversation owes onto one of its rows.
+type owedOp int
+
+const (
+	// owedDelete: the row of a deleted message leaves the history (a soft
+	// delete), and goes for good with its uploads too when hard (a
+	// /clear_hard's sibling, N5).
+	owedDelete owedOp = iota + 1
+	// owedPurge: a row deleted, its uploads gone, goes for good.
+	owedPurge
+	// owedTrim: an album row loses the deleted messages gone (trimAlbumRow).
+	owedTrim
+	// owedSettle: a reply's row, stored aside, is settled as its filing's
+	// second step found it (settleRow, M3).
+	owedSettle
+	// owedUnread: a Business deletion whose rows could not be read (P1),
+	// by the Telegram messages it named (gone, up to deletionChunk a
+	// record, keyed by the first), and the replies that may have gone out
+	// as one of them (maybeBefore: possibly delivered replies answering a
+	// message before it, their rows below filedBefore; a record of its own,
+	// keyed by it, when the rows were read but those replies could not
+	// be): the tick reads the rows again and applies the deletion as its
+	// handler would have (payUnread).
+	owedUnread
+)
+
+// owedKey is one owed write: its row and what it owes.
+type owedKey struct {
+	id uint
+	op owedOp
+}
+
+// owedWrite is what an owed write needs: whether a delete is for good too
+// (hard); an album's deleted messages (gone); an unread deletion's
+// (gone, maybeBefore, filedBefore); a reply's settling (fix: whether its row is aside, and what it
+// answers; marks: the user messages it answered; reply: the reply as it was
+// filed, which a clear since may hide, settleNow).
+type owedWrite struct {
+	hard        bool
+	gone        map[int]bool
+	maybeBefore int
+	filedBefore uint
+	fix         bool
+	aside       bool
+	answers     int
+	marks       []uint
+	reply       Message
+}
+
+// owe records that conversation k owes op onto the rows ids. A trim owed
+// again takes in the messages owed before.
+func (b *Bot) owe(k convKey, op owedOp, ids []uint, w owedWrite) {
+	if len(ids) == 0 {
+		return
+	}
+	b.chatMemoriesMu.Lock()
+	defer b.chatMemoriesMu.Unlock()
+	if b.owed == nil {
+		b.owed = make(map[convKey]map[owedKey]*owedWrite)
+	}
+	debt := b.owed[k]
+	if debt == nil {
+		debt = make(map[owedKey]*owedWrite)
+		b.owed[k] = debt
+	}
+	for _, id := range ids {
+		key := owedKey{id: id, op: op}
+		next := w // a record of its own for each row
+		next.gone = maps.Clone(w.gone)
+		if old := debt[key]; old != nil && (op == owedTrim || op == owedUnread) {
+			if next.gone == nil {
+				next.gone = make(map[int]bool, len(old.gone))
+			}
+			maps.Copy(next.gone, old.gone)
+		}
+		if old := debt[key]; old != nil && op == owedDelete {
+			next.hard = next.hard || old.hard // a delete owed for good stays so
+		}
+		if old := debt[key]; old != nil && op == owedUnread {
+			next.maybeBefore = max(next.maybeBefore, old.maybeBefore) // its bound the newer's, the wider (oweUnread)
+		}
+		debt[key] = &next
+		if op == owedDelete || op == owedPurge {
+			// A settle of the row owed meanwhile, its retry perhaps writing it
+			// live now, is owed aside instead, a record of its own: that
+			// retry cannot take it off (settleLocked), and the same tick
+			// writes it aside (resettled, P2).
+			if settle := debt[owedKey{id: id, op: owedSettle}]; settle != nil && !settle.aside {
+				debt[owedKey{id: id, op: owedSettle}] = asideOf(settle)
+			}
+		}
+	}
+}
+
+// asideOf is a copy of the settle owed, settle, written aside.
+func asideOf(settle *owedWrite) *owedWrite {
+	aside := *settle
+	aside.aside, aside.fix = true, true
+	return &aside
+}
+
+// asideCoveredSettles puts each settle conversation k owes live, of a reply
+// its debt now hides (an unread deletion's, owedViewer), aside, as owe does
+// for a delete: a record of its own, which a retry writing it live
+// meanwhile cannot take off (settleLocked), and the same tick writes aside
+// (resettled, P2).
+func (b *Bot) asideCoveredSettles(k convKey) {
+	b.chatMemoriesMu.Lock()
+	defer b.chatMemoriesMu.Unlock()
+	debt := b.owed[k]
+	view := b.owedViewer(k)
+	for key, settle := range debt {
+		if key.op != owedSettle || settle.aside {
+			continue
+		}
+		reply := settle.reply
+		reply.ID = key.id
+		if _, ok := view(reply); !ok {
+			debt[key] = asideOf(settle)
+		}
+	}
+}
+
+// paidTrim takes the trim owed onto album row id off conversation k's
+// debt, once a trim of every message it owed (gone) went through.
+func (b *Bot) paidTrim(k convKey, id uint, gone map[int]bool) {
+	b.chatMemoriesMu.Lock()
+	defer b.chatMemoriesMu.Unlock()
+	key := owedKey{id: id, op: owedTrim}
+	if w := b.owed[k][key]; w != nil && containsAll(gone, w.gone) {
+		b.settleLocked(k, key, w)
+	}
+}
+
+// containsAll reports whether every key of sub is in set.
+func containsAll(set, sub map[int]bool) bool {
+	for id := range sub {
+		if !set[id] {
+			return false
+		}
+	}
+	return true
+}
+
+// settleLocked takes write w, owed onto its row, off conversation k's debt,
+// unless it was owed again since, and reports whether it did. The caller
+// holds chatMemoriesMu.
+func (b *Bot) settleLocked(k convKey, key owedKey, w *owedWrite) bool {
+	debt := b.owed[k]
+	if debt[key] != w {
+		return false
+	}
+	delete(debt, key)
+	if len(debt) == 0 {
+		delete(b.owed, k)
+	}
+	return true
+}
+
+// owedView is message, a row being loaded into conversation k's memory, as
+// its debt leaves it: none (false) for a row owed a delete, an album owed a
+// trim without the messages it loses, and as a deletion whose rows could
+// not be read leaves it (owedUnread). The caller holds chatMemoriesMu.
+func (b *Bot) owedView(k convKey, message Message) (Message, bool) {
+	return b.owedViewer(k)(message)
+}
+
+// owedViewer is owedView for conversation k's messages, its unread
+// deletions gathered once (for a load's many rows). The caller holds
+// chatMemoriesMu.
+func (b *Bot) owedViewer(k convKey) func(Message) (Message, bool) {
+	debt := b.owed[k]
+	if len(debt) == 0 {
+		return func(message Message) (Message, bool) { return message, true }
+	}
+	var unread map[int]bool
+	var maybe []*owedWrite
+	for key, w := range debt {
+		if key.op != owedUnread {
+			continue
+		}
+		if unread == nil {
+			unread = make(map[int]bool)
+		}
+		maps.Copy(unread, w.gone)
+		if w.maybeBefore > 0 {
+			maybe = append(maybe, w)
+		}
+	}
+	return func(message Message) (Message, bool) {
+		if debt[owedKey{id: message.ID, op: owedDelete}] != nil || debt[owedKey{id: message.ID, op: owedPurge}] != nil {
+			return Message{}, false
+		}
+		if w := debt[owedKey{id: message.ID, op: owedTrim}]; w != nil {
+			cut, _, all := cutRow(message, w.gone)
+			if all {
+				return Message{}, false
+			}
+			message = cut
+		}
+		if slices.ContainsFunc(maybe, func(w *owedWrite) bool { return possiblyReplying(message, w.maybeBefore, w.filedBefore) }) {
+			return Message{}, false
+		}
+		if standsFor(message, unread) {
+			cut, _, all := cutRow(message, unread)
+			if all {
+				return Message{}, false
+			}
+			message = cut
+		}
+		return message, true
+	}
+}
+
+// standsFor reports whether message stands for any of the Telegram
+// messages gone: its own or one of its items'.
+func standsFor(message Message, gone map[int]bool) bool {
+	return gone[message.TelegramMessageID] || slices.ContainsFunc(message.TelegramMessageIDs, func(id int) bool { return gone[id] })
+}
+
+// possiblyReplying reports whether message is a reply of the bot's that may
+// have gone out as a deleted message no row stands for, newer than what it
+// answers, its row below row id filedBefore unless that is 0
+// (possiblyDeliveredRows, by its row).
+func possiblyReplying(message Message, newest int, filedBefore uint) bool {
+	return message.PossiblyDelivered && !message.IsUser && message.AnswersTelegramID < newest &&
+		(filedBefore == 0 || message.ID < filedBefore)
+}
+
+// oweUnread owes a Business deletion whose rows could not be read (P1): the
+// Telegram messages gone, a record per deletionChunk of them, and the
+// replies that may have gone out as one of them (maybeBefore), on each, or
+// on a record of their own for none gone. Those replies are bounded by the
+// rows stored so far (filedBefore, the next row id, so no clock: an owe
+// made later has the wider bound): one filed later went out later, and
+// cannot be a message the deletion named; one in
+// flight finds the note its caller left on the running turn first
+// (noteUnplacedDeletion). It takes them out of memory now, restarting a
+// turn that read them, as the deletion would have (deleteFromMemory): a
+// message the deletion leaves nothing of goes, an album loses the photos
+// deleted, a reply that may have gone out as one goes whole. A settle owed
+// live of a reply it covers is put aside (asideCoveredSettles).
+func (b *Bot) oweUnread(k convKey, gone map[int]bool, maybeBefore int) {
+	filedBefore := uint(b.storedThrough.Load()) + 1
+	ids := slices.Sorted(maps.Keys(gone))
+	for chunk := range slices.Chunk(ids, deletionChunk) {
+		set := make(map[int]bool, len(chunk))
+		for _, id := range chunk {
+			set[id] = true
+		}
+		b.owe(k, owedUnread, []uint{uint(chunk[0])}, owedWrite{gone: set, maybeBefore: maybeBefore, filedBefore: filedBefore})
+	}
+	if maybeBefore > 0 && len(ids) == 0 {
+		b.owe(k, owedUnread, []uint{uint(maybeBefore)}, owedWrite{maybeBefore: maybeBefore, filedBefore: filedBefore})
+	}
+	b.asideCoveredSettles(k)
+	var replies []uint
+	if maybeBefore > 0 {
+		b.chatMemoriesMu.RLock()
+		if mem := b.chatMemories[k]; mem != nil {
+			for _, m := range mem.Messages {
+				if m.ID != 0 && possiblyReplying(m, maybeBefore, filedBefore) {
+					replies = append(replies, m.ID)
+				}
+			}
+		}
+		b.chatMemoriesMu.RUnlock()
+	}
+	b.deleteFromMemory(k, gone, replies)
+}
+
+// payUnread reads again the rows of the deletion w owed (owedUnread), and
+// applies the deletion to them as its handler would have: with the
+// possibly delivered replies a message no row stands for may be, or any it
+// owed (maybeBefore), stored before it was (filedBefore); the deletion
+// (applyDeletionOnce, its uploads to the cleanup job: queuedFiles); and the
+// restoration of what the owner's hand replies among them answered
+// (handRepliesDeletedLater). It reports whether all of it went through. A
+// read that fails leaves it owed whole. A write of the deletion that fails
+// is owed in its turn, a row holding uploads whose cleanup records could
+// not be stored a delete for good (payHardPart records them): the deletion
+// itself is then paid (its key, as owed), and the payment fails, which
+// ends the tick (debtTickFailures).
+func (b *Bot) payUnread(ctx context.Context, k convKey, key owedKey, w *owedWrite) bool {
+	ids := slices.Sorted(maps.Keys(w.gone))
+	var rows []Message
+	if len(ids) > 0 {
+		var err error
+		if rows, err = b.rowsOfMessages(k, ids); err != nil {
+			return false
+		}
+	}
+	if newest := max(newestUnplaced(b.notOwn(k, ids), rows), w.maybeBefore); newest != 0 {
+		maybe, err := b.possiblyDeliveredRows(k, newest, w.filedBefore)
+		if err != nil {
+			return false
+		}
+		rows = withRows(rows, maybe)
+	}
+	if len(rows) == 0 {
+		return true
+	}
+	_, broken := b.applyDeletionOnce(queuedFiles(ctx), k, w.gone, rows) // a trim that failed is owed in its turn
+	b.handRepliesDeletedLater(ctx, k, handRepliesOf(rows))
+	if !broken.any {
+		return true
+	}
+	b.owe(k, owedDelete, broken.unrecorded, owedWrite{hard: true})
+	b.chatMemoriesMu.Lock()
+	defer b.chatMemoriesMu.Unlock()
+	b.settleLocked(k, key, w)
+	return false
+}
+
+// handRepliesDeletedLater runs handRepliesDeleted for the owner's hand
+// replies handReplies of conversation k, which an owed deletion took (D5),
+// off the tidy tick: on a goroutine of the bot's background jobs
+// (maintaining), which the tick's own job holds a count of as it starts
+// it, and stop waits for (awaitJobs). Its reads, the connection's lookup
+// (servesNow; a failure counts as not served: what it restores waits for
+// the next turn) and the turn it may start then never hold up the tick's
+// payments, bounded as they are. Its own read failing leaves what they
+// answered stood down (H-C).
+func (b *Bot) handRepliesDeletedLater(ctx context.Context, k convKey, handReplies []int) {
+	if len(handReplies) == 0 {
+		return
+	}
+	b.maintaining.Go(func() {
+		defer b.recoverPanic("restoring what deleted hand replies answered")
+		defer b.hold(k)() // in flight while it is applied (L1)
+		served, err := b.servesNow(ctx, k)
+		if err != nil {
+			ErrorLogger.Printf("[%s] the owner's hand replies deleted in chat %v: the connection could not be looked up, so what they answered waits: %v", b.config.ID, k, err)
+		}
+		b.handRepliesDeleted(ctx, k, handReplies, served)
+	})
+}
+
+// owedJoins reports whether message, joining, survives its conversation's
+// debt: not owed a delete, and not an album its owed trim leaves nothing
+// of (N1). The caller holds chatMemoriesMu.
+func (b *Bot) owedJoins(message Message) bool {
+	_, ok := b.owedView(message.conv(), message)
+	return ok
+}
+
+// owesLocked reports whether conversation k owes any write that keeps its
+// memory loaded: all but a delete for good, of a row soft-deleted or aside,
+// which no load reads (and the debt is kept unloaded too). The caller holds
+// chatMemoriesMu.
+func (b *Bot) owesLocked(k convKey) bool {
+	for key := range b.owed[k] {
+		if key.op != owedPurge {
+			return true
+		}
+	}
+	return false
+}
+
+// The bounds of a tidy tick's debt payments (N3). They run after the tick's
+// in-memory sweeps (sweepStateIn), and stop at the first payment that fails
+// (debtTickFailures), so a failing database costs a tick one payment
+// whatever is owed: one failing statement; a hard part's at most seven (its
+// soft delete and read, three tries of its cleanup records 50 ms apart, its
+// blanking, the purge of its rows that hold no upload); an unread
+// deletion's at most eight for a chunk (its rows' read and its possibly
+// delivered read, its soft delete, and its delete for good's three tries,
+// blanking and purge), and one trim more per album row it cuts. The next
+// tick starts after the payment that failed (or the last one made), so one
+// that always fails keeps no other from being paid.
+// The cap, debtTickStatements, counts payments: a tick makes at most 64,
+// each counting 1, but a trim or an unread deletion (debtUnit.cost) 2.
+// What each makes (P7, scoped RP5): a batch of deletionChunk (500) rows'
+// deletes or purges, one statement (so 32,000 rows a tick, and a debt of
+// 10,000 rows owed a delete and a purge each, 40 batches, in one tick); a
+// batch owed for good (a /clear_hard's sibling) four, and one more per 100
+// uploads its rows hold (500 rows of 10 uploads each, about 55); a settle
+// one transaction of two; a trim three or four; an unread deletion its
+// reads (its rows, one per 500 ids, and its possibly delivered replies),
+// one trim per album row it cuts, its soft delete and its delete for good
+// (as a batch owed for good: about four, and one more per 100 uploads).
+const (
+	debtTickFailures   = 1
+	debtTickStatements = 64
+)
+
+// debtPos is a place in the order a tick pays a debt in: by conversation,
+// operation and first row.
+type debtPos struct {
+	k  convKey
+	op owedOp
+	id uint
+}
+
+// before reports whether p comes before q in that order.
+func (p debtPos) before(q debtPos) bool {
+	switch {
+	case p.k.businessConnectionID != q.k.businessConnectionID:
+		return p.k.businessConnectionID < q.k.businessConnectionID
+	case p.k.chatID != q.k.chatID:
+		return p.k.chatID < q.k.chatID
+	case p.k.threadID != q.k.threadID:
+		return p.k.threadID < q.k.threadID
+	case p.op != q.op:
+		return p.op < q.op
+	}
+	return p.id < q.id
+}
+
+// debtUnit is one payment: a batch of up to deletionChunk rows of one
+// conversation owed a delete or a purge (ids, their records ws), or one
+// row's trim or settle (w).
+type debtUnit struct {
+	pos debtPos
+	ids []uint
+	ws  []*owedWrite
+	w   *owedWrite
+}
+
+// cost is how many statements u counts for against the tick's cap.
+func (u debtUnit) cost() int {
+	switch u.pos.op {
+	case owedTrim:
+		return 2 // the row's read and its trim
+	case owedUnread:
+		return 2 // the rows' read and the deletion's write
+	}
+	return 1
+}
+
+// debtUnitsLocked is every payment b's debts make, in debtPos order. The
+// caller holds chatMemoriesMu.
+func (b *Bot) debtUnitsLocked() []debtUnit {
+	var units []debtUnit
+	for k, debt := range b.owed {
+		batches := map[owedOp][]uint{}
+		for key, w := range debt {
+			switch key.op {
+			case owedDelete, owedPurge:
+				batches[key.op] = append(batches[key.op], key.id)
+			default:
+				units = append(units, debtUnit{pos: debtPos{k: k, op: key.op, id: key.id}, w: w})
+			}
+		}
+		for op, ids := range batches {
+			slices.Sort(ids)
+			for chunk := range slices.Chunk(ids, deletionChunk) {
+				u := debtUnit{pos: debtPos{k: k, op: op, id: chunk[0]}, ids: chunk}
+				for _, id := range chunk {
+					u.ws = append(u.ws, debt[owedKey{id: id, op: op}])
+				}
+				units = append(units, u)
+			}
+		}
+	}
+	slices.SortFunc(units, func(a, c debtUnit) int {
+		switch {
+		case a.pos.before(c.pos):
+			return -1
+		case c.pos.before(a.pos):
+			return 1
+		}
+		return 0
+	})
+	return units
+}
+
+// debtUnits is debtUnitsLocked, with where the tick resumes, under
+// chatMemoriesMu, released by defer.
+func (b *Bot) debtUnits() ([]debtUnit, debtPos, bool) {
+	b.chatMemoriesMu.RLock()
+	defer b.chatMemoriesMu.RUnlock()
+	return b.debtUnitsLocked(), b.debtResume, b.debtResumed
+}
+
+// payDebts is payDebtsIn with no context of its own to end with.
+func (b *Bot) payDebts() int { return b.payDebtsIn(context.Background()) }
+
+// payDebtsIn writes the owed writes again, a tidy tick's worth (the bounds
+// above), until ctx ends, and takes those that went through off their
+// conversations' debts, each only if it was not owed again meanwhile
+// (settleLocked). A trim hands the uploads it drops to the cleanup job
+// untried (queuedFiles): a Files API that hangs never holds the tick up. It
+// returns how many owed writes were paid.
+func (b *Bot) payDebtsIn(ctx context.Context) int {
+	units, resume, resumed := b.debtUnits()
+	start := 0
+	if resumed {
+		start = len(units)
+		for i, u := range units {
+			if resume.before(u.pos) {
+				start = i
+				break
+			}
+		}
+	}
+	paid, failed, spent := 0, 0, 0
+	var last debtPos
+	attempted := false
+	for i := range units {
+		u := units[(start+i)%len(units)]
+		if ctx.Err() != nil || (spent > 0 && spent+u.cost() > debtTickStatements) {
+			break
+		}
+		spent += u.cost()
+		before, wasAttempted := last, attempted
+		last, attempted = u.pos, true
+		ok := b.payUnit(ctx, u)
+		if ok {
+			paid += b.settleUnit(u)
+			if again := b.resettled(u); again != nil {
+				// A deletion of the reply owed as its settle wrote: written
+				// aside in the same tick (P2), within its bounds; past the
+				// cap, the next tick starts with it.
+				if spent+again.cost() > debtTickStatements {
+					last, attempted = before, wasAttempted
+					break
+				}
+				spent += again.cost()
+				if ok = b.payUnit(ctx, *again); ok {
+					paid += b.settleUnit(*again)
+				}
+			}
+		}
+		if !ok {
+			if failed++; failed >= debtTickFailures {
+				break
+			}
+		}
+	}
+	if attempted {
+		b.chatMemoriesMu.Lock()
+		b.debtResume, b.debtResumed = last, true
+		b.chatMemoriesMu.Unlock()
+	}
+	if paid > 0 {
+		InfoLogger.Printf("[%s] %d owed database write(s) went through", b.config.ID, paid)
+	}
+	return paid
+}
+
+// payUnit makes payment u, and reports whether it went through.
+func (b *Bot) payUnit(ctx context.Context, u debtUnit) bool {
+	db := b.db.WithContext(ctx)
+	switch u.pos.op {
+	case owedDelete:
+		if err := db.Where("id IN ?", u.ids).Delete(&Message{}).Error; err != nil {
+			return false
+		}
+		return b.payHardPart(ctx, u)
+	case owedPurge:
+		if err := db.Unscoped().Where("id IN ?", u.ids).Delete(&Message{}).Error; err != nil {
+			return false
+		}
+		b.markErased()
+		b.dropVideosOf(u.ids, "their purge was paid") // gone with their delete for good already, unless that failed (A3)
+		return true
+	}
+	return b.payOwed(ctx, u.pos.k, owedKey{id: u.pos.id, op: u.pos.op}, u.w)
+}
+
+// payHardPart deletes for good, with their uploads, the rows of the delete
+// batch u owed for good (N5), once soft-deleted, as hardDeleteRows does, on
+// a queuedFiles context: the tidy tick makes no Files API call, the cleanup
+// job deletes the uploads and then the rows it keeps for them. It reports
+// whether every step went through (P5): a read that fails, an upload whose
+// cleanup record could not be stored, a blanking or a purge that failed
+// fail the batch, which stays owed whole, for good, and ends the tick. Its
+// retry is idempotent: a cleanup record is written once per upload and row
+// (queueFileCleanups' upsert), and a row still holding an upload is never
+// deleted for good (deleteForGood keeps it for its record).
+func (b *Bot) payHardPart(ctx context.Context, u debtUnit) bool {
+	var hard []uint
+	for i, id := range u.ids {
+		if u.ws[i] != nil && u.ws[i].hard {
+			hard = append(hard, id)
+		}
+	}
+	if len(hard) == 0 {
+		return true
+	}
+	var rows []Message
+	if err := b.db.WithContext(ctx).Unscoped().Where("id IN ?", hard).Find(&rows).Error; err != nil {
+		return false
+	}
+	undone, err := b.hardDeleteRows(queuedFiles(ctx), rows)
+	return err == nil && len(undone.lost) == 0 && !undone.unblanked
+}
+
+// resettled is the settle owed aside in place of the one payment u just
+// made (owe, P2), or nil.
+func (b *Bot) resettled(u debtUnit) *debtUnit {
+	if u.pos.op != owedSettle {
+		return nil
+	}
+	b.chatMemoriesMu.RLock()
+	defer b.chatMemoriesMu.RUnlock()
+	if w := b.owed[u.pos.k][owedKey{id: u.pos.id, op: owedSettle}]; w != nil && w != u.w && w.aside {
+		return &debtUnit{pos: u.pos, w: w}
+	}
+	return nil
+}
+
+// settleUnit takes payment u's records off their conversation's debt, and
+// returns how many it took: one owed again meanwhile (another pointer, a
+// retry's replaced by the settle owed aside, P2) stays, and is not paid.
+func (b *Bot) settleUnit(u debtUnit) int {
+	b.chatMemoriesMu.Lock()
+	defer b.chatMemoriesMu.Unlock()
+	if u.w != nil {
+		if b.settleLocked(u.pos.k, owedKey{id: u.pos.id, op: u.pos.op}, u.w) {
+			return 1
+		}
+		return 0
+	}
+	n := 0
+	for i, id := range u.ids {
+		if b.settleLocked(u.pos.k, owedKey{id: id, op: u.pos.op}, u.ws[i]) {
+			n++
+		}
+	}
+	return n
+}
+
+// payOwed writes the write w owed onto a row of conversation k again, and
+// reports whether it went through: a delete or a purge as a batch of one
+// (payUnit).
+func (b *Bot) payOwed(ctx context.Context, k convKey, key owedKey, w *owedWrite) bool {
+	switch key.op {
+	case owedDelete, owedPurge:
+		return b.payUnit(ctx, debtUnit{pos: debtPos{k: k, op: key.op, id: key.id}, ids: []uint{key.id}, ws: []*owedWrite{w}})
+	case owedTrim:
+		var rows []Message
+		if err := b.db.WithContext(ctx).Unscoped().Where("id = ?", key.id).Limit(1).Find(&rows).Error; err != nil {
+			return false
+		}
+		// The trim owes itself again if it fails (applyDeletionOnce).
+		if len(rows) == 0 {
+			return true
+		}
+		failed, _ := b.applyDeletionOnce(queuedFiles(ctx), k, goneOf(rows[0], w.gone), rows)
+		return len(failed) == 0
+	case owedSettle:
+		return b.settleRow(ctx, k, key.id, b.settleNow(k, key.id, *w)) == nil
+	case owedUnread:
+		return b.payUnread(ctx, k, key, w)
+	}
+	return true
+}
+
+// settleNow is the owed settle w of reply row id as the conversation k
+// stands now (N2): a reply its debt hides as a load would (owedView: owed a
+// delete or a purge since, its customer having deleted it, or taken by an
+// unread deletion, by the messages it went out as or as one that may have
+// gone out as a message no row stands for), or hidden by k's clear state
+// now (a clear since whose delete failed), stays aside, out of every load,
+// after a restart too; what it answered is marked answered all the same, as
+// the reply was delivered.
+func (b *Bot) settleNow(k convKey, id uint, w owedWrite) owedWrite {
+	b.chatMemoriesMu.Lock() // for writing: keptClearsLocked drops an expired kept state
+	defer b.chatMemoriesMu.Unlock()
+	reply := w.reply
+	reply.ID = id
+	if _, ok := b.owedView(k, reply); !ok || b.clearedNowLocked(k, reply) {
+		w.aside = true
+	}
+	return w
+}
+
+// filedKey is what an owed settle keeps of reply (P8): what settleNow's
+// decision reads (its row, its conversation, its sender, the messages it
+// went out as, whether it may have gone out with no id, and the one it
+// answers), not its text or anything else.
+func filedKey(reply Message) Message {
+	return Message{Model: gorm.Model{ID: reply.ID}, BotID: reply.BotID, ChatID: reply.ChatID,
+		BusinessConnectionID: reply.BusinessConnectionID, ThreadID: reply.ThreadID, UserID: reply.UserID, IsUser: reply.IsUser,
+		TelegramMessageID: reply.TelegramMessageID, TelegramMessageIDs: slices.Clone(reply.TelegramMessageIDs),
+		PossiblyDelivered: reply.PossiblyDelivered, AnswersTelegramID: reply.AnswersTelegramID}
+}
+
+// clearedNowLocked reports whether k's clear state now hides message: its
+// memory's, or what is kept of it while it is unloaded (keptClears), and the
+// bot-wide cutoffs, as a load and a join go by them (deletedByClear). The
+// caller holds chatMemoriesMu for writing.
+func (b *Bot) clearedNowLocked(k convKey, message Message) bool {
+	mem := b.chatMemories[k]
+	if mem == nil {
+		mem = &ChatMemory{}
+		if kept := b.keptClearsLocked(k, b.monotonic()); kept != nil { // as a load reads it, expired or not (SR3-6)
+			kept.restore(mem)
+		}
+	}
+	return b.deletedByClear(mem, message)
+}

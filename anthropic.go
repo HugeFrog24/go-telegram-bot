@@ -4,18 +4,106 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
+	"github.com/anthropics/anthropic-sdk-go/v2/option"
 	"github.com/anthropics/anthropic-sdk-go/v2/packages/param"
 )
 
 var ErrModelNotFound = errors.New("model not found or deprecated")
 
-const maxFileNotFoundRetries = 3
+// errHistoryNotUserLast refuses a request whose history does not end with a
+// user message. Every current model rejects one as an assistant prefill
+// (400). Turns read only messages that joined the conversation and file their
+// replies where their context ended, and a flush for an answered message
+// stops before its turn, so this is a bug: it is logged as an error, and the
+// turn fails like any other failed call.
+var errHistoryNotUserLast = errors.New("the conversation does not end with a user message")
+
+// errStaleReply refuses a turn's reply when /clear replaced the memory the
+// turn read: the reply answers a history that is gone, so it is neither
+// stored nor sent.
+var errStaleReply = errors.New("the history this reply answers was cleared")
+
+// errStreamIdle ends a streamed model response that went silent for longer
+// than the bot's streamIdle (streamMessages).
+var errStreamIdle = errors.New("the model's stream went silent")
+
+// anthropicStreamIdle is how long a read of a streamed model response may
+// wait for a byte (blind H-A #5): two minutes, as the brief suggests. Silence
+// is counted on the body's bytes, below the SDK, so the API's ping events,
+// which the SDK reads but never shows, count as life: a long thinking or
+// server-tool stretch that the API keeps alive with them goes on. Each
+// pause_turn continuation is a request of its own, with a timer of its own,
+// and the wait for a response's headers keeps the SDK's own bound (ten
+// minutes). A stream silent for this long is stalled: without the bound it
+// held its conversation's turn, and every turn queued behind it, until
+// shutdown.
+const anthropicStreamIdle = 2 * time.Minute
+
+// idleTimeout is a request option that cancels its request, with cause
+// errStreamIdle (cancel), once a read of its response's body waited longer
+// than idle for the API (idleBody).
+func idleTimeout(idle time.Duration, cancel context.CancelCauseFunc) option.RequestOption {
+	return option.WithMiddleware(func(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+		resp, err := next(req)
+		if err != nil || resp == nil || resp.Body == nil {
+			return resp, err
+		}
+		resp.Body = newIdleBody(resp.Body, idle, func() { cancel(errStreamIdle) })
+		return resp, nil
+	})
+}
+
+// newIdleBody is body with a timer that calls fire once a read of it waited
+// for idle.
+func newIdleBody(body io.ReadCloser, idle time.Duration, fire func()) *idleBody {
+	timer := time.AfterFunc(idle, fire)
+	timer.Stop() // armed only while a read waits (idleBody.Read)
+	return &idleBody{ReadCloser: body, idle: idle, timer: timer}
+}
+
+// idleBody is a response body whose timer fires once a read of it waited
+// for idle. The clock runs only while a read waits for the API: the time
+// between reads is the bot's own (in segment mode a segment goes to
+// Telegram from the stream's loop, and a slow send is not the model going
+// silent; scoped H-A r2 F2).
+type idleBody struct {
+	io.ReadCloser
+	idle  time.Duration
+	timer *time.Timer
+}
+
+func (b *idleBody) Read(p []byte) (int, error) {
+	b.timer.Reset(b.idle)
+	defer b.timer.Stop()
+	return b.ReadCloser.Read(p)
+}
+
+func (b *idleBody) Close() error {
+	b.timer.Stop()
+	return b.ReadCloser.Close()
+}
+
+// maxSelfHealRetries caps how many times one turn's request is healed
+// (selfHeal): once for each distinct Files API file it names
+// (selfHealBound), at most this many. Each retry takes out the one file
+// its 404 names, so a turn ends; past the cap it fails, and the files it
+// took out stay out, for the next turn. A strip the clocks make late (a
+// host clock behind, a Telegram time lagging: buildContextMessages strips
+// by the earlier of the two, so never early) leaves an album's expired
+// uploads in the request: the turn heals each, and answers.
+const maxSelfHealRetries = 20
+
+// imageGoneText stands in for an image whose file the Files API no longer
+// has, so the message keeps content (replaceDeadImage).
+const imageGoneText = "[image no longer available]"
 
 const maxPauseTurnContinuations = 5
 
@@ -27,38 +115,51 @@ var mcpUnsupportedCount atomic.Uint64
 
 type mcpCall struct{ server, name, input string }
 
-func (b *Bot) getAnthropicResponse(ctx context.Context, chatID int64, messages []anthropic.BetaMessageParam, isEmojiOnly bool, username string, firstName string, lastName string, isPremium bool, languageCode string, messageTime int, sinks replySinks) (string, error) {
-	InfoLogger.Printf("Sending %d messages to Anthropic", len(messages))
-
+func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []anthropic.BetaMessageParam, isEmojiOnly bool, username string, firstName string, lastName string, isPremium bool, languageCode string, messageTime int, sinks replySinks) (string, error) {
 	params := b.buildMessageParams(messages, isEmojiOnly, username, firstName, lastName, isPremium, languageCode, messageTime)
 
-	// One assembler serves the whole turn, so across pause_turn continuations
-	// and self-heal retries the user watches one reply grow.
+	// history is the conversation as the turn read it. Every request sends it,
+	// with any self-heal edits made in place, followed by the paused turns the
+	// API asked to have sent back as they were (pause_turn) and the client
+	// tool round trips, each response that called a tool and its results
+	// (view_frames), all in resumed alone. It is never rebuilt from live
+	// memory, so a message that lands during the turn is never read by it.
+	history := params.Messages
+	var resumed []anthropic.BetaMessageParam
+
+	// One assembler serves the whole turn, so across pause_turn continuations,
+	// tool round trips and self-heal retries the user watches one reply grow.
 	a := newReplyAssembler(sinks)
 	var lastMsg anthropic.BetaMessage
-	fileRetries, pauseContinuations := 0, 0
+	fileRetries, pauseContinuations, toolSteps := 0, 0, 0
+	healBound := selfHealBound(history)
+	// One budget of lookups for the call (view_frames, video_tool.go). The
+	// successful ones whose frames a request carried to the model (sent) make
+	// the call's record, handed to the turn however the call ends, "" for
+	// none, so the turn's reply's row carries its last call's (onLookups).
+	budget := b.newLookupBudget()
+	sent := 0
+	if sinks.onLookups != nil {
+		defer func() { sinks.onLookups(budget.record(sent)) }()
+	}
 	for {
+		if err := ctx.Err(); err != nil {
+			return "", err // the turn was cancelled (restart, Stop, /clear): no request
+		}
+		if len(history) == 0 || history[len(history)-1].OfUser == nil {
+			ErrorLogger.Printf("[%s] BUG: chat %v: the request's history does not end with a user message (%d messages); no model call",
+				b.config.ID, k, len(history))
+			return "", errHistoryNotUserLast
+		}
+		params.Messages = append(slices.Clip(history), resumed...)
+		sent = len(budget.seen)
+		InfoLogger.Printf("Sending %d messages to Anthropic", len(params.Messages))
 		msg, streamErr := b.streamMessages(ctx, params, a)
 		if streamErr != nil {
-			var apiErr *anthropic.Error
-			if !errors.As(streamErr, &apiErr) || apiErr.StatusCode != http.StatusNotFound {
-				return "", fmt.Errorf("error creating Anthropic message: %w", streamErr)
-			}
-			missingFileID := extractMissingFileID(streamErr)
-			if missingFileID == "" {
-				return "", fmt.Errorf("%w: %s", ErrModelNotFound, b.config.Model)
-			}
 			fileRetries++
-			if fileRetries > maxFileNotFoundRetries {
-				return "", fmt.Errorf("max self-heal retries (%d) exceeded: too many file_ids gone from anthropic", maxFileNotFoundRetries)
+			if err := b.selfHeal(ctx, k, history, streamErr, fileRetries, healBound); err != nil {
+				return "", err
 			}
-			ErrorLogger.Printf("[%s] self-heal: stripping dead file_id %s from chat %d (attempt %d/%d)",
-				b.config.ID, missingFileID, chatID, fileRetries, maxFileNotFoundRetries)
-			b.stripDeadFileIDFromMemory(chatID, missingFileID)
-			if _, cleanupErr := b.markFilesPendingCleanup(ctx, chatID, []string{missingFileID}); cleanupErr != nil {
-				ErrorLogger.Printf("[%s] mark files pending cleanup: %v", b.config.ID, cleanupErr)
-			}
-			params.Messages = b.prepareContextMessages(b.getOrCreateChatMemory(chatID))
 			continue
 		}
 
@@ -73,7 +174,24 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, chatID int64, messages [
 				a.flushHeld() // the turn ends here, so the text it was holding is part of the partial answer
 				break
 			}
-			params.Messages = append(params.Messages, msg.ToParam())
+			resumed = resumePaused(&params, resumed, msg)
+			continue
+		}
+		if msg.StopReason == anthropic.BetaStopReasonToolUse {
+			// A client tool round trip (view_frames): the response goes back
+			// as it was, through resumePaused, which carries a container on as
+			// pause_turn does (Q21), then the results, in one user message.
+			// Neither ever reaches memory, the database or a delivery, but for
+			// the call's record of what it looked at (onLookups), which the
+			// reply's row carries for the model alone: the reply is the
+			// assembler's alone.
+			toolSteps++
+			results, more := b.clientToolStep(ctx, k, msg, budget, toolSteps, &params)
+			if !more {
+				a.flushHeld() // the turn ends here, so the text it was holding is part of the partial answer
+				break
+			}
+			resumed = withToolResults(resumePaused(&params, resumed, msg), results)
 			continue
 		}
 		break
@@ -84,6 +202,88 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, chatID int64, messages [
 			lastMsg.Usage.OutputTokensDetails.ThinkingTokens, params.MaxTokens)
 	}
 	return a.reply(), nil
+}
+
+// resumePaused is resumed with the paused response msg added, sent back as it
+// was. A paused response that ran code execution (dynamic filtering, for one)
+// names its container, and the continuation must run in it, or the files
+// from earlier in the turn are lost (server tools, "pause_turn"): params
+// names it from here on, for the rest of the turn.
+func resumePaused(params *anthropic.BetaMessageNewParams, resumed []anthropic.BetaMessageParam, msg anthropic.BetaMessage) []anthropic.BetaMessageParam {
+	if msg.Container.ID != "" {
+		params.Container = anthropic.BetaMessageNewParamsContainerUnion{OfString: param.NewOpt(msg.Container.ID)}
+	}
+	return append(resumed, msg.ToParam())
+}
+
+// selfHealBound is how many times the request of history may be healed
+// at most (selfHeal): once for each distinct Files API file it names,
+// maxSelfHealRetries at most.
+func selfHealBound(history []anthropic.BetaMessageParam) int {
+	files := requestedFiles(history)
+	slices.Sort(files)
+	return min(len(slices.Compact(files)), maxSelfHealRetries)
+}
+
+// selfHeal handles a failed request. A 404 that names a file the Files API
+// no longer has, one of the request's own (extractMissingFileID), is healed
+// in the request itself: that file's image blocks in history become a note
+// (replaceDeadImage), the file is stripped from memory and its rows, for
+// later turns, and its delete is handed to the cleanup job; bound times at most in a turn (selfHealBound),
+// attempt being this one. nil asks for a retry of the same history. Any
+// other failure, or one a retry cannot heal, is returned.
+func (b *Bot) selfHeal(ctx context.Context, k convKey, history []anthropic.BetaMessageParam, streamErr error, attempt, bound int) error {
+	var apiErr *anthropic.Error
+	if !errors.As(streamErr, &apiErr) || apiErr.StatusCode != http.StatusNotFound {
+		return fmt.Errorf("error creating Anthropic message: %w", streamErr)
+	}
+	requested := requestedFiles(history)
+	missingFileID := extractMissingFileID(streamErr, requested)
+	if missingFileID == "" {
+		return fmt.Errorf("%w: %s", ErrModelNotFound, b.model())
+	}
+	if !slices.Contains(requested, missingFileID) {
+		return fmt.Errorf("file_id %s is gone from anthropic but not in the request: %w", missingFileID, streamErr)
+	}
+	if attempt > bound {
+		return fmt.Errorf("max self-heal retries (%d) exceeded: too many file_ids gone from anthropic", bound)
+	}
+	replaceDeadImage(history, missingFileID)
+	ErrorLogger.Printf("[%s] self-heal: replaced dead file_id %s in chat %v's request (attempt %d/%d)",
+		b.config.ID, missingFileID, k, attempt, bound)
+	b.stripDeadFileIDFromMemory(k, missingFileID)
+	if _, cleanupErr := b.markFilesPendingCleanup(ctx, k, []string{missingFileID}); cleanupErr != nil {
+		ErrorLogger.Printf("[%s] mark files pending cleanup: %v", b.config.ID, cleanupErr)
+	}
+	// Its delete goes to the cleanup job (blind H-B1 r4 #4): a 404 that named
+	// it wrongly leaves no live upload that no row names; one that named it
+	// rightly makes the delete a 404 too, which counts as done. A failure to
+	// record it is logged (recordCleanups).
+	_ = b.recordCleanups([]FileCleanup{{FileID: missingFileID}})
+	return nil
+}
+
+// replaceDeadImage swaps every image block in messages that refers to fileID
+// for a short note, so its message keeps content, and reports whether it
+// found one. A cache breakpoint on the image moves to the note.
+func replaceDeadImage(messages []anthropic.BetaMessageParam, fileID string) bool {
+	replaced := false
+	for _, m := range messages {
+		if m.OfUser == nil {
+			continue
+		}
+		for i, block := range m.OfUser.Content {
+			image := block.OfImage
+			if image == nil || image.Source.OfFile == nil || image.Source.OfFile.FileID != fileID {
+				continue
+			}
+			note := anthropic.NewBetaTextBlock(imageGoneText)
+			note.OfText.CacheControl = image.CacheControl
+			m.OfUser.Content[i] = note
+			replaced = true
+		}
+	}
+	return replaced
 }
 
 // buildMessageParams assembles one Messages request for a turn: model, system
@@ -97,7 +297,7 @@ func (b *Bot) buildMessageParams(messages []anthropic.BetaMessageParam, isEmojiO
 		maxTokens = int64(b.config.MaxTokens)
 	}
 	params := anthropic.BetaMessageNewParams{
-		Model:     b.config.Model,
+		Model:     b.model(),
 		MaxTokens: maxTokens,
 		Messages:  messages,
 	}
@@ -166,6 +366,13 @@ func (b *Bot) buildMessageParams(messages []anthropic.BetaMessageParam, isEmojiO
 	}
 
 	tools = append(tools, webSearchTools(b.config.WebSearch)...)
+
+	// The lookup tool goes on every request of a bot whose video feature is
+	// on, after the MCP and web tools, and on none of any other bot's, which
+	// sends what it sent before (off means unchanged).
+	if b.videoOn() {
+		tools = append(tools, viewFramesTool(*b.video))
+	}
 
 	if len(tools) > 0 {
 		params.Tools = tools
@@ -301,8 +508,13 @@ func thinkingParamFromConfig(mode, display string) (anthropic.BetaThinkingConfig
 // and the finished text of text and thinking blocks. The assembler decides what
 // is answer and what is a progress note; this function logs every block either
 // way.
+//
+// A response that goes silent for longer than b.streamIdle ends with
+// errStreamIdle (idleTimeout), the turn's usual error path.
 func (b *Bot) streamMessages(ctx context.Context, params anthropic.BetaMessageNewParams, a *replyAssembler) (anthropic.BetaMessage, error) {
-	stream := b.anthropicClient.Beta.Messages.NewStreaming(ctx, params)
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stream := b.anthropicClient.Beta.Messages.NewStreaming(ctx, params, idleTimeout(b.streamIdle, cancel))
 	defer func() {
 		if err := stream.Close(); err != nil {
 			ErrorLogger.Printf("[stream] close failed: %v", err)
@@ -420,6 +632,9 @@ func (b *Bot) streamMessages(ctx context.Context, params anthropic.BetaMessageNe
 				} else {
 					InfoLogger.Printf("[thinking] block complete (content omitted)")
 				}
+			case "tool_use":
+				// A client tool call: its lookup logs it as it runs
+				// (viewFrames' "[video] lookup" line), never the image.
 			default:
 				if currentKind != "" {
 					InfoLogger.Printf("[stream] block type=%q (unhandled)", currentKind)
@@ -430,6 +645,9 @@ func (b *Bot) streamMessages(ctx context.Context, params anthropic.BetaMessageNe
 	}
 
 	if err := stream.Err(); err != nil {
+		if errors.Is(context.Cause(ctx), errStreamIdle) {
+			return message, fmt.Errorf("%w for %v: %w", errStreamIdle, b.streamIdle, err)
+		}
 		return message, err
 	}
 

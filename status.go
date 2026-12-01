@@ -103,18 +103,24 @@ func (s *statusLine) note(text string) {
 	if strings.TrimSpace(text) == "" {
 		return
 	}
-	text = clampRunes(text, telegramMessageLimit)
+	if s.setPending(clampToTelegram(text)) {
+		s.wake()
+	}
+}
+
+// setPending makes text the waiting note, unless notes have ended, and
+// reports whether it did, under s.mu.
+func (s *statusLine) setPending(text string) bool {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.closed || s.ended {
-		s.mu.Unlock()
-		return
+		return false
 	}
 	if s.pending == "" {
 		s.pendingAt = time.Now()
 	}
 	s.pending = text
-	s.mu.Unlock()
-	s.wake()
+	return true
 }
 
 // answerSent is for segment mode: answer text just reached the user, so the
@@ -122,20 +128,25 @@ func (s *statusLine) note(text string) {
 // line from sitting above text the user has read. The next note starts a new
 // status message below the answer. After close it has no effect.
 func (s *statusLine) answerSent() {
-	s.mu.Lock()
-	s.pending = ""
-	s.dropShown = true
-	s.mu.Unlock()
+	s.withLock(func() {
+		s.pending = ""
+		s.dropShown = true
+	})
 	s.wake()
+}
+
+// withLock runs f under s.mu.
+func (s *statusLine) withLock(f func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f()
 }
 
 // dropWaiting is for draft mode: answer text is streaming into the draft, so
 // a note still waiting to be shown is dropped. Unlike freeze it does not end
 // the notes, and unlike answerSent it leaves a shown message alone.
 func (s *statusLine) dropWaiting() {
-	s.mu.Lock()
-	s.pending = ""
-	s.mu.Unlock()
+	s.withLock(func() { s.pending = "" })
 }
 
 // freeze ends notes for the turn: the waiting note is dropped and later
@@ -143,10 +154,10 @@ func (s *statusLine) dropWaiting() {
 // removes it. Draft mode calls it once the first block of answer text is
 // final; the sender calls it after a failed call or a Business refusal.
 func (s *statusLine) freeze() {
-	s.mu.Lock()
-	s.pending = ""
-	s.ended = true
-	s.mu.Unlock()
+	s.withLock(func() {
+		s.pending = ""
+		s.ended = true
+	})
 }
 
 // close stops the sender, waits for any call in flight, then deletes the
@@ -158,11 +169,12 @@ func (s *statusLine) freeze() {
 // gives it shutdownGrace at most.
 func (s *statusLine) close() {
 	s.closeOnce.Do(func() {
-		s.mu.Lock()
-		s.closed = true
-		s.pending = ""
-		started := s.started
-		s.mu.Unlock()
+		var started bool
+		s.withLock(func() {
+			s.closed = true
+			s.pending = ""
+			started = s.started
+		})
 		s.cancel()
 		if !started {
 			return
@@ -191,6 +203,7 @@ func (s *statusLine) wake() {
 // every call that is due, and sleep until the next one is.
 func (s *statusLine) run() {
 	defer close(s.done)
+	defer s.b.recoverPanic("status line")
 
 	var due <-chan time.Time
 	for {
@@ -279,11 +292,12 @@ func (s *statusLine) checkRights() {
 
 func (s *statusLine) send(text string) {
 	msg, err := s.b.tgBot.SendMessage(s.deliverCtx, &bot.SendMessageParams{
-		ChatID:               s.to.chatID,
-		MessageThreadID:      s.to.threadID,
-		BusinessConnectionID: s.to.businessConnectionID,
-		Text:                 text,
-		DisableNotification:  true,
+		ChatID:                s.to.chatID,
+		MessageThreadID:       s.to.messageThread(),
+		DirectMessagesTopicID: s.to.directMessagesTopic(),
+		BusinessConnectionID:  s.to.businessConnectionID,
+		Text:                  text,
+		DisableNotification:   true,
 	})
 	if err == nil && (msg == nil || msg.ID == 0) {
 		err = errors.New("sendMessage returned no message id")
@@ -292,6 +306,7 @@ func (s *statusLine) send(text string) {
 		s.failed("send", err)
 		return
 	}
+	s.b.noteOwnMessages(s.to, msg.ID) // no row stands for it: its deletion is not of a reply
 	s.msgID, s.shown, s.lastCall = msg.ID, text, time.Now()
 }
 
@@ -331,6 +346,7 @@ func (s *statusLine) deleteShown(ctx context.Context) {
 
 	var err error
 	if s.to.businessConnectionID != "" {
+		s.b.noteOwnMessages(s.to, id) // before Telegram's echo of the deletion can come
 		_, err = s.b.tgBot.DeleteBusinessMessages(ctx, &bot.DeleteBusinessMessagesParams{
 			BusinessConnectionID: s.to.businessConnectionID,
 			MessageIDs:           []int{id},
@@ -349,101 +365,14 @@ func (s *statusLine) deleteShown(ctx context.Context) {
 	}
 }
 
-// openStatusLines counts a bot's status lines from start until close has
-// finished, so a shutdown can wait for their messages to be removed.
-type openStatusLines struct {
-	mu   sync.Mutex
-	n    int
-	idle chan struct{} // closed once n drops to zero; nil while nobody waits
-}
-
-func (o *openStatusLines) add() {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.n++
-}
-
-func (o *openStatusLines) done() {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.n--
-	if o.n == 0 && o.idle != nil {
-		close(o.idle)
-		o.idle = nil
-	}
-}
-
-// whenIdle returns a channel that is closed once no line is open.
-func (o *openStatusLines) whenIdle() <-chan struct{} {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.idle == nil {
-		o.idle = make(chan struct{})
-	}
-	idle := o.idle
-	if o.n == 0 {
-		close(idle)
-		o.idle = nil
-	}
-	return idle
-}
-
 // waitForStatusLines waits until every status line the bot started has been
 // closed, or until timeout, and reports whether they all were. A shutdown
 // calls it, so a turn cut short still removes its status message.
 func (b *Bot) waitForStatusLines(timeout time.Duration) bool {
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-b.statusLines.whenIdle():
+	if b.statusLines.await(timeout) == 0 {
 		return true
-	case <-timer.C:
-		ErrorLogger.Printf("[%s] shutdown: status messages still open after %v; some may be left in chats",
-			b.config.ID, timeout)
-		return false
 	}
-}
-
-// businessRightsEntry is one cached getBusinessConnection answer.
-type businessRightsEntry struct {
-	allowed bool
-	fetched time.Time
-}
-
-// businessNotesAllowed reports whether a Business connection lets the bot
-// show progress notes: it must be enabled and able to send messages (which
-// covers editing them) and delete them afterwards. Every successful lookup,
-// allowing or not, is cached for businessRightsTTL; a failed lookup means no
-// notes and is retried next time.
-func (b *Bot) businessNotesAllowed(ctx context.Context, connectionID string) bool {
-	b.businessRightsMu.Lock()
-	entry, ok := b.businessRights[connectionID]
-	b.businessRightsMu.Unlock()
-	if ok && b.clock.Now().Sub(entry.fetched) < businessRightsTTL {
-		return entry.allowed
-	}
-
-	conn, err := b.tgBot.GetBusinessConnection(ctx, &bot.GetBusinessConnectionParams{BusinessConnectionID: connectionID})
-	if err == nil && conn == nil {
-		err = errors.New("getBusinessConnection returned no connection")
-	}
-	if err != nil {
-		ErrorLogger.Printf("[%s] business rights lookup for connection %s failed, no progress notes: %v",
-			b.config.ID, connectionID, err)
-		return false
-	}
-	allowed := conn.IsEnabled && conn.Rights != nil && conn.Rights.CanReply && conn.Rights.CanDeleteSentMessages
-
-	b.businessRightsMu.Lock()
-	b.businessRights[connectionID] = businessRightsEntry{allowed: allowed, fetched: b.clock.Now()}
-	b.businessRightsMu.Unlock()
-	return allowed
-}
-
-// forgetBusinessRights drops the cached rights of a connection, so the next
-// lookup asks Telegram again.
-func (b *Bot) forgetBusinessRights(connectionID string) {
-	b.businessRightsMu.Lock()
-	defer b.businessRightsMu.Unlock()
-	delete(b.businessRights, connectionID)
+	ErrorLogger.Printf("[%s] shutdown: status messages still open after %v; some may be left in chats",
+		b.config.ID, timeout)
+	return false
 }

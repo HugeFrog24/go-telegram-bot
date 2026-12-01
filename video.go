@@ -1,0 +1,1772 @@
+package main
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"image"
+	"image/jpeg"
+	"io/fs"
+	"math"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/go-telegram/bot/models"
+)
+
+// Watching a single video (video Task 5). A user's video, GIF, round video
+// or video file, sent on its own (not in an album, and not a sticker), in
+// any chat the bot answers, Business chats among them, reaches the model as
+// a timestamped sheet of its frames with a label, while the bot's video
+// feature is on (videoOn): its row is stored aside at its arrival, as a
+// photo's is, and prepareVideo downloads, probes, saves, links, renders and
+// uploads it, checking at every step that its message is still wanted
+// (mediaItemLive). A video the bot cannot watch gets a factual note on its
+// message instead (MediaNote), from which the model answers in its own
+// words: the bot itself says nothing new. Either goes onto the arrival row
+// in one compare-and-set write (recordMedia), and the message is answered
+// as a photo is, in a committed media turn (answerMedia). With video off,
+// nothing here runs: a video is stored as it was before, aside, unanswered.
+//
+// A video in an album (video Task 6) is one of the album's items, buffered
+// with its photos (albumVideo), and watched as a single video is, its own
+// message the item throughout (prepareAlbumVideo). Every video item gets a
+// picture (decision 1): its sheet when it is watched, else its
+// not-watched picture (notWatchedPicture), labelled with what would have
+// been its note; an album's row carries no notes. The album's job holds
+// its conversation's video job until its record write ended, and its video
+// items take a slot each, one at a time, in item order.
+//
+// A video sticker (Task 6) is prepared so too, before its turn
+// (handleVideoSticker): its sheet of stickerSheetFrames frames, at most
+// stickerSheetEdge px, its alpha kept, recorded on its row with its label
+// (stickerLabel), or a note on its message; no video of it is kept. Then it
+// is answered as any sticker is (runStickerTurn), from its row as stored.
+
+// maxVideoDownloadBytes is the largest video the bot downloads: getFile's
+// limit (telegramDownloadLimit). A video Telegram says is larger is never
+// asked for, and one whose download runs past it is refused.
+const maxVideoDownloadBytes = telegramDownloadLimit
+
+// maxVideoJobs is how many video jobs hold a download at once in the
+// process, across its bots and chats: from before the download through the
+// probe, the save and the render (prepareVideo), not the sheet's upload. A
+// video sticker's job takes a slot of its own pool instead (stickerJobSlots).
+// Each holds up to a download's bytes and runs ffmpeg (Ruling 12 bounds each
+// run and each conversation; this bounds them all). A job waits for a slot
+// with its update's context, for videoSlotWait at most, and takes one only
+// once its conversation's earlier job ended (takeVideoJob). It is the
+// host's count (videoJobsFor), read once as the process starts.
+var maxVideoJobs = videoJobsFor(hostCPUs())
+
+// videoJobSlots are the process's video job slots (maxVideoJobs).
+var videoJobSlots = make(chan struct{}, maxVideoJobs)
+
+// maxVideoJobsCap is the most video jobs the process runs at once on any
+// host (videoJobsFor): toolSlots and the task cap are sized for it
+// (jobRunsAtMost, maxToolConcurrency).
+const maxVideoJobsCap = 2
+
+// smallHostCPUs is the most CPUs a host has on which one video job runs at
+// a time (videoJobsFor).
+const smallHostCPUs = 3
+
+// videoJobsFor is how many video jobs run at once on a host of cpus CPUs:
+// one on a host of smallHostCPUs or fewer, else maxVideoJobsCap (the
+// user's decision of 2026-11-26). A small host's CPUs cannot share
+// themselves among more renders: on 2 CPUs, a 10-minute 1080p clip
+// rendered in 13 s alone but in 33 s three at once, and the tools' worst
+// memory tripled (Task 6 round 3's reviews). So there a second chat's video
+// waits its turn, up to videoSlotWait, and is then "busy". A video
+// sticker's job keeps its own slot (maxStickerJobs) on every host.
+func videoJobsFor(cpus int) int {
+	if cpus <= smallHostCPUs {
+		return 1
+	}
+	return maxVideoJobsCap
+}
+
+// hostCPUs is how many CPUs the process may use: the fewer of the CPUs it
+// may run on (runtime.NumCPU, its affinity mask: taskset, a container's
+// --cpuset-cpus) and runtime.GOMAXPROCS. Go's GOMAXPROCS follows a cgroup
+// CPU limit too (a container's --cpus, systemd's CPUQuota), which NumCPU
+// does not; a GOMAXPROCS set in the environment is taken as it is.
+func hostCPUs() int {
+	return min(runtime.NumCPU(), runtime.GOMAXPROCS(0))
+}
+
+// videoSlotWait is the longest a video job waits for a slot (takeVideoSlot)
+// before its video is not watched, as the bot was busy (decision 2 of
+// 2026-11-26): a single video gets its note, an album's item its
+// not-watched picture, and its turn goes ahead. A variable, so tests can
+// shorten it. The wait for the conversation's own earlier job has no such
+// deadline (Ruling 12), but that job's own steps are each bounded, this
+// wait among them.
+var videoSlotWait = 5 * time.Minute
+
+// errVideoBusy is a video job that waited videoSlotWait for a slot and got
+// none (takeVideoSlot).
+var errVideoBusy = errors.New("no video job slot came free in time")
+
+// videoPlaces are the people who have a place in the process's video line:
+// a video job of theirs waits for a video job slot or holds one
+// (takeVideoSlot), across every chat and every bot of the process, as the
+// slots are the process's. A person is the sender a message's rate limit
+// keys on (limitKey.user: senderOf's id), a Telegram ID being the same
+// person in every bot. Each holds one place at most (the user's decision of
+// 2026-11-26, blind Task 6 r4 #1): the line is first come, first served by
+// conversation, so without it one sender with a video in each of a few
+// conversations (forum topics, groups, the process's other bots) held as
+// many places ahead of everyone else's, and on a small host's one slot made
+// the others' videos "busy". A video whose person's place is taken is not
+// watched, as the bot was busy, at once (errVideoPlaceTaken).
+//
+// A sender chat's post (videoPerson.senderChat: an anonymous admin's, whose
+// sender chat is the group itself; a channel's, posting as itself in a
+// group or a forum topic; a linked channel's automatic forward) takes no
+// place of its own: it takes one of the maxSenderChatPlaces places all such
+// posts share (senderChatPlaces), across every chat and every bot of the
+// process (the user's decision of 2026-11-27, blind Task 6 r5 #1). Sender
+// chats cost nothing to make, so keyed by their own IDs one human with K of
+// them (an anonymous admin of K groups they made, or K channels posting in
+// K topics of one forum) held K places, and on a small host's one slot kept
+// everyone else's videos busy. When every shared place is taken, its video
+// is busy at once, as a person's is (errSenderChatPlaceTaken).
+//
+// What the rule costs a real user. A person's two videos in two chats at
+// the same moment: the one that reaches the slot line second is busy. A
+// video waiting in its conversation's queue holds no place (takeVideoJob
+// takes it once the conversation's job is its own): within one conversation
+// a person's next video waits for the conversation's job, as ever, and
+// their video elsewhere may take the place meanwhile, so the waiting one is
+// busy when its turn comes; likewise an album's items take and free theirs
+// one at a time, so their video elsewhere that arrives between two items
+// makes the album's later ones busy. A real anonymous admin's or channel's
+// video can be busy because of another group's or channel's post, anywhere
+// in the process, while K real accounts still hold K places. And a group
+// that two bots of the process are both in has its one video message
+// watched by one bot: the other bot's copy is busy at once, its sender's
+// place taken by that same message (accepted, the user's decision of
+// 2026-11-27 on scoped Task 6 r5 F-c). Video stickers take no place: they
+// keep their own pool.
+//
+// A try-take, it adds no wait: videoPlacesMu is a leaf, held for the
+// places' read and write alone, so no lock order and no deadlock reasoning
+// changes. A Telegram ID is never 0 (the handler drops a message with no
+// sender), and 0 would be one person as any other ID is.
+var (
+	videoPlacesMu    sync.Mutex
+	videoPlaces      = map[int64]bool{}
+	senderChatPlaces int // the sender chats' shared places taken, maxSenderChatPlaces at most
+)
+
+// maxSenderChatPlaces is how many places in the video line every sender
+// chat's post shares (videoPlaces): one, so all groups' and channels' posts
+// together hold one place, whoever posts them.
+const maxSenderChatPlaces = 1
+
+// videoPerson is whose place in the video line a video job takes
+// (takeVideoPlace): its sender's own, by id (senderOf's, limitKey.user), or,
+// for a sender chat's post (senderChat: the message's sender_chat, which
+// senderOf keys on), one of the sender chats' shared places.
+type videoPerson struct {
+	id         int64
+	senderChat bool
+}
+
+// errVideoPlaceTaken is a video job whose person's place in the video line
+// was taken (takeVideoSlot): its person's other video waits for a slot or
+// holds one.
+var errVideoPlaceTaken = errors.New("its sender's other video is waiting or being watched")
+
+// errSenderChatPlaceTaken is errVideoPlaceTaken for a sender chat's post,
+// in words of its own for its log line: every one of the sender chats'
+// shared places is taken, by another group's or channel's video that waits
+// for a slot or holds one. errors.Is takes it for errVideoPlaceTaken, so it
+// goes every way that one goes.
+var errSenderChatPlaceTaken error = senderChatPlaceTakenError{}
+
+// senderChatPlaceTakenError is errSenderChatPlaceTaken's type.
+type senderChatPlaceTakenError struct{}
+
+func (senderChatPlaceTakenError) Error() string {
+	return "a group's or channel's other video is waiting or being watched"
+}
+
+// Is reports errVideoPlaceTaken as its own (errors.Is).
+func (senderChatPlaceTakenError) Is(target error) bool { return target == errVideoPlaceTaken }
+
+// takeVideoPlace takes person's place in the video line (videoPlaces): their
+// own, or one of the sender chats' shared places for a sender chat's post.
+// It reports whether it did: false, at once, when it is taken (every shared
+// one, for a sender chat's post). It never waits.
+func takeVideoPlace(person videoPerson) bool {
+	videoPlacesMu.Lock()
+	defer videoPlacesMu.Unlock()
+	if person.senderChat {
+		if senderChatPlaces >= maxSenderChatPlaces {
+			return false
+		}
+		senderChatPlaces++
+		return true
+	}
+	if videoPlaces[person.id] {
+		return false
+	}
+	videoPlaces[person.id] = true
+	return true
+}
+
+// freeVideoPlace frees the place in the video line takeVideoPlace took for
+// person.
+func freeVideoPlace(person videoPerson) {
+	videoPlacesMu.Lock()
+	defer videoPlacesMu.Unlock()
+	if person.senderChat {
+		senderChatPlaces--
+		return
+	}
+	delete(videoPlaces, person.id)
+}
+
+// maxStickerJobs is how many video stickers' jobs hold a download at once
+// in the process: a pool of their own (stickerJobSlots), apart from the
+// video jobs' (videoJobSlots), so a sticker never waits behind the long
+// videos that may hold every video slot (decision 2 of 2026-11-26; blind
+// Task 6 #1). Its wait has the same deadline (videoSlotWait). A sticker's
+// job is short: a download of at most maxStickerDownloadBytes, a probe,
+// and a render of stickerSheetFrames frames of at most stickerSheetEdge
+// px. Its probe and render each take a toolSlots slot, as every tool run
+// does; toolSlots holds one for every job that can run at once on the
+// host, the video jobs', this one and the frame lookups' (toolConcurrency,
+// lookupSlots), so a sticker's runs never wait on the videos' or the
+// lookups' renders for a slot either, and the tool processes at once stay
+// at most maxToolConcurrency, which the task cap is sized for
+// (toolThreadHeadroom). Its probe and render have an
+// address-space cap of their own, half a video's (stickerToolMemoryLimit),
+// so a crafted sticker cannot take a video's share of memory beside the
+// video jobs (blind Task 6 r3 #1).
+const maxStickerJobs = 1
+
+// stickerJobSlots are the process's video sticker job slots
+// (maxStickerJobs).
+var stickerJobSlots = make(chan struct{}, maxStickerJobs)
+
+// maxStickerDownloadBytes is the largest video sticker the bot downloads:
+// Telegram's are at most 256 KB ("Video size should not exceed 256 KB",
+// its sticker requirements), so twice that leaves room. A sticker Telegram
+// says is larger is never asked for, and one whose download runs past it
+// is refused (downloadLimit).
+const maxStickerDownloadBytes = 512 << 10
+
+// videoTempRoot is where the install's video jobs' directory lies
+// (videoJobsParent): "" for the OS's temp directory, outside data/ and the
+// video store, as the sandbox's input-directory guard wants
+// (inputDirRefusal). Tests point it at their own.
+var videoTempRoot = ""
+
+// videoJobsDirMode is the mode of the install's video jobs' directory, as
+// of each job's own: the bot's user's alone.
+const videoJobsDirMode = 0o700
+
+// videoJobDirPrefix begins the name of every video job's directory
+// (newVideoJobDir).
+const videoJobDirPrefix = "video-job-"
+
+// videoProbe and videoSheet are probeMedia and renderSheet as a video job
+// runs them: variables, so a test can hold a step or stand in for a tool.
+var (
+	videoProbe = probeMedia
+	videoSheet = renderSheet
+)
+
+// removeVideoJobDir removes a video job's temp directory: os.RemoveAll, a
+// variable so a test can make a removal fail.
+var removeVideoJobDir = os.RemoveAll
+
+// videoJobsParent is where the video jobs of install (the database's
+// install marker) make their directories: one directory of the install's
+// own in the OS's temp directory (videoTempRoot in tests), named for it, so
+// what deals with the jobs' directories never reaches into another
+// install's, nor anything else of the temp directory's. It is absolute: a
+// relative TMPDIR is taken from the working directory (filepath.Abs), as
+// each job's guard takes the paths it is given (inputDirSafe), so the
+// startup check (videoJobsReady) refuses what the guard would refuse
+// (scoped Task 5 r2 F4). With no working directory to take it from, the
+// guard finds none of the bot's directories either, and refuses every job
+// directory, the startup check's among them.
+func videoJobsParent(install string) string {
+	parent := filepath.Join(cmp.Or(videoTempRoot, os.TempDir()), "tgbot-"+install+"-video-jobs")
+	if abs, err := filepath.Abs(parent); err == nil {
+		return abs
+	}
+	return parent
+}
+
+// videoJobsDir makes install's video jobs' directory (videoJobsParent),
+// mode 0700, if none is there, and checks the one that is, by os.Lstat (no
+// link followed): it must be a directory of the process's own
+// (ownVideoJobsDir). It returns its path, or why the jobs cannot use it:
+// they then refuse every video ("could not be processed"), and never fall
+// back to the shared temp directory.
+func videoJobsDir(install string) (string, error) {
+	parent := videoJobsParent(install)
+	if err := os.Mkdir(parent, videoJobsDirMode); err != nil && !errors.Is(err, fs.ErrExist) {
+		return "", fmt.Errorf("making the video jobs' directory: %w", err)
+	}
+	info, err := os.Lstat(parent)
+	if err == nil {
+		err = ownVideoJobsDir(info)
+	}
+	if err != nil {
+		return "", fmt.Errorf("the video jobs' directory %s: %w", parent, err)
+	}
+	return parent, nil
+}
+
+// ownVideoJobsDir says why info, an Lstat of the install's video jobs'
+// directory (videoJobsDir), is no directory the jobs may use, or returns
+// nil: it must be a real directory, no link (nor, on Windows, a junction
+// or a mount point) and no file, and one of the bot's own as its OS tells
+// (ownedVideoJobsDir).
+func ownVideoJobsDir(info fs.FileInfo) error {
+	if info.Mode().Type() != fs.ModeDir {
+		return errors.New("not a directory but a link or a file")
+	}
+	return ownedVideoJobsDir(info)
+}
+
+// newVideoJobDir makes a video job's temp directory, mode 0700, in
+// install's video jobs' directory (videoJobsDir) in the OS's temp
+// directory: never beneath data/ or the video store, so the sandbox's
+// input-directory guard lets the tools read it while it holds the download
+// alone (inputDirSafe).
+func newVideoJobDir(install string) (string, error) {
+	parent, err := videoJobsDir(install)
+	if err != nil {
+		return "", err
+	}
+	return os.MkdirTemp(parent, videoJobDirPrefix)
+}
+
+// videoJobsReady says why install's video jobs could not make their
+// directories, or returns nil: the startup check of a bot with video on
+// (resolveVideo). It makes their parent (videoJobsDir) and a job's
+// directory in it, which must lie where the sandbox's input-directory
+// guard lets the tools read it, as each job's directory is checked
+// (inputDirPlaced: a TMPDIR beneath the bot's own directories is refused
+// there), then removes that directory again. Without it, every video would
+// be "could not be processed".
+func videoJobsReady(install string) error {
+	dir, err := newVideoJobDir(install)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(dir) }()
+	if err := inputDirPlaced(dir); err != nil {
+		return fmt.Errorf("a video job's directory in %s: %w", filepath.Dir(dir), err)
+	}
+	return nil
+}
+
+// staleVideoJobAge is how long after it last changed a video job's
+// directory counts as stale (sweepStaleVideoJobs): far past the longest a
+// job keeps it, from just before its download through its render, each
+// step bounded by its timeout (the download's, the probe's and the
+// render's; the directory goes once the render returns), so the sweep
+// never takes the directory of a job still running, in this process or in
+// another of the install's that shares the temp directory.
+const staleVideoJobAge = 30 * time.Minute
+
+// videoJobsNow is the time the sweep of stale video jobs' directories goes
+// by: the host's clock, which stamps the directories it judges (time.Now),
+// a variable so a test can age them.
+var videoJobsNow = time.Now
+
+// sweepStaleVideoJobs removes the directories of b's install's video jobs
+// (videoJobsDir) older than staleVideoJobAge, by when each last changed:
+// those a process left as it stopped, or crashed, mid-job, each with a
+// customer's download in it (E2). It runs once as the bot starts, whatever
+// its video (Start), and with each hourly video sweep (sweepVideos). It
+// never reaches outside the jobs' directory (an os.Root of the one it
+// checked), never sweeps one that is no directory of the bot's own
+// (ownVideoJobsDir; no link followed), and takes only entries named as a
+// job's directory is (videoJobDirPrefix), each looked at by Lstat: a link
+// is removed as a link, never followed. It logs counts only, never a name.
+// A bot of no install, the stand-in for a bot no process runs (orphan),
+// sweeps nothing (blind Task 5 r2 M3): no install's jobs' directory is its
+// own, and the bots its install runs sweep theirs.
+func (b *Bot) sweepStaleVideoJobs() {
+	if b.install == "" {
+		return
+	}
+	parent := videoJobsParent(b.install)
+	info, err := os.Lstat(parent)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return // no job made it yet
+	case err == nil:
+		err = ownVideoJobsDir(info)
+	}
+	if err != nil {
+		ErrorLogger.Printf("[%s] video sweep: the video jobs' directory %s: %v; nothing in it is swept", b.config.ID, parent, err)
+		return
+	}
+	dir, err := os.OpenRoot(parent)
+	if err != nil {
+		ErrorLogger.Printf("[%s] video sweep: the video jobs' directory: %v", b.config.ID, err)
+		return
+	}
+	defer func() { _ = dir.Close() }()
+	if opened, err := dir.Stat("."); err != nil || !os.SameFile(info, opened) {
+		ErrorLogger.Printf("[%s] video sweep: the video jobs' directory %s changed as it was opened; nothing in it is swept", b.config.ID, parent)
+		return
+	}
+	names, err := dirNames(dir)
+	if err != nil {
+		ErrorLogger.Printf("[%s] video sweep: reading the video jobs' directory: %v", b.config.ID, err)
+		return
+	}
+	removed, failed := 0, 0
+	for _, name := range names {
+		if !strings.HasPrefix(name, videoJobDirPrefix) {
+			continue
+		}
+		entry, err := dir.Lstat(name)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			continue // its job removed it meanwhile
+		case err != nil:
+			failed++
+			continue
+		case videoJobsNow().Sub(entry.ModTime()) <= staleVideoJobAge:
+			continue // a job may still use it
+		}
+		if entry.Mode().Type() == fs.ModeDir {
+			err = dir.RemoveAll(name)
+		} else {
+			err = dir.Remove(name) // a link, removed as a link; or a file
+		}
+		if err != nil {
+			failed++
+		} else {
+			removed++
+		}
+	}
+	if removed > 0 || failed > 0 {
+		InfoLogger.Printf("[%s] video sweep: %d stale video job directories removed, %d could not be", b.config.ID, removed, failed)
+	}
+}
+
+// dirNames is the names of the entries of dir itself.
+func dirNames(dir *os.Root) ([]string, error) {
+	f, err := dir.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return f.Readdirnames(-1)
+}
+
+// videoJob is a video job of conversation k's, for its message row row
+// (takeVideoJob). It holds its conversation's job from then until it ends
+// (end: once its record write ended, written or not), so one conversation's
+// videos are watched and recorded one at a time, in the order they asked
+// (Ruling 12, E4). It holds one of the process's slots (of its pool: the
+// video jobs', takeVideoJob, or the video stickers', takeStickerJob), and
+// its temp directory with the download in it, only until its work with the
+// download is done (workDone): once its render returned, whatever it
+// returned; on every earlier way out; or once its update's context ended,
+// wherever the job then is, whichever comes first (E1). A shutdown cancels
+// it, and its bot's stop waits for that work to end, within the shutdown's
+// deadline (videoJobsAtWork). The sheet's upload needs the JPEG alone, so neither
+// the download nor the slot waits for it. An album's video item's job holds
+// a slot alone (takeVideoSlot): its album holds the conversation's job, for
+// all its items, until its record write ended (handleAlbumMessage).
+type videoJob struct {
+	b   *Bot
+	k   convKey
+	row uint
+	// slots is the pool its slot is of (takeSlot).
+	slots chan struct{}
+	// freePlace frees its person's place in the video line with its slot
+	// (takeVideoSlot); a no-op for a video sticker's job, which takes none.
+	freePlace func()
+	// conversation is whether the conversation's job is the job's own to
+	// hand on at its end (takeVideoJob), not its album's.
+	conversation bool
+	// mu guards the rest: a leaf, held for the directory's making, the
+	// download's write and the directory's removal, never across a wait.
+	mu         sync.Mutex
+	dir        string // its temp directory; "" before it is made, and once removed
+	done       bool   // its work with the download is done: no directory is made or written any more
+	slotFreed  bool
+	stopWatch  func() bool // the watch of its update's context (context.AfterFunc)
+	conversing sync.Once   // its conversation's job handed on
+}
+
+// errVideoJobDone is a video job's directory asked for, or written, once
+// its work with the download is done: its update's context ended.
+var errVideoJobDone = errors.New("the video job's work with its download is done")
+
+// makeDir makes the job's temp directory (newVideoJobDir), unless its work
+// with the download is done already.
+func (j *videoJob) makeDir() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.done {
+		return errVideoJobDone
+	}
+	dir, err := newVideoJobDir(j.b.install)
+	if err != nil {
+		return err
+	}
+	j.dir = dir
+	return nil
+}
+
+// writeDownload writes data, the job's download, into its temp directory,
+// extensionless (videoDownloadName), and returns its path; unless the job's
+// work with the download is done already, so nothing is ever written into a
+// directory removed, or being removed.
+func (j *videoJob) writeDownload(data []byte) (string, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.done || j.dir == "" {
+		return "", errVideoJobDone
+	}
+	path := filepath.Join(j.dir, videoDownloadName)
+	return path, os.WriteFile(path, data, videoFileMode)
+}
+
+// workDone ends the job's work with its download: its temp directory, the
+// download in it, is removed, and its slot is freed (once), with its
+// person's place in the video line (videoPlaces). A removal that
+// fails is logged by the row's id and its cause, and tried again at the
+// job's next call (end calls it too), as one may fail while a tool killed
+// with its update's context still holds the file open. Safe to call any
+// number of times, from any goroutine: the watch of the job's update's
+// context calls it when that ends. Once the removal was tried and the slot
+// freed, its bot's shutdown waits no longer for it (videoJobsAtWork).
+func (j *videoJob) workDone() {
+	if j == nil {
+		return
+	}
+	if j.endWork() {
+		j.b.videoJobsAtWork.done()
+	}
+}
+
+// endWork is workDone's part under the job's lock. It reports whether it
+// freed the job's slot, which it does once.
+func (j *videoJob) endWork() (freed bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.done = true
+	if j.dir != "" {
+		if err := removeVideoJobDir(j.dir); err != nil {
+			ErrorLogger.Printf("[%s] removing the temp directory of video message %d: %v", j.b.config.ID, j.row, err)
+		} else {
+			j.dir = ""
+		}
+	}
+	if !j.slotFreed {
+		j.slotFreed = true
+		j.freePlace() // first, so its slot is never seen free while its place is held
+		<-j.slots
+		freed = true
+	}
+	if j.stopWatch != nil {
+		j.stopWatch()
+	}
+	return freed
+}
+
+// end ends the job: its work with the download (workDone), then its hold on
+// its conversation, if it is its own (takeVideoJob), which goes to the
+// conversation's oldest waiter (handOnConversationJob). Once however often
+// it is called; nil is no job.
+func (j *videoJob) end() {
+	if j == nil {
+		return
+	}
+	j.workDone()
+	if j.conversation {
+		j.conversing.Do(func() { j.b.handOnConversationJob(j.k) })
+	}
+}
+
+// videoDownloadName is a video's file name in its job's temp directory:
+// extensionless (Ruling 2), so nothing of Telegram's file name or type
+// reaches ffprobe.
+const videoDownloadName = "media"
+
+// watchable is a Telegram message's media the bot can watch
+// (watchableMedia): its kind, which picks the probe's formats (Ruling 8),
+// its file, and the size and duration Telegram gives (0 when unknown).
+type watchable struct {
+	Kind     string // "video", "animation", "video_note", "document" or "sticker"
+	FileID   string
+	FileSize int64
+	Duration int // seconds
+	// SenderChat: a sender chat posted it (its message's sender_chat, which
+	// senderOf keys on: an anonymous admin, a channel, a linked channel's
+	// automatic forward), so its video job takes one of the sender chats'
+	// shared places in the video line, not one of its own (videoPlaces).
+	// Set by watched.
+	SenderChat bool
+}
+
+// watchableMedia is msg's media the bot can watch: a video, an animation (a
+// GIF, sent as one), a round video (video_note), a video file (a document
+// whose MIME type is video/* or image/gif), or a video sticker. An
+// animation's message carries the same file as a document too (Telegram,
+// for backward compatibility), so it is an animation. Nothing else is.
+func watchableMedia(msg *models.Message) (watchable, bool) {
+	switch {
+	case msg.Video != nil:
+		v := msg.Video
+		return watchable{Kind: "video", FileID: v.FileID, FileSize: v.FileSize, Duration: v.Duration}, true
+	case msg.Animation != nil:
+		a := msg.Animation
+		return watchable{Kind: "animation", FileID: a.FileID, FileSize: a.FileSize, Duration: a.Duration}, true
+	case msg.VideoNote != nil:
+		n := msg.VideoNote
+		return watchable{Kind: "video_note", FileID: n.FileID, FileSize: int64(n.FileSize), Duration: n.Duration}, true
+	case msg.Sticker != nil:
+		s := msg.Sticker
+		return watchable{Kind: "sticker", FileID: s.FileID, FileSize: int64(s.FileSize)}, s.IsVideo
+	case msg.Document != nil && videoMIME(msg.Document.MimeType):
+		d := msg.Document
+		return watchable{Kind: "document", FileID: d.FileID, FileSize: d.FileSize}, true
+	}
+	return watchable{}, false
+}
+
+// videoMIME reports whether a document's MIME type (as the sender's client
+// gave it) is a video's or a GIF's, its parameters aside.
+func videoMIME(mimeType string) bool {
+	t, _, _ := strings.Cut(mimeType, ";")
+	t = strings.ToLower(strings.TrimSpace(t))
+	return strings.HasPrefix(t, "video/") || t == "image/gif"
+}
+
+// watched is msg's media the bot can watch (watchableMedia) while its
+// video feature is on, with whether a sender chat posted it
+// (watchable.SenderChat); nothing with video off.
+func (b *Bot) watched(msg *models.Message) (watchable, bool) {
+	if !b.videoOn() {
+		return watchable{}, false
+	}
+	w, ok := watchableMedia(msg)
+	w.SenderChat = msg.SenderChat != nil
+	return w, ok
+}
+
+// watchesVideo is msg's media when the bot watches it as a single video
+// (Task 5): its video feature is on, and msg is a watchable video, GIF,
+// round video or video file outside any album. A video sticker, and a video
+// in an album, are not (Task 6: albumVideo, watchesSticker).
+func (b *Bot) watchesVideo(msg *models.Message) (watchable, bool) {
+	w, ok := b.watched(msg)
+	return w, ok && msg.MediaGroupID == "" && w.Kind != "sticker"
+}
+
+// watchesSticker is msg's video sticker when the bot watches it (Task 6):
+// its video feature is on, and msg is a video sticker.
+func (b *Bot) watchesSticker(msg *models.Message) (watchable, bool) {
+	w, ok := b.watched(msg)
+	return w, ok && w.Kind == "sticker"
+}
+
+// videoKindNames are the kinds' names in the model-facing labels and notes.
+var videoKindNames = map[string]string{
+	"video": "Video", "animation": "GIF", "video_note": "Round video", "document": "Video file", "sticker": "Video sticker",
+}
+
+// The reasons a not-watched note gives (the plan's Global Constraints).
+var (
+	videoTooLarge    = fmt.Sprintf("over the %d MB limit", maxVideoDownloadBytes>>20)
+	stickerTooLarge  = "over the " + videoSizeMB(maxStickerDownloadBytes) + " MB limit"
+	videoUndecodable = "could not be decoded"
+	videoFailed      = "could not be processed"
+	// videoBusy: a video whose job waited videoSlotWait for a slot is not
+	// watched (decision 2, round 2).
+	videoBusy = "the bot was busy"
+	// videoRateLimited: an album's video item over its sender's rate limit
+	// (decision 1, round 2), which the album's own admission did not pay
+	// for, is not watched.
+	videoRateLimited = "rate limit reached"
+)
+
+// videoTooLong is the reason a video longer than limit seconds is not
+// watched.
+func videoTooLong(limit int) string {
+	return "longer than the " + videoDuration(float64(limit)) + " limit"
+}
+
+// videoDuration formats seconds, rounded to whole ones, as m:ss, or as
+// h:mm:ss from one hour.
+func videoDuration(seconds float64) string {
+	s := int(math.Round(math.Max(seconds, 0)))
+	if s >= 3600 {
+		return fmt.Sprintf("%d:%02d:%02d", s/3600, s/60%60, s%60)
+	}
+	return fmt.Sprintf("%d:%02d", s/60, s%60)
+}
+
+// videoSizeMB formats a size in MB (2^20 bytes, as the download limit
+// counts them), rounded up to a tenth, so a video over the limit never
+// reads as at it.
+func videoSizeMB(size int64) string {
+	mb := math.Ceil(float64(size)/(1<<20)*10) / 10
+	return strconv.FormatFloat(mb, 'f', -1, 64)
+}
+
+// videoNote is the note on a video of kind the bot did not watch, for
+// reason: "[<Kind> <dur>, <size> MB: not watched — <reason>]", a duration or
+// size of 0 (unknown) left out. Bot-made text only: Go-formatted numbers,
+// the kind's name and a fixed reason, never anything of the file's.
+func videoNote(kind string, duration float64, size int64, reason string) string {
+	var parts []string
+	if duration > 0 {
+		parts = append(parts, videoDuration(duration))
+	}
+	if size > 0 {
+		parts = append(parts, videoSizeMB(size)+" MB")
+	}
+	head := videoKindNames[kind]
+	if len(parts) > 0 {
+		head += " " + strings.Join(parts, ", ")
+	}
+	return "[" + head + ": not watched — " + reason + "]"
+}
+
+// videoLabel is the label of v's sheet of frames frames, from v as saved
+// alone (its kind, ref, probed duration and size, and expiry), never from
+// ffprobe's tags (Ruling 6): "<Kind> v<N> (<dur>, <W>×<H>, <n> frames every
+// <step> s)", and, when the bot offers lookups of a video's frames
+// (offersVideoLookups), "; lookups until <YYYY-MM-DD HH:MM> UTC" before the
+// closing parenthesis. Lookups end at v's own expiry, the one saveVideo
+// stored (G1), in UTC. The ref is there either way: a lookup names it.
+func videoLabel(v Video, frames int, lookups bool) string {
+	step := v.Duration / float64(frames)
+	label := fmt.Sprintf("%s %s (%s, %d×%d, %d frames every %s s",
+		videoKindNames[v.Kind], v.Ref, videoDuration(v.Duration), v.Width, v.Height, frames,
+		strconv.FormatFloat(step, 'f', 1, 64))
+	if lookups {
+		label += "; lookups until " + v.ExpiresAt.UTC().Format("2006-01-02 15:04") + " UTC"
+	}
+	return label + ")"
+}
+
+// stickerLabel is the label of a video sticker's sheet of
+// stickerSheetFrames frames, from its probed duration alone: "Video sticker
+// (<dur>, 6 frames)", and, once the bot offers lookups of a video's frames
+// (offersVideoLookups, Task 7), "; no lookups" before the closing
+// parenthesis, as a sticker keeps no video to look closer at (E3).
+func stickerLabel(duration float64, lookups bool) string {
+	label := fmt.Sprintf("%s (%s, %d frames", videoKindNames["sticker"], videoDuration(duration), stickerSheetFrames)
+	if lookups {
+		label += "; no lookups"
+	}
+	return label + ")"
+}
+
+// offersVideoLookups reports whether the bot offers a closer look at a
+// watched video's frames: whether the lookup tool is on its requests
+// (view_frames, video_tool.go), which it is exactly while its video feature
+// is on (R7-9, C14). Only then does a video's label say until when its
+// lookups last (videoLabel), and a video sticker's that it has none
+// (stickerLabel), so no label tells the model of a look it cannot take.
+// A row labelled before the tool existed keeps its label as it was.
+func (b *Bot) offersVideoLookups() bool { return b.videoOn() }
+
+// videoJobQueue is one conversation's video jobs while one runs (Ruling
+// 12): those waiting for it, in the order they asked (takeVideoJob), each
+// told by its channel's close that the job is its own now.
+type videoJobQueue struct {
+	waiting []chan struct{}
+}
+
+// takeVideoJob waits until no other video job of conversation k's runs, then
+// for one of the process's job slots (videoJobSlots), and returns the job,
+// for message row row, holding both (videoJob): its work with the download
+// done (workDone) frees the slot, its end the conversation. It waits on ctx:
+// when ctx ends first it returns ctx's error, holding neither; once it
+// holds them, ctx's end frees its slot and its temp directory at once, by
+// itself (context.AfterFunc), wherever the job is; and none begins once ctx
+// ended, so none begins while a shutdown waits for the bot's jobs at work
+// (videoJobsAtWork), or after it stopped waiting. A waiting job holds no
+// slot, so one conversation's queue never starves another's (Ruling 12: one
+// video job per conversation). A conversation's job goes to its waiters in
+// the order they asked (takeConversationJob). When no slot came free within
+// videoSlotWait it returns errVideoBusy with a job that holds its
+// conversation and no slot (heldConversation), so the video's note is
+// recorded in its conversation's order before that job goes on (E4). Its
+// slot is takeVideoSlot's, so it takes person's place in the video line
+// first, once it holds its conversation's job: when that place is taken it
+// returns errVideoPlaceTaken at once, with such a job too.
+func (b *Bot) takeVideoJob(ctx context.Context, k convKey, row uint, person videoPerson) (*videoJob, error) {
+	return b.takeJob(ctx, k, row, func() (*videoJob, error) { return b.takeVideoSlot(ctx, k, row, true, person) })
+}
+
+// takeStickerJob is takeVideoJob for a video sticker: its conversation's
+// job, then a slot of the stickers' own pool (stickerJobSlots), so a
+// sticker never waits behind the videos that hold the video jobs' slots
+// (decision 2, round 2). Its conversation's job is the conversation's one,
+// shared with its videos: one conversation's media are watched and recorded
+// in the order they asked (Ruling 12, E4). It takes no place in the video
+// line (videoPlaces): stickers keep their pool alone.
+func (b *Bot) takeStickerJob(ctx context.Context, k convKey, row uint) (*videoJob, error) {
+	return b.takeJob(ctx, k, row, func() (*videoJob, error) { return b.takeSlot(ctx, k, row, true, stickerJobSlots, nil) })
+}
+
+// takeJob is takeVideoJob with its slot taken by slot (takeVideoSlot's, or
+// takeSlot's of the stickers' pool) once it holds its conversation's job.
+func (b *Bot) takeJob(ctx context.Context, k convKey, row uint, slot func() (*videoJob, error)) (*videoJob, error) {
+	if err := b.takeConversationJob(ctx, k); err != nil {
+		return nil, err
+	}
+	j, err := slot()
+	switch {
+	case errors.Is(err, errVideoBusy), errors.Is(err, errVideoPlaceTaken):
+		return b.heldConversation(k, row), err
+	case err != nil:
+		b.handOnConversationJob(k)
+		return nil, err
+	}
+	return j, nil
+}
+
+// heldConversation is a job of conversation k's, for message row row, that
+// holds its conversation's job and no slot, nor a temp directory (its work
+// with a download done before it began): a video whose wait for a slot ran
+// out, or whose person's place in the video line was taken (takeVideoJob).
+// It holds no place either. Its end hands the conversation on, as any
+// job's does.
+func (b *Bot) heldConversation(k convKey, row uint) *videoJob {
+	return &videoJob{b: b, k: k, row: row, conversation: true, done: true, slotFreed: true}
+}
+
+// takeVideoSlot waits for one of the process's job slots (videoJobSlots)
+// for a video job of conversation k's, for message row row, whose
+// conversation's job its caller holds, and returns the job holding the
+// slot (takeVideoJob's second step): its conversation's job its own to hand
+// on at its end with conversation, else its album's (prepareAlbumVideo).
+// When ctx ends first it returns ctx's error, holding no slot; once it
+// holds one, ctx's end frees the slot and the job's temp directory at once,
+// by itself (context.AfterFunc), wherever the job is; and none begins once
+// ctx ended. When no slot came free within videoSlotWait it returns
+// errVideoBusy, holding none (decision 2, round 2). The waiters take the
+// slots in the order they came, up to their deadlines (a channel's senders
+// are served first come, first served), so a waiter whose deadline passed
+// leaves its place to the next.
+//
+// Before it waits it takes person's place in the video line (videoPlaces:
+// its sender's, limitKey.user, or for a sender chat's post one of the
+// sender chats' shared places), never waiting for it: when that person's
+// other video job waits for a slot or holds one, it returns
+// errVideoPlaceTaken at once, holding nothing; errSenderChatPlaceTaken
+// when every shared place is so held. The place is held while the
+// job waits and while it holds the slot, and freed however that ends: with
+// the slot (workDone: its render returned, its update's context ended, or
+// a panic's way out ended the job), or as its wait ends with no slot, at
+// the deadline or with ctx. So no place outlives its job.
+func (b *Bot) takeVideoSlot(ctx context.Context, k convKey, row uint, conversation bool, person videoPerson) (*videoJob, error) {
+	if !takeVideoPlace(person) {
+		if person.senderChat {
+			return nil, errSenderChatPlaceTaken
+		}
+		return nil, errVideoPlaceTaken
+	}
+	return b.takeSlot(ctx, k, row, conversation, videoJobSlots, func() { freeVideoPlace(person) })
+}
+
+// takeSlot is takeVideoSlot with a slot of the pool slots: the video jobs'
+// (videoJobSlots) or the video stickers' (stickerJobSlots). freePlace, nil
+// for none, frees the place in the video line its caller took for the job:
+// takeSlot frees it on its way out with no slot, else hands it to the job,
+// which frees it with its slot (workDone).
+func (b *Bot) takeSlot(ctx context.Context, k convKey, row uint, conversation bool, slots chan struct{}, freePlace func()) (*videoJob, error) {
+	if freePlace == nil {
+		freePlace = func() {
+			// none to free: the job takes no place (a video sticker's)
+		}
+	}
+	deadline := time.NewTimer(videoSlotWait)
+	defer deadline.Stop()
+	select {
+	case slots <- struct{}{}:
+	case <-ctx.Done():
+		freePlace()
+		return nil, ctx.Err()
+	case <-deadline.C:
+		freePlace()
+		return nil, errVideoBusy
+	}
+	b.videoJobsAtWork.add()
+	if err := ctx.Err(); err != nil {
+		// Both were ready and the select took the slot, or ctx ended just
+		// after: no job begins once its update ended. It was counted first,
+		// so a shutdown's wait, which starts once the update's context
+		// ended, either waits for it or ended before, and then it begins
+		// no work.
+		freePlace()
+		<-slots
+		b.videoJobsAtWork.done()
+		return nil, err
+	}
+	j := &videoJob{b: b, k: k, row: row, slots: slots, freePlace: freePlace, conversation: conversation}
+	j.mu.Lock()
+	j.stopWatch = context.AfterFunc(ctx, j.workDone)
+	j.mu.Unlock()
+	return j, nil
+}
+
+// takeConversationJob takes conversation k's video job: at once when none
+// runs, else once every job that asked for it before this one has had it
+// and handed it on (handOnConversationJob), oldest first, whichever wakes
+// first. When ctx ends first it leaves the queue, holding nothing and
+// keeping no waiter behind it waiting, and returns ctx's error; a job
+// handed to it just as ctx ended it hands on at once. videoJobsMu is a
+// leaf, held for no wait.
+func (b *Bot) takeConversationJob(ctx context.Context, k convKey) error {
+	b.videoJobsMu.Lock()
+	q := b.videoJobs[k]
+	if q == nil {
+		if b.videoJobs == nil {
+			b.videoJobs = make(map[convKey]*videoJobQueue)
+		}
+		b.videoJobs[k] = &videoJobQueue{}
+		b.videoJobsMu.Unlock()
+		return nil
+	}
+	mine := make(chan struct{})
+	q.waiting = append(q.waiting, mine)
+	b.videoJobsMu.Unlock()
+	select {
+	case <-mine:
+		return nil
+	case <-ctx.Done():
+	}
+	b.videoJobsMu.Lock()
+	i := slices.Index(q.waiting, mine)
+	if i >= 0 {
+		q.waiting = slices.Delete(q.waiting, i, i+1)
+	}
+	b.videoJobsMu.Unlock()
+	if i < 0 {
+		b.handOnConversationJob(k) // handed to it as its context ended
+	}
+	return ctx.Err()
+}
+
+// handOnConversationJob ends the running video job of conversation k's: the
+// job goes to the oldest waiter, if there is one (takeConversationJob).
+func (b *Bot) handOnConversationJob(k convKey) {
+	b.videoJobsMu.Lock()
+	defer b.videoJobsMu.Unlock()
+	q := b.videoJobs[k]
+	switch {
+	case q == nil:
+		return
+	case len(q.waiting) == 0:
+		delete(b.videoJobs, k)
+		return
+	}
+	next := q.waiting[0]
+	q.waiting = q.waiting[1:]
+	close(next)
+}
+
+// videoPrep is what preparing a video came to: its sheet's upload, with its
+// label and the video saved for its lookups, or a note when it was not
+// watched. An item gets one or the other, never both. stopped is why a
+// preparation that stopped did (its ok false): errItemDeleted, its item's
+// message deleted; errPhotoCleared, its row cleared, deleted whole or its
+// connection disabled; or its update's context's error.
+type videoPrep struct {
+	sheet, label, note string
+	video              Video
+	stopped            error
+}
+
+// prepareVideo prepares video w of message row, stored aside at its
+// arrival (its own message the item), for its turn, and reports whether it
+// is still wanted: false when its message was deleted or cleared, or its
+// update ended, on the way (no note then, nor anything kept). In order:
+//
+//  1. A video Telegram says is over the download limit, or longer than
+//     max_duration_seconds, is not asked for: a note, and no job.
+//  2. It waits for its conversation's earlier video job, then for a job
+//     slot (takeVideoJob). One that waited videoSlotWait for the slot is
+//     not watched, as the bot was busy: a note, and nothing downloaded. So
+//     is one whose sender's place in the video line (videoPlaces) is
+//     taken, at once, with no wait: its sender's other video waits for a
+//     slot or holds one; for a sender chat's post, every one of the sender
+//     chats' shared places is so held. A video sticker takes no place
+//     (takeStickerJob).
+//  3. Then watchVideo, with the typing indicator on; its work with the
+//     download is done once it returns, if not before (workDone).
+//
+// It returns the job, still holding its conversation, for the caller to
+// end once the record write ended (E4), nil for none; on its way out
+// otherwise (a panic) it ends the job itself.
+func (b *Bot) prepareVideo(ctx context.Context, row Message, w watchable, to replyTarget) (_ videoPrep, _ *videoJob, ok bool) {
+	if prep, refused := b.notAskedFor(row, w); refused {
+		return prep, nil, true
+	}
+	var job *videoJob
+	var err error
+	if w.Kind == "sticker" {
+		job, err = b.takeStickerJob(ctx, row.conv(), row.ID)
+	} else {
+		// row.UserID is its sender as its arrival stored it: senderOf's id,
+		// its limits' key (limitKey.user); w.SenderChat, whether a sender
+		// chat posted it.
+		job, err = b.takeVideoJob(ctx, row.conv(), row.ID, videoPerson{id: row.UserID, senderChat: w.SenderChat})
+	}
+	switch {
+	case errors.Is(err, errVideoPlaceTaken):
+		b.notWatched(row, err.Error())
+		return videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.FileSize, videoBusy)}, job, true
+	case errors.Is(err, errVideoBusy):
+		b.notWatched(row, "no video job slot came free within "+videoSlotWait.String())
+		return videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.FileSize, videoBusy)}, job, true
+	case err != nil:
+		InfoLogger.Printf("[%s] video message %d in chat %v not watched: its update ended while it waited for its job", b.config.ID, row.ID, row.conv())
+		return videoPrep{stopped: err}, nil, false
+	}
+	handed := false
+	defer func() {
+		if !handed {
+			job.end()
+		}
+	}()
+	var prep videoPrep
+	_, _ = b.withTyping(ctx, to, func() (string, error) {
+		defer job.workDone() // whichever way the job went, the download is done with
+		prep, ok = b.watchVideo(ctx, job, row, row.TelegramMessageID, w)
+		return "", nil
+	})
+	handed = true
+	return prep, job, ok
+}
+
+// notAskedFor is the note on video w of message row, and true, when it is
+// never asked for: Telegram says it is over the download limit (a video
+// sticker's own, maxStickerDownloadBytes, for one), or longer than
+// max_duration_seconds. Neither its job nor its download is begun.
+func (b *Bot) notAskedFor(row Message, w watchable) (videoPrep, bool) {
+	limit := b.video.MaxDurationSeconds
+	switch {
+	case w.Kind == "sticker" && w.FileSize > maxStickerDownloadBytes:
+		b.notWatched(row, "Telegram's size is over the sticker download limit")
+		return videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.FileSize, stickerTooLarge)}, true
+	case w.FileSize > maxVideoDownloadBytes:
+		b.notWatched(row, "Telegram's size is over the download limit")
+		return videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.FileSize, videoTooLarge)}, true
+	case w.Duration > limit:
+		b.notWatched(row, "Telegram's duration is over the limit")
+		return videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.FileSize, videoTooLong(limit))}, true
+	}
+	return videoPrep{}, false
+}
+
+// notWatched logs, by row alone, why video message row gets a note: cause
+// is the bot's own words, never the note's.
+func (b *Bot) notWatched(row Message, cause string) {
+	InfoLogger.Printf("[%s] video message %d in chat %v not watched: %s", b.config.ID, row.ID, row.conv(), cause)
+}
+
+// videoStopped reports why, and logs, by row alone, video item item of
+// message row (a single video's own message; an album's item) is no longer
+// wanted at step at (mediaItemLive, the row read from the database): its
+// message deleted (errItemDeleted, tested first, as it wraps
+// errPhotoCleared), or the row cleared, deleted whole or its connection
+// disabled (errPhotoCleared); nil while it is wanted. Its work then stops:
+// no note, no retry.
+func (b *Bot) videoStopped(row Message, item int, at string) error {
+	err := b.mediaItemLive(row, item, beforeUpload)
+	if err == nil {
+		return nil
+	}
+	what := "cleared"
+	if errors.Is(err, errItemDeleted) {
+		what = "deleted"
+	}
+	InfoLogger.Printf("[%s] video message %d in chat %v not watched: it was %s %s", b.config.ID, row.ID, row.conv(), what, at)
+	return err
+}
+
+// watchVideo is prepareVideo's job, holding its conversation's job and a
+// slot, for video item item of message row (row's own message, or an
+// album's item: its own message throughout, prepareAlbumVideo). Its message
+// is checked before the download, after it, after the
+// probe (before the save), after the save and the link, and after the
+// render, before the upload (videoStopped). It downloads the file, bounded
+// at maxVideoDownloadBytes, into a temp directory of its own (outside
+// data/, mode 0700, extensionless; removed once the render returned, or on
+// any way out before: job.workDone), probes it (probeMedia, by its kind),
+// checks the probed duration, saves it (saveVideo, no lock held) and links
+// it to row at once (linkVideoToMessage), renders its sheet over [0,
+// duration] and uploads that as a photo's upload is (uploadItemImage). A
+// refusal is a note: "could not be decoded" for media the bot's checks or a
+// render refused, "could not be processed" for anything else, worded so as
+// it may be transient, the sandbox's refusal among them, for that file
+// alone. A video saved and then not watched, or stopped, is deleted again
+// (dropVideos); none is kept but with its sheet. Its update's context
+// ended stops it, with no note, at whichever step it is. A preparation that
+// stopped says why (videoPrep.stopped).
+func (b *Bot) watchVideo(ctx context.Context, job *videoJob, row Message, item int, w watchable) (videoPrep, bool) {
+	noted := func(duration float64, size int64, reason, cause string) (videoPrep, bool) {
+		b.notWatched(row, cause)
+		return videoPrep{note: videoNote(w.Kind, duration, size, reason)}, true
+	}
+	ended := func(during string) (videoPrep, bool) {
+		InfoLogger.Printf("[%s] video message %d in chat %v not watched: its update ended during its %s", b.config.ID, row.ID, row.conv(), during)
+		return videoPrep{stopped: ctx.Err()}, false
+	}
+	if err := b.videoStopped(row, item, "before its download"); err != nil {
+		return videoPrep{stopped: err}, false
+	}
+	switch err := job.makeDir(); {
+	case ctx.Err() != nil:
+		return ended("download")
+	case err != nil:
+		return noted(float64(w.Duration), w.FileSize, videoFailed, "its temp directory: "+err.Error())
+	}
+	limit, tooLarge := b.downloadLimit(w.Kind)
+	data, err := b.downloadTelegramFileUpTo(ctx, w.FileID, limit)
+	switch {
+	case ctx.Err() != nil:
+		return ended("download")
+	case errors.Is(err, errTooLarge):
+		return noted(float64(w.Duration), w.FileSize, tooLarge, "its download is over the limit")
+	case err != nil:
+		return noted(float64(w.Duration), w.FileSize, videoFailed, "its download failed: "+err.Error())
+	}
+	size := int64(len(data))
+	if err := b.videoStopped(row, item, "during its download"); err != nil {
+		return videoPrep{stopped: err}, false
+	}
+	path, err := job.writeDownload(data)
+	switch {
+	case ctx.Err() != nil:
+		return ended("download")
+	case err != nil:
+		return noted(float64(w.Duration), size, videoFailed, "writing its download: "+err.Error())
+	}
+	probe, err := videoProbe(ctx, path, w.Kind)
+	switch {
+	case ctx.Err() != nil:
+		return ended("probe")
+	case errors.Is(err, errUnsupportedMedia):
+		return noted(float64(w.Duration), size, videoUndecodable, "the probe refused it: "+err.Error())
+	case errors.Is(err, errSandboxRefused):
+		// For this file alone: a tool can forge the helper's exit status, so
+		// it never turns video off or backs off for the bot (Ruling 21).
+		return noted(float64(w.Duration), size, videoFailed, "the sandbox refused its probe")
+	case err != nil:
+		return noted(float64(w.Duration), size, videoFailed, "its probe failed: "+err.Error())
+	case math.Round(probe.Duration) > float64(b.video.MaxDurationSeconds):
+		return noted(probe.Duration, size, videoTooLong(b.video.MaxDurationSeconds), "its probed duration is over the limit")
+	}
+	if err := b.videoStopped(row, item, "during its probe"); err != nil {
+		return videoPrep{stopped: err}, false // never saved
+	}
+	if w.Kind == "sticker" {
+		return b.stickerSheet(ctx, job, row, item, w, path, size, probe)
+	}
+	return b.keepVideo(ctx, job, row, item, w, path, data, probe)
+}
+
+// downloadLimit is the most a video job of kind downloads, with the reason
+// a note on one over it gives: a video sticker's own bound
+// (maxStickerDownloadBytes), or getFile's (maxVideoDownloadBytes), within
+// the bot's media budget.
+func (b *Bot) downloadLimit(kind string) (int64, string) {
+	if kind == "sticker" {
+		return maxStickerDownloadBytes, stickerTooLarge
+	}
+	return min(b.media.downloadBytes, maxVideoDownloadBytes), videoTooLarge
+}
+
+// stickerSheet is watchVideo for a video sticker once it is probed: its
+// sheet of stickerSheetFrames frames over its whole length, at most
+// stickerSheetEdge px, its alpha kept (the probe's HasAlpha: libvpx),
+// rendered within stickerSheetTimeout and uploaded as a video's is
+// (sheetOf), with its label (stickerLabel). No video of it is kept, so
+// there is nothing to save, link or drop again.
+func (b *Bot) stickerSheet(ctx context.Context, job *videoJob, row Message, item int, w watchable, path string, size int64, probe mediaProbe) (videoPrep, bool) {
+	sheet, err := b.sheetOf(ctx, job, row, item, path, probe, sheetSize{frames: stickerSheetFrames, maxEdge: stickerSheetEdge, timeout: stickerSheetTimeout})
+	if err == nil {
+		return videoPrep{sheet: sheet, label: stickerLabel(probe.Duration, b.offersVideoLookups())}, true
+	}
+	return b.sheetFailed(ctx, row, w, probe.Duration, size, err)
+}
+
+// keepVideo is watchVideo once the video is probed: it saves it, as item's,
+// links it to row at once (which must stand for the item: an album's row
+// lists it from its arrival, recordAlbumItem), and renders and uploads its
+// sheet. Every way out but the sheet's deletes the video again.
+func (b *Bot) keepVideo(ctx context.Context, job *videoJob, row Message, item int, w watchable, path string, data []byte, probe mediaProbe) (videoPrep, bool) {
+	size := int64(len(data))
+	v, err := b.saveVideo(row.conv(), item, w.Kind, data, probe)
+	switch {
+	case errors.Is(err, errItemDeleted):
+		InfoLogger.Printf("[%s] video message %d in chat %v not watched: it was deleted as it was saved", b.config.ID, row.ID, row.conv())
+		return videoPrep{stopped: errItemDeleted}, false
+	case err != nil:
+		b.notWatched(row, "its save failed: "+err.Error())
+		return videoPrep{note: videoNote(w.Kind, probe.Duration, size, videoFailed)}, true
+	}
+	drop := func(why string) { b.dropVideos([]Video{v}, why) }
+	if err := b.linkVideoToMessage(v.ID, row.ID); err != nil {
+		drop("its link failed")
+		if errors.Is(err, errRowLacksItem) {
+			ErrorLogger.Printf("[%s] video %d of message row %d: the row does not stand for its message, a writer's bug: the video is dropped", b.config.ID, v.ID, row.ID)
+		}
+		if stopped := b.videoStopped(row, item, "as it was linked"); stopped != nil {
+			return videoPrep{stopped: stopped}, false
+		}
+		b.notWatched(row, "its link failed: "+err.Error())
+		return videoPrep{note: videoNote(w.Kind, probe.Duration, size, videoFailed)}, true
+	}
+	if err := b.videoStopped(row, item, "as it was saved"); err != nil {
+		drop("its message was deleted or cleared as it was saved")
+		return videoPrep{stopped: err}, false
+	}
+	sheet, err := b.sheetOf(ctx, job, row, item, path, probe, sheetSize{frames: b.video.SheetFrames, maxEdge: maxImageEdge, timeout: sheetTimeout})
+	if err == nil {
+		return videoPrep{sheet: sheet, label: videoLabel(v, b.video.SheetFrames, b.offersVideoLookups()), video: v}, true
+	}
+	drop("its sheet was not sent")
+	return b.sheetFailed(ctx, row, w, probe.Duration, size, err)
+}
+
+// sheetFailed is what a video's preparation came to when its sheet was not
+// sent (sheetOf's err): stopped when its item was no longer wanted
+// (errPhotoCleared, or errItemDeleted, its videoPrep.stopped) or its
+// update ended; else a note, "could not be decoded" for a render that found
+// nothing to show, "could not be processed" for any other failure.
+func (b *Bot) sheetFailed(ctx context.Context, row Message, w watchable, duration float64, size int64, err error) (videoPrep, bool) {
+	switch {
+	case errors.Is(err, errPhotoCleared):
+		return videoPrep{stopped: err}, false
+	case ctx.Err() != nil:
+		return videoPrep{stopped: ctx.Err()}, false
+	case errors.Is(err, errUnsupportedMedia):
+		b.notWatched(row, "its render found nothing to show: "+err.Error())
+		return videoPrep{note: videoNote(w.Kind, duration, size, videoUndecodable)}, true
+	}
+	b.notWatched(row, "its sheet failed: "+err.Error())
+	return videoPrep{note: videoNote(w.Kind, duration, size, videoFailed)}, true
+}
+
+// sheetSize is how a job's sheet is rendered (sheetOf): its frames, its
+// long edge at most maxEdge, within timeout.
+type sheetSize struct {
+	frames, maxEdge int
+	timeout         time.Duration
+}
+
+// stickerSheetTimeout bounds a video sticker's render (stickerSheet), where
+// a video's has sheetTimeout: its job holds the process's one sticker slot
+// (maxStickerJobs), and a sticker within the bot's bounds (512 KB, 512 px)
+// renders well within it, so a crafted one holds the slot for this long at
+// most, not a video's minute (blind Task 6 r2 #3, scoped F6). Measured on
+// 2 CPUs (round 3): Telegram's shape in 0.1 s; the costliest within the
+// cap, 7,000 frames at 1,000 fps, in 1.7 s alone and 3.9 s beside two
+// renders of a 10-minute 1080p video. Its probe keeps probeTimeout, its
+// download the media budget's. A variable, so tests can shorten it.
+var stickerSheetTimeout = 15 * time.Second
+
+// sheetOf renders the sheet of the probed video at path (renderSheet over
+// [0, its duration], size.frames frames, sized by the rule every image the
+// bot builds keeps, its long edge at most size.maxEdge, within
+// size.timeout: a video's sheet_frames, maxImageEdge and sheetTimeout, a
+// sticker's stickerSheetFrames, stickerSheetEdge and stickerSheetTimeout)
+// and uploads it as a photo of item item of row is
+// (uploadItemImage), once its message is checked again after the render:
+// errItemDeleted or errPhotoCleared when it is no longer wanted then. A
+// render past its timeout is a failure (sheetFailed: "could not be
+// processed"). The job's work with the download is done once the render
+// returned, whatever it returned (workDone): the download goes, and the
+// slot frees, before the check and the upload, which needs the JPEG alone
+// (E1).
+func (b *Bot) sheetOf(ctx context.Context, job *videoJob, row Message, item int, path string, probe mediaProbe, size sheetSize) (string, error) {
+	render, cancel := context.WithTimeout(ctx, size.timeout)
+	jpeg, _, err := videoSheet(render, path, probe, sheetSpec{
+		Start: 0, End: probe.Duration, Frames: size.frames, MaxEdge: size.maxEdge, FontFile: b.video.FontFile,
+	})
+	cancel()
+	job.workDone()
+	if err != nil {
+		return "", err
+	}
+	if err := b.videoStopped(row, item, "before its sheet was sent"); err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return b.uploadItemImage(ctx, row, item, jpeg)
+}
+
+// handleVideoMessage answers video w, a single message's (Task 5), stored
+// aside at its arrival as row, as a photo is answered (handlePhotoMessage):
+// its sheet and label, or its note, are recorded on row (recordWatched),
+// and its turn runs as a committed media turn (answerMedia), once the
+// conversation's next video may go on.
+func (b *Bot) handleVideoMessage(ctx context.Context, w watchable, row Message, to replyTarget, req turnRequest) {
+	if kept, ok := b.recordWatched(ctx, w, row, to, "video"); ok {
+		b.answerMedia(ctx, kept, to, req, "video")
+	}
+}
+
+// handleVideoSticker answers video sticker w (Task 6), stored aside at its
+// arrival as row, as every sticker is answered (runStickerTurn: its emoji
+// text, respond_with_emojis and its fallbacks), once its sheet and label,
+// or its note, are recorded on row (recordWatched), before its turn as a
+// video's are: its turn reads the row as stored (joinMedia). One whose
+// preparation stopped (deleted, cleared, its update ended), or whose record
+// is not written, is not answered.
+func (b *Bot) handleVideoSticker(ctx context.Context, w watchable, row Message, to replyTarget, message *models.Message) {
+	if kept, ok := b.recordWatched(ctx, w, row, to, "sticker"); ok {
+		b.runStickerTurn(ctx, to, kept, message)
+	}
+}
+
+// recordWatched prepares watchable w of a single message, a video or a
+// video sticker, stored aside at its arrival as row (prepareVideo), and
+// records what it came to on row (recordMediaRow, the single message's
+// compare-and-set): its sheet and label, or its note. Its video job holds
+// its conversation until the record write ended, written or not, then
+// hands it on (E4), so the conversation's videos are recorded in the order
+// they took their jobs. It returns the row as kept; false when nothing of
+// it is left to answer: its preparation stopped (deleted, cleared, its
+// update ended), or its record was not written, which loses its saved
+// video and its upload. what names the media in its logs.
+func (b *Bot) recordWatched(ctx context.Context, w watchable, row Message, to replyTarget, what string) (Message, bool) {
+	if b.connectionDropped(to, what) {
+		return Message{}, false
+	}
+	started := b.guardedNow() // its sheet's upload expires no sooner than counted from now
+	prep, job, ok := b.prepareVideo(ctx, row, w, to)
+	defer job.end()
+	if !ok {
+		return Message{}, false
+	}
+	var rec mediaRecord // its caption and own message are its row's, as the record write reads them
+	if prep.sheet != "" {
+		rec.images, rec.items, rec.labels = []string{prep.sheet}, []int{row.TelegramMessageID}, []string{prep.label}
+		rec.expire = b.uploadsExpireAt(started)
+	} else {
+		rec.notes = []MediaNote{{TelegramMessageID: row.TelegramMessageID, Note: prep.note}}
+	}
+	kept, ok := b.recordMediaRow(ctx, row, rec, to, what)
+	job.end() // the record write ended: the conversation's next video goes on
+	if !ok {
+		if prep.video.ID != 0 {
+			b.dropVideos([]Video{prep.video}, "its message's record was not written")
+		}
+		return Message{}, false
+	}
+	return kept, true
+}
+
+// albumVideo is album item msg's video the bot watches (video Task 6): its
+// video feature is on, and msg, an album's item, is a watchable video, GIF
+// or video file. A video sticker is never one: an album groups photos,
+// videos, documents or audio files (the Bot API's sendMediaGroup), a
+// document only with documents. With video off, an album buffers photos
+// alone, as it always did.
+func (b *Bot) albumVideo(msg *models.Message) (watchable, bool) {
+	w, ok := b.watched(msg)
+	return w, ok && msg.MediaGroupID != "" && w.Kind != "sticker"
+}
+
+// albumPicture is what an album's video item came to (prepareAlbumVideo):
+// its picture's upload with its label, and its video, saved and linked to
+// the album's row, when it was watched.
+type albumPicture struct {
+	fileID, label string
+	video         Video
+}
+
+// albumVideoItems is what an album's video items share as they are
+// prepared, one at a time, in item order (uploadPhotoItems,
+// prepareAlbumVideo).
+type albumVideoItems struct {
+	// paid: the album's own admission paid for its first video item (the
+	// album has no photo), which takes no message of its own: the first
+	// video item that goes on, past its live check (prepareAlbumVideo).
+	paid bool
+	// busy: an item's wait for a video job slot ran out (videoSlotWait),
+	// or its sender's place in the video line was taken (videoPlaces):
+	// every item after it is busy at once.
+	busy bool
+}
+
+// prepareAlbumVideo prepares video w of item item of album row row
+// (decision 1: every video item has a picture). The album holds its
+// conversation's video job (handleMediaItems), so the item takes a slot
+// alone (takeVideoSlot), freed once its render returned (workDone). It is
+// watched as a single video is (watchVideo), its own message the item
+// throughout: its sheet, labelled as a single video's is (videoLabel). One
+// the bot does not watch (too large or too long by Telegram's numbers, so
+// never asked for, a format it refuses, or a failure: the reasons and
+// words of a single video's note) gets its not-watched picture
+// (notWatchedPicture), with the note as its label. errItemDeleted: the item
+// was deleted on the way, and leaves the album as a deleted photo does;
+// errPhotoCleared: the album was cleared, deleted whole or its connection
+// disabled; its update's context's error: it ended. Any other error (its
+// picture's upload failed) fails the album as a photo's does. Nothing
+// cancels the item's job but its update's context (no per-item
+// cancellation: scoped Task 5 r2 F9 stays out of reach).
+//
+// The item is one message to its sender's limits, as a single video is
+// (decision 1, round 2), unless it is the one the album's own admission
+// paid for (av.paid, uploadPhotoItems): taken by key, before anything of
+// it is fetched, as an edit takes one (albumItemToken: no ban, no
+// notice). Over the limit, it is not watched, nor its file asked for: its
+// not-watched picture, labelled "rate limit reached". An item a deletion
+// or a clear took already costs nothing, as a message gone on arrival
+// does; and what the admission paid for is used up only once its item
+// goes on, so a first video item deleted before its turn leaves it to the
+// next (round 3, P; scoped Task 6 r2 F5).
+//
+// One whose wait for a slot ran out (videoSlotWait, decision 2) is not
+// watched either, as the bot was busy: its not-watched picture, so
+// labelled; and then every video item after it in the album is busy at
+// once (av.busy), never waiting for a slot, so an album waits out one
+// deadline, not one for each item (round 3, A). Those never wait, so they
+// are not charged: only the item that waited took its message. One of
+// them Telegram says is too large or too long keeps that reason, as it
+// would never wait.
+//
+// An item takes its sender's place in the video line (videoPlaces, by
+// key.user; for a sender chat's post, w.SenderChat, one of the sender
+// chats' shared places) as it asks for its slot (takeVideoSlot), and frees
+// it with the slot, so the album's items never stand in each other's way.
+// One whose sender's place is taken, by that sender's video elsewhere that
+// waits for a slot or is being watched (another group's or channel's, for a
+// sender chat's post), is busy at once, with no wait: its
+// not-watched picture, so labelled, and the album's later items busy at
+// once, as after an item whose wait ran out. It asked for its place, so it
+// is charged as such an item is.
+func (b *Bot) prepareAlbumVideo(ctx context.Context, row Message, item *models.Message, w watchable, key limitKey, av *albumVideoItems) (albumPicture, error) {
+	if err := b.mediaItemLive(row, item.ID, beforeFetch); err != nil {
+		return albumPicture{}, err // gone before its turn: it costs nothing, and what the admission paid goes to the next item
+	}
+	var prep videoPrep
+	refused := false
+	paid := av.paid
+	av.paid = false // used up: this item goes on (round 3, P)
+	switch {
+	case av.busy:
+		if prep, refused = b.notAskedFor(row, w); !refused {
+			InfoLogger.Printf("[%s] video item %d of album row %d in chat %v not watched: an earlier item of its album was not watched, as the bot was busy",
+				b.config.ID, item.ID, row.ID, row.conv())
+			prep, refused = videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.FileSize, videoBusy)}, true
+		}
+	case !paid:
+		if !b.albumItemToken(key) {
+			InfoLogger.Printf("[%s] video item %d of album row %d in chat %v not watched: over its sender's rate limit",
+				b.config.ID, item.ID, row.ID, row.conv())
+			prep, refused = videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.FileSize, videoRateLimited)}, true
+		}
+	}
+	if !refused {
+		prep, refused = b.notAskedFor(row, w)
+	}
+	if !refused {
+		job, err := b.takeVideoSlot(ctx, row.conv(), row.ID, false, videoPerson{id: key.user, senderChat: w.SenderChat})
+		switch {
+		case errors.Is(err, errVideoPlaceTaken):
+			InfoLogger.Printf("[%s] video item %d of album row %d in chat %v not watched: %v",
+				b.config.ID, item.ID, row.ID, row.conv(), err)
+			prep = videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.FileSize, videoBusy)}
+			av.busy = true // the album's next items are busy at once
+		case errors.Is(err, errVideoBusy):
+			InfoLogger.Printf("[%s] video item %d of album row %d in chat %v not watched: no video job slot came free within %v",
+				b.config.ID, item.ID, row.ID, row.conv(), videoSlotWait)
+			prep = videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.FileSize, videoBusy)}
+			av.busy = true // the album's next items are busy at once
+		case err != nil:
+			InfoLogger.Printf("[%s] video item %d of album row %d in chat %v not watched: its update ended while it waited for a slot",
+				b.config.ID, item.ID, row.ID, row.conv())
+			return albumPicture{}, err
+		default:
+			var ok bool
+			func() {
+				defer job.end() // whichever way the job went, the download is done with
+				prep, ok = b.watchVideo(ctx, job, row, item.ID, w)
+			}()
+			if !ok {
+				return albumPicture{}, prep.stopped
+			}
+		}
+	}
+	if prep.sheet != "" {
+		return albumPicture{fileID: prep.sheet, label: prep.label, video: prep.video}, nil
+	}
+	fileID, err := b.notWatchedPicture(ctx, row, item)
+	return albumPicture{fileID: fileID, label: prep.note}, err
+}
+
+// previewDownloadBytes bounds the download of a video's preview frame
+// (notWatchedPicture): Telegram's documented bound for a thumbnail, "less
+// than 200 kB" (the Bot API's thumbnail parameters), read as 200,000 bytes,
+// the stricter reading.
+const previewDownloadBytes = 200_000
+
+// previewEdge is the most a preview frame may measure on either side, the
+// Bot API's own: "A thumbnail's width and height should not exceed 320."
+// It is within the sizing rule of every image the bot sends the model
+// (fitImageSize to maxImageEdge leaves it as it is).
+const previewEdge = 320
+
+// previewMaxScans is the most scans a preview frame may have: a baseline
+// JPEG's one, or one for each of its three components when they are not
+// interleaved.
+const previewMaxScans = 3
+
+// previewQuality is the quality of a preview frame's re-encode (previewOf).
+const previewQuality = 85
+
+// notWatchedPicture uploads the picture of album item item, a video the
+// bot did not watch (decision 1), through the photo path's checks and
+// upload (mediaItemLive before its download and before its upload,
+// uploadItemImage): Telegram's preview frame of it (its thumbnail),
+// re-encoded (previewFrame), or, with none, or one whose download fails or
+// that is no baseline JPEG of at most previewEdge px a side, the bot's own
+// placeholder, which says nothing: the label says what it is.
+// errItemDeleted or errPhotoCleared when the item, or its album, is no
+// longer wanted.
+func (b *Bot) notWatchedPicture(ctx context.Context, row Message, item *models.Message) (string, error) {
+	if err := b.mediaItemLive(row, item.ID, beforeFetch); err != nil {
+		return "", err
+	}
+	data := b.previewFrame(ctx, row, item)
+	if err := b.mediaItemLive(row, item.ID, beforeUpload); err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return b.uploadItemImage(ctx, row, item.ID, data)
+}
+
+// previewFrame is album item item's preview frame, its video's thumbnail
+// as Telegram gives it (a sender's document may carry one of its own), when
+// it downloads within previewDownloadBytes and passes previewOf's checks,
+// re-encoded there: never its bytes as downloaded. Else it is the
+// placeholder (placeholderJPEG), its cause logged by the row and the item
+// alone.
+func (b *Bot) previewFrame(ctx context.Context, row Message, item *models.Message) []byte {
+	thumb := videoThumbnail(item)
+	if thumb == nil {
+		return placeholderJPEG()
+	}
+	data, err := b.downloadTelegramFileUpTo(ctx, thumb.FileID, previewDownloadBytes)
+	if err == nil {
+		data, err = previewOf(data)
+	}
+	if err != nil {
+		InfoLogger.Printf("[%s] video item %d of album row %d in chat %v: its preview frame is not used (%v): the placeholder instead",
+			b.config.ID, item.ID, row.ID, row.conv(), err)
+		return placeholderJPEG()
+	}
+	return data
+}
+
+// videoThumbnail is msg's video's thumbnail, Telegram's preview frame of it
+// (optional in the Bot API), or nil.
+func videoThumbnail(msg *models.Message) *models.PhotoSize {
+	switch {
+	case msg.Video != nil:
+		return msg.Video.Thumbnail
+	case msg.Animation != nil:
+		return msg.Animation.Thumbnail
+	case msg.VideoNote != nil:
+		return msg.VideoNote.Thumbnail
+	case msg.Document != nil:
+		return msg.Document.Thumbnail
+	}
+	return nil
+}
+
+// errPreviewRefused is a preview frame the bot does not send on.
+var errPreviewRefused = errors.New("not a baseline JPEG of at most 320 px a side")
+
+// previewOf is data, a preview frame as downloaded, re-encoded: a baseline
+// JPEG of its pixels alone (YCbCr, or one gray component for a gray one, as
+// the placeholder is), so nothing else of the file is sent on (what follows
+// its end, its application data and comments, a CMYK or an odd
+// subsampling: blind Task 6 #3). It is decoded only once its markers
+// passed (previewMarkers), then its header (jpeg.DecodeConfig), so no
+// decode is of more than one baseline frame of at most previewEdge px a
+// side in at most previewMaxScans scans (blind Task 6 #2). Any refusal is
+// errPreviewRefused.
+func previewOf(data []byte) ([]byte, error) {
+	if err := previewMarkers(data); err != nil {
+		return nil, err
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
+	switch {
+	case err != nil:
+		return nil, fmt.Errorf("%w: %w", errPreviewRefused, err)
+	case cfg.Width < 1 || cfg.Height < 1 || cfg.Width > previewEdge || cfg.Height > previewEdge:
+		return nil, fmt.Errorf("%w: %d×%d", errPreviewRefused, cfg.Width, cfg.Height)
+	}
+	img, err := jpeg.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errPreviewRefused, err)
+	}
+	var out bytes.Buffer
+	if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: previewQuality}); err != nil {
+		return nil, fmt.Errorf("%w: re-encoding it: %w", errPreviewRefused, err)
+	}
+	return out.Bytes(), nil
+}
+
+// The JPEG markers previewMarkers reads.
+const (
+	jpegSOI  = 0xD8
+	jpegEOI  = 0xD9
+	jpegSOF0 = 0xC0 // a baseline frame
+	jpegDHT  = 0xC4
+	jpegSOS  = 0xDA
+	jpegDQT  = 0xDB
+	jpegDRI  = 0xDD
+	jpegCOM  = 0xFE
+	jpegAPP0 = 0xE0
+	jpegAPPF = 0xEF
+	jpegRST0 = 0xD0
+	jpegRST7 = 0xD7
+)
+
+// previewMarkers checks the markers of data, a preview frame as downloaded,
+// before anything decodes it: a JPEG, its SOI first, whose every segment is
+// of a kind a baseline file holds (baselineSegment), with exactly one
+// frame, a baseline one (SOF0: 8-bit samples, Huffman, sequential) of at
+// most previewEdge px a side, and at most previewMaxScans scans, ended by
+// its EOI. A progressive frame (SOF2), whose scans may each walk every
+// block again, any number of times (blind Task 6 #2), and every other kind
+// of frame are refused, as is any other marker. It reads each segment's
+// length and skips each scan's entropy-coded data, so it is linear in data;
+// what follows the EOI it never reads.
+func previewMarkers(data []byte) error {
+	if len(data) < 2 || data[0] != 0xFF || data[1] != jpegSOI {
+		return fmt.Errorf("%w: no JPEG", errPreviewRefused)
+	}
+	frames, scans := 0, 0
+	for i := 2; ; {
+		if i >= len(data) || data[i] != 0xFF {
+			return fmt.Errorf("%w: no marker at byte %d", errPreviewRefused, i)
+		}
+		for i < len(data) && data[i] == 0xFF {
+			i++ // a marker's fill bytes
+		}
+		if i >= len(data) {
+			return fmt.Errorf("%w: cut short", errPreviewRefused)
+		}
+		code := data[i]
+		i++
+		if code == jpegEOI {
+			if scans == 0 { // and so no frame: every scan comes after the one frame
+				return fmt.Errorf("%w: no scan", errPreviewRefused)
+			}
+			return nil
+		}
+		if !baselineSegment(code) {
+			return fmt.Errorf("%w: marker 0x%02X", errPreviewRefused, code)
+		}
+		if i+2 > len(data) {
+			return fmt.Errorf("%w: cut short", errPreviewRefused)
+		}
+		n := int(data[i])<<8 | int(data[i+1])
+		if n < 2 || i+n > len(data) {
+			return fmt.Errorf("%w: a segment of %d bytes", errPreviewRefused, n)
+		}
+		segment := data[i+2 : i+n]
+		i += n
+		switch code {
+		case jpegSOF0:
+			frames++
+			if frames > 1 || len(segment) < 6 {
+				return fmt.Errorf("%w: a second frame, or one cut short", errPreviewRefused)
+			}
+			precision := segment[0]
+			height, width := int(segment[1])<<8|int(segment[2]), int(segment[3])<<8|int(segment[4])
+			if precision != 8 || width < 1 || height < 1 || width > previewEdge || height > previewEdge {
+				return fmt.Errorf("%w: a frame of %d×%d, %d-bit", errPreviewRefused, width, height, precision)
+			}
+		case jpegSOS:
+			scans++
+			if frames == 0 || scans > previewMaxScans {
+				return fmt.Errorf("%w: scan %d, after %d frames", errPreviewRefused, scans, frames)
+			}
+			i = scanEnd(data, i)
+		}
+	}
+}
+
+// baselineSegment reports whether code is the marker of a segment a
+// baseline JPEG holds: its frame (SOF0), its Huffman and quantization
+// tables (DHT, DQT), its restart interval (DRI), a scan's header (SOS),
+// application data (APPn) or a comment (COM).
+func baselineSegment(code byte) bool {
+	switch code {
+	case jpegSOF0, jpegDHT, jpegDQT, jpegDRI, jpegSOS, jpegCOM:
+		return true
+	}
+	return code >= jpegAPP0 && code <= jpegAPPF
+}
+
+// scanEnd is where the entropy-coded data of a scan, begun at i in data,
+// ends: at the next marker, the first 0xFF that is neither a stuffed byte
+// (0xFF00) nor a restart marker (RSTn); len(data) when none follows.
+func scanEnd(data []byte, i int) int {
+	for i+1 < len(data) {
+		if data[i] != 0xFF {
+			i++
+			continue
+		}
+		if next := data[i+1]; next != 0x00 && (next < jpegRST0 || next > jpegRST7) {
+			return i
+		}
+		i += 2
+	}
+	return len(data)
+}
+
+// The placeholder picture's size (placeholderJPEG): small, a few visual
+// tokens, and within the sizing rule of every image the bot builds.
+const placeholderWidth, placeholderHeight = 160, 90
+
+// placeholderJPEG is the picture of a video the bot did not watch and has
+// no preview frame of (notWatchedPicture): a plain gray JPEG made once,
+// which carries no text; the item's label says what it stands for.
+var placeholderJPEG = sync.OnceValue(func() []byte {
+	img := image.NewGray(image.Rect(0, 0, placeholderWidth, placeholderHeight))
+	for i := range img.Pix {
+		img.Pix[i] = 0x80
+	}
+	var out bytes.Buffer
+	if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: 75}); err != nil {
+		panic(err) // an in-memory encode of a fixed image does not fail
+	}
+	return out.Bytes()
+})

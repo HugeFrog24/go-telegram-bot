@@ -8,8 +8,6 @@ import (
 
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
-	"gorm.io/driver/sqlite"
-	"gorm.io/gorm"
 )
 
 const (
@@ -18,18 +16,17 @@ const (
 	errCreateRoles   = "Failed to create default roles: %v"
 	errCreateScopes  = "Failed to create default scopes: %v"
 	errCreateBot     = "Failed to create bot: %v"
-	memoryDSN        = ":memory:"
 )
 
 func TestOwnerAssignment(t *testing.T) {
 	initLoggers()
 
-	db, err := gorm.Open(sqlite.Open(memoryDSN), &gorm.Config{})
+	db, err := openTestDB(t)
 	if err != nil {
 		t.Fatalf(errOpenDB, err)
 	}
 
-	err = db.AutoMigrate(&BotModel{}, &ConfigModel{}, &Message{}, &User{}, &Role{}, &Scope{})
+	err = db.AutoMigrate(schemaModels()...)
 	if err != nil {
 		t.Fatalf(errMigrateSchema, err)
 	}
@@ -113,12 +110,12 @@ func TestOwnerAssignment(t *testing.T) {
 func TestPromoteUserToAdmin(t *testing.T) {
 	initLoggers()
 
-	db, err := gorm.Open(sqlite.Open(memoryDSN), &gorm.Config{})
+	db, err := openTestDB(t)
 	if err != nil {
 		t.Fatalf(errOpenDB, err)
 	}
 
-	err = db.AutoMigrate(&BotModel{}, &ConfigModel{}, &Message{}, &User{}, &Role{}, &Scope{})
+	err = db.AutoMigrate(schemaModels()...)
 	if err != nil {
 		t.Fatalf(errMigrateSchema, err)
 	}
@@ -179,12 +176,12 @@ func TestPromoteUserToAdmin(t *testing.T) {
 func TestGetOrCreateUser(t *testing.T) {
 	initLoggers()
 
-	db, err := gorm.Open(sqlite.Open(memoryDSN), &gorm.Config{})
+	db, err := openTestDB(t)
 	if err != nil {
 		t.Fatalf(errOpenDB, err)
 	}
 
-	err = db.AutoMigrate(&BotModel{}, &ConfigModel{}, &Message{}, &User{}, &Role{}, &Scope{})
+	err = db.AutoMigrate(schemaModels()...)
 	if err != nil {
 		t.Fatalf(errMigrateSchema, err)
 	}

@@ -18,11 +18,16 @@ const topicChatID int64 = -100500
 const topicThreadID = 77
 
 // recordSends captures every SendMessage the bot makes and returns a snapshot
-// accessor, so assertions never race with the sending goroutines.
+// accessor, so assertions never race with the sending goroutines. A send on
+// a context already ended is refused, and not recorded, as the real client
+// refuses it: its request never goes out.
 func recordSends(mockTg *MockTelegramClient) func() []bot.SendMessageParams {
 	var mu sync.Mutex
 	var sent []bot.SendMessageParams
-	mockTg.SendMessageFunc = func(_ context.Context, p *bot.SendMessageParams) (*models.Message, error) {
+	mockTg.SendMessageFunc = func(ctx context.Context, p *bot.SendMessageParams) (*models.Message, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		sent = append(sent, *p)
@@ -74,9 +79,21 @@ func TestTargetFor(t *testing.T) {
 		{
 			name: "topic message carries its thread",
 			msg: &models.Message{
-				Chat: models.Chat{ID: topicChatID}, IsTopicMessage: true, MessageThreadID: topicThreadID,
+				Chat: models.Chat{ID: topicChatID, Type: models.ChatTypeSupergroup}, IsTopicMessage: true, MessageThreadID: topicThreadID,
 			},
-			want: replyTarget{chatID: topicChatID, threadID: topicThreadID},
+			want: replyTarget{chatID: topicChatID, threadID: topicThreadID, shared: true, forum: true, forumChat: true},
+		},
+		{
+			name: "a topic in a private chat with the bot is a conversation of its own (D2)",
+			msg: &models.Message{
+				Chat: models.Chat{ID: 42, Type: models.ChatTypePrivate}, IsTopicMessage: true, MessageThreadID: 5,
+			},
+			want: replyTarget{chatID: 42, threadID: 5, forum: true},
+		},
+		{
+			name: "the General topic of a forum is no topic, in a forum",
+			msg:  &models.Message{Chat: models.Chat{ID: topicChatID, Type: models.ChatTypeSupergroup, IsForum: true}},
+			want: replyTarget{chatID: topicChatID, shared: true, forumChat: true},
 		},
 		{
 			name: "reply thread in a non-forum supergroup has no topic",
@@ -89,7 +106,17 @@ func TestTargetFor(t *testing.T) {
 			name:  "private message keeps the business connection",
 			msg:   &models.Message{Chat: models.Chat{ID: 42}},
 			bizID: "biz-1",
-			want:  replyTarget{chatID: 42, businessConnectionID: "biz-1"},
+			want:  replyTarget{chatID: 42, businessConnectionID: "biz-1", shared: true},
+		},
+		{
+			name: "a group's history is shared",
+			msg:  &models.Message{Chat: models.Chat{ID: -42, Type: models.ChatTypeGroup}},
+			want: replyTarget{chatID: -42, shared: true},
+		},
+		{
+			name: "a private chat with the bot is not",
+			msg:  &models.Message{Chat: models.Chat{ID: 42, Type: models.ChatTypePrivate}},
+			want: replyTarget{chatID: 42},
 		},
 	}
 	for _, tc := range cases {
@@ -179,7 +206,7 @@ func TestHandleUpdate_MessageOutsideTopicSendsNoThreadID(t *testing.T) { //NOSON
 func TestHandleEditedMessage_TopicKeepsThreadID(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _ := setupBotForTest(t, 123)
 	msg := storeUserMessage(t, b, topicChatID, 77, "how do I use libtik")
-	turn, _, ok := b.beginTextTurn(textReq(topicChatID), msg.ID)
+	turn, _, ok := b.beginTextTurn(textReq(topicChatID), msg.Seq)
 	require.True(t, ok)
 
 	b.handleUpdate(context.Background(), nil, &models.Update{EditedMessage: &models.Message{
@@ -188,7 +215,7 @@ func TestHandleEditedMessage_TopicKeepsThreadID(t *testing.T) { //NOSONAR go:S10
 	}})
 
 	b.turnsMu.Lock()
-	rerun := b.turns[topicChatID].rerun
+	rerun := b.turns[chatKey(topicChatID)].rerun
 	b.turnsMu.Unlock()
 	require.NotNil(t, rerun, "the edit must restart the uncommitted turn")
 	assert.Equal(t, 41, rerun.threadID)

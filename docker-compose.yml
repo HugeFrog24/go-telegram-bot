@@ -1,5 +1,45 @@
 services:
   telegram-bot:
+    # What docker compose up -d runs: with both image: and build: set, and
+    # no pull_policy, Compose runs the image of this name already on this
+    # host; if there is none, it pulls the published one, and builds from
+    # this checkout only if that pull fails. So up -d alone never updates
+    # an install. To update, from the published image:
+    #   docker compose pull && docker compose up -d
+    # or from this checkout (--no-cache, so the image's apk upgrade takes
+    # Alpine's new fixes instead of a cached layer's):
+    #   docker compose build --no-cache && docker compose up -d
+    # That builds both platforms below as one image: it needs the
+    # containerd image store, so that Docker's own builder keeps the image
+    # with the Engine's (a docker-container builder keeps it in its own
+    # cache, where up -d does not find it), and emulation of the platform
+    # this host is not (binfmt_misc). Without them, build this host's
+    # platform alone, under the name below:
+    #   docker build --load --no-cache -t bogerserge/go-telegram-bot:latest . && docker compose up -d
+    # (an Engine before 23, whose docker build has no --load:
+    #   DOCKER_BUILDKIT=1 docker build --no-cache -t bogerserge/go-telegram-bot:latest . && docker compose up -d)
+    # Upgrading a host that ever built the image from a directory holding
+    # data/ (before the build context became an allowlist): those builds
+    # sent the whole directory, and the build cache may still hold the
+    # database and the videos. Clear it for each builder docker buildx ls
+    # lists (every project's cache goes with it):
+    #   docker buildx prune --all --builder <name>
+    # On an Engine before 23, a build with DOCKER_BUILDKIT=1 used the
+    # Engine's own BuildKit, where docker buildx may be missing; clear it
+    # with:
+    #   docker builder prune --all
+    # A legacy build (Compose v1, DOCKER_BUILDKIT=0, an Engine before 23
+    # without DOCKER_BUILDKIT=1) leaves no BuildKit cache, but leaves its
+    # build stage behind as a dangling image holding that directory too,
+    # and one that failed after copying it leaves its stopped container,
+    # whose image docker image prune then keeps. List and remove those
+    # containers first, then the images (every stopped container and
+    # dangling image on the host goes with them, one stopped by docker
+    # compose stop too: check the lists):
+    #   docker container ls -a --filter status=exited
+    #   docker container prune
+    #   docker image ls -f dangling=true
+    #   docker image prune
     image: bogerserge/go-telegram-bot:latest
     build:
       context: .
@@ -19,13 +59,136 @@ services:
     
     # Volume mounts
     volumes:
-      # Bind mount config directory for live configuration updates
+      # Bind mount config directory for live configuration updates. The
+      # image ships no config: without this mount the bot finds none and
+      # exits. The configs hold the bots' tokens: give each bot's file (here
+      # mybot.json) to root and the bot's group (gid 1001), readable by no
+      # one else:
+      #   sudo chown root:1001 config/mybot.json && sudo chmod 0640 config/mybot.json
+      # Never config/default.json: it is the tracked template, which git
+      # must still read (git pull stops otherwise). An install set up
+      # before these steps gives every bot's file so at once, with the bot
+      # stopped (the README's Updating section), by a find that follows no
+      # link and leaves default.json out:
+      #   sudo find config -maxdepth 1 -type f -links 1 -name '*.json' ! -name default.json -exec chown root:1001 {} + -exec chmod 0640 {} +
+      # Mounted read-only, as here, a /set_model cannot save the new model
+      # (the bot's reply says the save failed), and a restart runs the model
+      # the file names. Mounted read-write (no :ro), the bot's file must be
+      # writable by the group too, as /set_model rewrites it in place:
+      #   sudo chmod 0660 config/mybot.json
       - ./config:/app/config:ro
-      # Named volume for persistent database storage
+      # Bind mount for persistent database storage. The bot runs as uid and
+      # gid 1001, which must own ./data, private to it (mode 0700: the
+      # container's umask is 0022, so SQLite makes its files readable by
+      # all). Before the first start, check that no account or group on
+      # this host has id 1001 (getent passwd 1001 and getent group 1001 must
+      # print nothing), then:
+      #   sudo install -d -m 0700 -o 1001 -g 1001 data
+      # If 1001 is taken, run the bot as ids free on both with user: (below)
+      # and use those here and for the configs. Under Docker's
+      # userns-remap, the container's 1001 is another id on the host: the
+      # remap user's base in /etc/subuid (and /etc/subgid) plus 1001, for
+      # example 101001 for dockremap:100000:65536; use that id here and for
+      # the configs.
+      # The check covers this host's accounts only. Another container that
+      # also runs as uid 1001 shares the kernel's per-uid task and
+      # pending-signal counts with the bot: its tasks eat into the room
+      # each ffmpeg run gets, so a busy one can make videos fail. Give one
+      # of the two other ids.
+      # Upgrading an existing ./data (required), for an install you trust:
+      # one whose bot may have been compromised, or you can't tell, is
+      # reinstalled instead, with a fresh ./data, under ids it never had
+      # (user: in an untracked docker-compose.override.yml) and from a
+      # newly pulled or built image (the README's "Reinstalling a Docker
+      # install after a suspected compromise"). The data stays where it
+      # is, made private. Check the ids first, as above: if 1001
+      # turns out taken, reinstall with free ids. Stop the bot, then give
+      # ./data itself to the bot's ids and make it private, as root (./data
+      # itself is in this checkout, which only you can change; an older
+      # install may have left it yours), then the database's files as their
+      # owner, uid 1001, not as root: find changes regular files only, so it
+      # never follows a link, a chmod run as that user can change only its
+      # own files, env -C data starts it in ./data (it needn't read this
+      # checkout; this needs GNU env and util-linux's setpriv: on Alpine,
+      # apk add coreutils setpriv), and each command runs whether or not the
+      # one before it matched anything:
+      #   docker compose stop
+      #   sudo chown 1001:1001 data
+      #   sudo chmod 0700 data
+      #   sudo env -C data setpriv --reuid=1001 --regid=1001 --clear-groups find . -maxdepth 1 -type f -name 'bot.db*' -exec chmod 0600 {} +
+      #   docker compose up -d
+      # A chmod that says "Operation not permitted" names a file that isn't
+      # the bot's own: an install you trust has none, so reinstall. A
+      # data/videos of yours that links to another disk: chmod 0700 data
+      # does not reach the directory it points to, so make that one private
+      # too, by its own path. The bot makes what it stores there private
+      # itself.
       - ./data:/app/data
       # Optional: Bind mount for log access (uncomment if needed)
       # - ./logs:/app/logs
+
+    # Optional: the ids the bot runs as, only when 1001 is taken on this
+    # host (see ./data above); the image's own user is 1001:1001.
+    # user: "1002:1002"
+
+    # The root file system is read-only: the bot writes only ./data, its
+    # config file on a /set_model (when ./config is mounted read-write) and
+    # the two tmpfs below. Nothing in the container, the bot included, can
+    # change the image's files.
+    read_only: true
     
+    # /tmp is a tmpfs: the video jobs' downloads (up to 20 MiB each, two
+    # jobs at once) live in it only while a job runs, and go with it when
+    # the container stops. It must be writable and of mode 1777; 64 MiB is
+    # the least that holds two downloads with room to spare. A full /tmp
+    # makes every video "could not be processed".
+    # /var/tmp is a tmpfs too, as the root is read-only: SQLite keeps its
+    # temp files there (without it they would share /tmp with the video
+    # downloads). Measured on a database of 150,000 messages (about 200 MiB,
+    # far past a live one): the bot's own statements (the start, the
+    # retention sweep, the user prune, the reconcile) peaked at 0.13 MiB,
+    # and rebuilding three message indexes, as a migration adding one
+    # does, at 5.1 MiB. A VACUUM needs room for the whole database, so one
+    # of a database past 64 MiB fails here: run it with the bot stopped,
+    # as the bot's user (the image's own sqlite3, never root's on the host),
+    # its temp files in ./data:
+    #   docker compose run --rm --no-deps -e SQLITE_TMPDIR=/app/data --entrypoint sqlite3 telegram-bot /app/data/bot.db VACUUM
+    # or use VACUUM INTO, which needs none.
+    tmpfs:
+      - /tmp:rw,mode=1777,size=64m
+      - /var/tmp:rw,mode=1777,size=64m
+
+    # Docker's init runs as PID 1: it passes the stop signal on to the bot
+    # and reaps any stray process, should the bot die while an ffmpeg run of
+    # its own still lives.
+    init: true
+
+    # The bot needs no capability and never gains one.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+    # Tasks (threads and processes) in the container: 64 for the bot, plus
+    # 4 x toolThreadHeadroom (56 in sandbox_linux.go: what each of up to 4
+    # concurrent ffmpeg runs may add), plus 64 spare: 352, rounded up to a
+    # multiple of 64.
+    pids_limit: 384
+
+    # No core dumps: the bot's would hold its tokens and chats, a crashed
+    # ffmpeg run's a customer's video.
+    ulimits:
+      core: 0
+
+    # Optional: a memory limit. Measured: each ffprobe or ffmpeg run peaks
+    # at 48-124 MiB resident, about 250 MiB at worst with the two video job
+    # slots busy; the bot's own Go heap grows by about 40 MiB a video job,
+    # 80 MiB with both; the tmpfs mounts count against the limit too (up to
+    # 64 MiB for /tmp, 64 MiB for /var/tmp). ffmpeg is the OOM
+    # killer's first pick, but a limit too low still fails videos, so leave
+    # headroom:
+    # mem_limit: 768m
+
     # Health check
     healthcheck:
       test: ["CMD", "pgrep", "telegram-bot"]

@@ -85,6 +85,18 @@ func evServerToolBlock(index int) []string {
 	}
 }
 
+// evToolUseBlock is a whole client tool call (video Task 7): start, its
+// input in one input_json_delta, stop. The SDK's accumulator takes the
+// input from the delta (betamessageutil.go). The response it ends goes
+// with evMessageEnd("tool_use").
+func evToolUseBlock(index int, id, name, inputJSON string) []string {
+	return []string{
+		evBlockStart(index, `{"type":"tool_use","id":`+jsonString(id)+`,"name":`+jsonString(name)+`,"input":{}}`),
+		evDelta(index, "input_json_delta", "partial_json", inputJSON),
+		evBlockStop(index),
+	}
+}
+
 func evStream(parts ...[]string) []string {
 	events := []string{evMessageStart()}
 	for _, p := range parts {
@@ -136,8 +148,88 @@ type anthropicStub struct {
 	gate  chan struct{}
 	split int
 
-	mu    sync.Mutex
-	betas []string // the anthropic-beta header of each request, in order
+	mu      sync.Mutex
+	betas   []string // the anthropic-beta header of each request, in order
+	bodies  [][]byte // each request's body, in order
+	deletes []string // the path of each Files API delete, in order
+	uploads int      // Files API uploads
+	// uploaded is each Files API upload's request body, in order.
+	uploaded [][]byte
+
+	// numberFiles makes each upload a file of its own, file_stub_1, _2, ...;
+	// otherwise every upload is file_stub.
+	numberFiles bool
+
+	// failDeletes makes every Files API delete fail with a server error.
+	failDeletes bool
+
+	// goneFiles makes every Files API delete answer 404: the file is gone.
+	goneFiles bool
+
+	// limitDeletes makes every Files API delete answer 429: rate limited.
+	limitDeletes bool
+
+	// failFiles makes the Files API deletes of these files fail with a
+	// server error.
+	failFiles map[string]bool
+
+	// uploadGate, once set (holdUploads), holds each Files API upload until
+	// it is closed; uploadStarted is told of each as it reaches the stub.
+	uploadGate, uploadStarted chan struct{}
+}
+
+// holdUploads holds each Files API upload, once it reached the stub, until
+// release; started is told of each.
+func (s *anthropicStub) holdUploads(t *testing.T) (started chan struct{}, release func()) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.uploadGate, s.uploadStarted = make(chan struct{}), make(chan struct{}, 8)
+	gate := s.uploadGate
+	var once sync.Once
+	release = func() { once.Do(func() { close(gate) }) }
+	t.Cleanup(release)
+	return s.uploadStarted, release
+}
+
+// failDeletesOf makes, from now on, the stub's Files API deletes of ids, and
+// only those, fail with a server error.
+func (s *anthropicStub) failDeletesOf(ids ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failFiles = make(map[string]bool)
+	for _, id := range ids {
+		s.failFiles[id] = true
+	}
+}
+
+// answerDeletes sets, from now on, whether the stub's Files API deletes fail
+// with a server error, and whether they answer 404.
+func (s *anthropicStub) answerDeletes(fail, gone bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failDeletes, s.goneFiles = fail, gone
+}
+
+// uploadCount is how many Files API uploads the stub saw.
+func (s *anthropicStub) uploadCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.uploads
+}
+
+// uploadedBodies is each Files API upload's request body so far, in order.
+func (s *anthropicStub) uploadedBodies() [][]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([][]byte(nil), s.uploaded...)
+}
+
+// deletedFiles is the path of every Files API delete the stub saw.
+func (s *anthropicStub) deletedFiles() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.deletes...)
 }
 
 func newAnthropicStub(t *testing.T, streams ...[]string) *anthropicStub {
@@ -161,14 +253,54 @@ func newGatedAnthropicStub(t *testing.T, events []string, split int) (stub *anth
 func serveAnthropicStub(t *testing.T, stub *anthropicStub) *anthropicStub {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/v1/files") {
+			stub.mu.Lock()
+			if gate, started := stub.uploadGate, stub.uploadStarted; gate != nil && r.Method == http.MethodPost {
+				stub.mu.Unlock()
+				started <- struct{}{}
+				<-gate
+				stub.mu.Lock()
+			}
+			fileID := "file_stub"
+			switch r.Method {
+			case http.MethodDelete:
+				stub.deletes = append(stub.deletes, r.URL.Path)
+				if stub.failDeletes || stub.failFiles[strings.TrimPrefix(r.URL.Path, "/v1/files/")] {
+					stub.mu.Unlock()
+					http.Error(w, `{"type":"error","error":{"type":"api_error","message":"down"}}`, http.StatusInternalServerError)
+					return
+				}
+				if stub.limitDeletes {
+					stub.mu.Unlock()
+					http.Error(w, `{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`, http.StatusTooManyRequests)
+					return
+				}
+				if stub.goneFiles {
+					stub.mu.Unlock()
+					http.Error(w, `{"type":"error","error":{"type":"not_found_error","message":"File not found"}}`, http.StatusNotFound)
+					return
+				}
+			case http.MethodPost:
+				stub.uploads++
+				body, _ := io.ReadAll(r.Body)
+				stub.uploaded = append(stub.uploaded, body)
+				if stub.numberFiles {
+					fileID = fmt.Sprintf("file_stub_%d", stub.uploads)
+				}
+			}
+			stub.mu.Unlock()
+			serveFilesStub(w, r, fileID)
+			return
+		}
 		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/v1/messages") {
 			http.NotFound(w, r)
 			return
 		}
-		_, _ = io.Copy(io.Discard, r.Body)
+		body, _ := io.ReadAll(r.Body)
 		stub.mu.Lock()
 		n := len(stub.betas)
 		stub.betas = append(stub.betas, r.Header.Get("anthropic-beta"))
+		stub.bodies = append(stub.bodies, body)
 		stub.mu.Unlock()
 
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -190,6 +322,65 @@ func serveAnthropicStub(t *testing.T, stub *anthropicStub) *anthropicStub {
 	t.Cleanup(srv.Close)
 	stub.url = srv.URL
 	return stub
+}
+
+// serveFilesStub answers the Files API calls a photo turn makes: an upload
+// becomes fileID, and every delete succeeds.
+func serveFilesStub(w http.ResponseWriter, r *http.Request, fileID string) {
+	_, _ = io.Copy(io.Discard, r.Body)
+	w.Header().Set("Content-Type", "application/json")
+	switch r.Method {
+	case http.MethodPost:
+		_, _ = io.WriteString(w, `{"id":`+jsonString(fileID)+`,"type":"file","filename":"photo.jpg","mime_type":"image/jpeg",`+
+			`"size_bytes":4,"created_at":"2026-11-16T00:00:00Z","downloadable":false}`)
+	case http.MethodDelete:
+		_, _ = io.WriteString(w, `{"id":"file_stub","type":"file_deleted"}`)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+// body is request i's body. It fails the test when the stub never saw
+// request i.
+func (s *anthropicStub) body(t *testing.T, i int) []byte {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if i < 0 || i >= len(s.bodies) {
+		t.Fatalf("request %d was never made: the stub saw %d", i, len(s.bodies))
+	}
+	return s.bodies[i]
+}
+
+// lastMessage is the role and text of the final entry in request i's
+// messages, the turn the model is asked to answer.
+func (s *anthropicStub) lastMessage(t *testing.T, i int) (role, text string) {
+	t.Helper()
+	return lastRoleText(t, s.body(t, i))
+}
+
+// lastRoleText is the role and text of the final entry in a request body's
+// messages.
+func lastRoleText(t *testing.T, body []byte) (role, text string) {
+	t.Helper()
+	var req struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil || len(req.Messages) == 0 {
+		t.Fatalf("the request has no messages: %v", err)
+	}
+	last := req.Messages[len(req.Messages)-1]
+	var sb strings.Builder
+	for _, c := range last.Content {
+		sb.WriteString(c.Text)
+	}
+	return last.Role, sb.String()
 }
 
 func (s *anthropicStub) requestBetas() []string {
@@ -227,7 +418,7 @@ func askStubbedModel(t *testing.T, b *Bot, sinks replySinks) (string, error) {
 	messages := []anthropic.BetaMessageParam{
 		anthropic.NewBetaUserMessage(anthropic.NewBetaTextBlock("Where is the candle farm?")),
 	}
-	return b.getAnthropicResponse(ctx, 42, messages, false, "alice", "Alice", "", false, "en", 0, sinks)
+	return b.getAnthropicResponse(ctx, chatKey(42), messages, false, "alice", "Alice", "", false, "en", 0, sinks)
 }
 
 func TestGetAnthropicResponse_StreamNotesAndAnswer(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
@@ -300,6 +491,71 @@ func TestGetAnthropicResponse_StreamPauseTurnKeepsHeldText(t *testing.T) { //NOS
 	assert.Equal(t, []string{"Let me look."}, rec.notes, "the held text carried over the pause and the tool call made it a note")
 	assert.Equal(t, []string{"Found it."}, rec.segments)
 	assert.Equal(t, "Found it.", reply)
+}
+
+// evPausedInContainer is a paused response whose code execution ran in
+// container id, which the API names in message_start (inStart) or in the
+// final message_delta.
+func evPausedInContainer(id string, inStart bool) []string {
+	container := `"container":{"id":` + jsonString(id) + `,"expires_at":"2026-11-17T12:00:00Z","skills":[]}`
+	start, end := evMessageStart(), evMessageEnd("pause_turn")
+	if inStart {
+		start = strings.Replace(start, `"content":[]`, container+`,"content":[]`, 1)
+	} else {
+		end[0] = strings.Replace(end[0], `"stop_sequence":null}`, `"stop_sequence":null,`+container+`}`, 1)
+	}
+	events := append([]string{start}, evServerToolBlock(0)...)
+	return append(events, end...)
+}
+
+// requestContainer is the top-level container request i names, "" for none.
+func requestContainer(t *testing.T, stub *anthropicStub, i int) string {
+	t.Helper()
+	var req struct {
+		Container json.RawMessage `json:"container"`
+	}
+	require.NoError(t, json.Unmarshal(stub.body(t, i), &req))
+	if len(req.Container) == 0 {
+		return ""
+	}
+	var id string
+	require.NoError(t, json.Unmarshal(req.Container, &id), "the container goes back as its id: %s", req.Container)
+	return id
+}
+
+// H7 (EXT-17): a paused response that ran in a container is continued in
+// that container: the continuation names its id, as the server-tools docs
+// require, or files from earlier in the turn are lost. A turn that never ran
+// in one names none.
+func TestGetAnthropicResponse_PauseTurnContinuesInItsContainer(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, inStart := range []bool{true, false} {
+		t.Run(fmt.Sprintf("named in message_start %v", inStart), func(t *testing.T) {
+			stub := newAnthropicStub(t,
+				evPausedInContainer("container_011_paused", inStart),
+				evPausedInContainer("container_011_paused", inStart),
+				evStream(evTextBlock(0, "Found it."), evMessageEnd("end_turn")),
+			)
+			b := streamTestBot(t, stub, false)
+
+			reply, err := askStubbedModel(t, b, replySinks{})
+
+			require.NoError(t, err)
+			assert.Equal(t, "Found it.", reply)
+			require.Len(t, stub.requestBetas(), 3)
+			assert.Empty(t, requestContainer(t, stub, 0), "the first request names no container")
+			assert.Equal(t, "container_011_paused", requestContainer(t, stub, 1), "the continuation runs in the paused response's container")
+			assert.Equal(t, "container_011_paused", requestContainer(t, stub, 2), "and so does the next")
+		})
+	}
+
+	stub := newAnthropicStub(t,
+		evStream(evTextBlock(0, "Let me look."), evMessageEnd("pause_turn")),
+		evStream(evTextBlock(0, "Found it."), evMessageEnd("end_turn")),
+	)
+	b := streamTestBot(t, stub, false)
+	_, err := askStubbedModel(t, b, replySinks{})
+	require.NoError(t, err)
+	assert.Empty(t, requestContainer(t, stub, 1), "a paused response without a container is continued without one")
 }
 
 func TestGetAnthropicResponse_StreamPauseTurnLimitCommitsHeldText(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
