@@ -61,10 +61,11 @@ type Bot struct {
 	// with the other. Held across the file's rewrite; it takes modelMu
 	// inside, and no other lock.
 	setModelMu sync.Mutex
-	// recordsInReply is set once the API refused a role:"system" message of
-	// this bot's (systemRefused): from then on, until the process ends, every
-	// request shows the records of frame lookups in their replies
-	// (recordsInReplies), whatever the model.
+	// recordsInReply is set once a request of this bot's with a
+	// role:"system" message was refused with a 400 and its retry with the
+	// records in their replies accepted (recordsToReplies): from then on,
+	// until the process ends, every request shows the records of frame
+	// lookups in their replies (recordsInReplies), whatever the model.
 	recordsInReply atomic.Bool
 
 	// albumsInFlight holds every album whose row is stored, or being stored,
@@ -3096,10 +3097,10 @@ func (b *Bot) replyIsStale(turn *chatTurn) bool {
 // leave its row and memory (forgetExpiredUploads): the Files API has
 // dropped them, or will before the request is read (scoped H-B1 r2 F6,
 // blind r2 #4), and an album of more of them than the self-heal retries
-// would fail the turn. A reply's record of frame lookups goes with it
-// (appendReply), as a role:"system" message where one may stand; a request
-// to a model that takes none shows it in the reply instead
-// (recordsInReplies).
+// would fail the turn. A reply's record of frame lookups goes right before
+// it, as a role:"system" message (appendReply), wherever the reply stands:
+// the request places it once its model is known (placeRecords), so these
+// messages are sent only through getAnthropicResponse.
 func (b *Bot) buildContextMessages(messages []Message) []anthropic.BetaMessageParam {
 	InfoLogger.Printf("Chat memory contains %d messages", len(messages))
 	if b.config.DebugScreening {
@@ -3243,22 +3244,16 @@ func lookupNoteShown(msg Message) string {
 
 // appendReply is history with a message of the bot's side added: blocks,
 // its content (contentBlocksForMessage), and, for the bot's reply with a
-// record of frame lookups (record, its entries), that record. The record
-// goes right before the reply, as a role:"system" message
-// (lookupRecordMessage), where the API takes one: after a user message,
-// the reply then following it at once. Anywhere else (the reply first in
-// the window, its user message gone from it; after another reply or the
-// business owner's message; a reply with no text) it goes after the
-// reply's text, a block of its own (lookupRecordBlock): round 2's
-// rendering. So no request carries a system message out of its place, and
-// none is ever last: its reply follows it.
+// record of frame lookups (record, its entries), that record right before
+// it, as a role:"system" message (lookupRecordMessage), wherever the reply
+// stands, its content empty or not. The request places the records once
+// it knows its model (getAnthropicResponse, placeRecords): in that system
+// message where the API takes one and nowhere else (recordsInSystem), or
+// every one after its reply's text (recordsInReplies). So a system message
+// is never last here: its reply follows it.
 func appendReply(history []anthropic.BetaMessageParam, blocks []anthropic.BetaContentBlockParamUnion, record string) []anthropic.BetaMessageParam {
 	if record != "" {
-		if len(blocks) > 0 && len(history) > 0 && history[len(history)-1].OfUser != nil {
-			history = append(history, lookupRecordMessage(record))
-		} else {
-			blocks = append(blocks, lookupRecordBlock(record))
-		}
+		history = append(history, lookupRecordMessage(record))
 	}
 	return append(history, anthropic.BetaMessageParam{OfAssistant: &anthropic.BetaAssistantMessageParam{Content: blocks}})
 }

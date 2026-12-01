@@ -303,9 +303,15 @@ func serveAnthropicStub(t *testing.T, stub *anthropicStub) *anthropicStub {
 		stub.bodies = append(stub.bodies, body)
 		stub.mu.Unlock()
 		// Every request any test sends: its role:"system" messages each in
-		// their place (video Task 7 round 3, lookup_record_test.go).
+		// their place (video Task 7 round 3, lookup_record_test.go); and, to
+		// a model that takes them, no record in a reply's own voice (round
+		// 4): this stub refuses no request, so no bot it serves ever
+		// switches to showing records in their replies, nor retries so.
 		for _, wrong := range systemPlacement(body) {
 			t.Errorf("request %d: a system message out of its place: %s", n, wrong)
+		}
+		for _, wrong := range recordsInVoice(body) {
+			t.Errorf("request %d: %s", n, wrong)
 		}
 
 		w.Header().Set("Content-Type", "text/event-stream")

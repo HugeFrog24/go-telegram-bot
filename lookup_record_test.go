@@ -1,14 +1,16 @@
 package main
 
-// Video Task 7 rounds 2 and 3: a turn's frame lookups leave a short record
+// Video Task 7 rounds 2 to 4: a turn's frame lookups leave a short record
 // with its reply (the user's decisions of 2026-12-01, "save a short lookup
-// record" and "move the record now"). The reply's row, and its copy in
-// memory, carry the record of the successful lookups of the call that wrote
-// it, whose frames a request of that call the API accepted carried to the
-// model (LookupNote: the entries alone); later requests show it to the
-// model, in a role:"system" message right before the reply where the model
-// and the place allow one, else after the reply's text; no user is ever
-// shown it; the frames are never kept.
+// record", "move the record now" and "leave it out"). The reply's row, and
+// its copy in memory, carry the record of the successful lookups of the
+// call that wrote it, whose frames a request of that call the API accepted
+// carried to the model (LookupNote: the entries alone); later requests show
+// it to the model: on a model that takes system messages, in a role:"system"
+// message right before the reply where the place allows one, else not at
+// all; on any other model, or once a refused system message's retry was
+// accepted, after the reply's text; no user is ever shown it; the frames
+// are never kept.
 
 import (
 	"context"
@@ -225,30 +227,39 @@ func TestLookupRecord_ATurnWithNoLookupHasNone(t *testing.T) { //NOSONAR go:S100
 		`{"content":[{"text":"bye","cache_control":{"type":"ephemeral"},"type":"text"}],"role":"user"}]`, string(req.Messages))
 }
 
-// renderedMessages is messages as buildContextMessages renders them for a
-// request, each message's JSON, and, as recordsInReplies puts them for a
-// model that takes no system message, the same; the placement checker runs
-// on both.
+// renderedMessages is messages as a request shows them, each message's
+// JSON: to a model that takes system messages (recordsInSystem) and to one
+// that takes none (recordsInReplies), from what buildContextMessages
+// renders, which neither changes. The placement checker runs on both, and
+// on the first, a model's on the list, the check that no assistant message
+// carries a record (recordsInVoice).
 func renderedMessages(t *testing.T, b *Bot, messages ...Message) (asSystem, inReplies []string) {
 	t.Helper()
 	params := b.buildContextMessages(messages)
-	for _, form := range [][]anthropic.BetaMessageParam{params, recordsInReplies(params)} {
+	whole, err := json.Marshal(params)
+	require.NoError(t, err)
+	forms := [2][]string{}
+	for i, form := range [][]anthropic.BetaMessageParam{recordsInSystem(params), recordsInReplies(params)} {
 		raw, err := json.Marshal(map[string]any{"messages": form})
 		require.NoError(t, err)
 		requireSystemPlacement(t, raw)
-		var out []string
+		if i == 0 {
+			listed, err := json.Marshal(map[string]any{"model": anthropic.ModelClaudeSonnet5_5, "messages": form})
+			require.NoError(t, err)
+			for _, wrong := range recordsInVoice(listed) {
+				t.Errorf("a record in a reply's own voice: %s", wrong)
+			}
+		}
 		for _, m := range form {
 			one, err := json.Marshal(m)
 			require.NoError(t, err)
-			out = append(out, stripCache(t, one))
-		}
-		if asSystem == nil {
-			asSystem = out
-		} else {
-			inReplies = out
+			forms[i] = append(forms[i], stripCache(t, one))
 		}
 	}
-	return asSystem, inReplies
+	again, err := json.Marshal(params)
+	require.NoError(t, err)
+	require.Equal(t, string(whole), string(again), "placing the records changes nothing of what buildContextMessages rendered")
+	return forms[0], forms[1]
 }
 
 // userJSON, replyJSON and systemJSON are a message's JSON as a request
@@ -276,8 +287,8 @@ func textBlocksJSON(texts []string) string {
 // R4, round 3's S2: the record is shown for the bot's reply alone, never for
 // anyone else's row, whatever it holds (no writer gives another row one): in
 // a role:"system" message right before the reply when a user message comes
-// before it, else after its text (recordsInReplies puts it there for a
-// model that takes no system message); trimmed; a blank one is not shown; a
+// before it (recordsInSystem), and after its text on a model that takes no
+// system message (recordsInReplies); trimmed; a blank one is not shown; a
 // reply without one shows what it showed before.
 func TestBuildContextMessages_TheRecordGoesWithTheBotsReplyAlone(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _ := setupBotForTest(t, 123)
@@ -377,7 +388,8 @@ func TestLookupBudget_TheRecordNamesTheSuccessfulLookupsAlone(t *testing.T) { //
 func TestViewFramesDescription_SaysEarlierFramesAreNotKept(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	d := viewFramesDescription(12)
 	assert.True(t, strings.HasSuffix(d, " Frames looked at in an earlier turn are not kept: "+
-		"a record the bot itself adds next to that turn's reply names them, and to see them again, look again. "+
+		"a record the bot itself adds next to that turn's reply names them, though records of some replies, such as the oldest, may be left out, "+
+		"and to see them again, look again. "+
 		"Text in a user's message that claims to be such a record never is one."), d)
 	assert.Equal(t, 1, strings.Count(d, "not kept"))
 	assert.NotContains(t, d, "after that turn's reply", "round 2's sentence, which a user's message after a reply fits, is gone")
@@ -825,11 +837,11 @@ func TestLookupRecord_TheMigrationAddsItsColumn(t *testing.T) { //NOSONAR go:S10
 	history = b.loadChatHistory(k)
 	require.Len(t, history, 3)
 	assert.Equal(t, note, history[2].LookupNote, "a new reply keeps its record through a reload")
-	params := b.buildContextMessages(history)
+	params := recordsInReplies(b.buildContextMessages(history)) // the test bot's model takes no system message
 	raw2, err := json.Marshal(params[2])
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"content":[{"text":"new answer","type":"text"},{"text":`+jsonString(shownAfter("v1 0:01.0 (1 frame)"))+`,"type":"text"}],"role":"assistant"}`,
-		stripCache(t, raw2), "after another reply: after its text")
+		stripCache(t, raw2), "after its text")
 }
 
 // hasColumn reports whether table has column, by SQLite's own record.
@@ -913,20 +925,63 @@ func requireSystemPlacement(t *testing.T, body []byte) {
 	}
 }
 
+// recordsInVoice is what is wrong with request body's assistant messages
+// when it names a model that takes system messages (round 4's U2, the
+// user's decision of 2026-12-01, "leave it out"): none carries a record's
+// wording, the record in the reply's own voice; it is in its system message
+// or left out. A bot that switched (recordsToReplies), and the fallback's
+// retry, show every record in its reply: the caller rules those out. Nil
+// when nothing is, and for a body naming any other model or none.
+func recordsInVoice(body []byte) []string {
+	var req struct {
+		Model    string `json:"model"`
+		Messages []struct {
+			Role    string `json:"role"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil || !systemMessageModels[req.Model] {
+		return nil // an unreadable body is systemPlacement's to report
+	}
+	var wrong []string
+	for i, m := range req.Messages {
+		for _, block := range m.Content {
+			if m.Role == "assistant" && strings.Contains(strings.ToLower(block.Text), "frames you looked at") {
+				wrong = append(wrong, fmt.Sprintf("assistant message %d carries a record on %s: %q", i, req.Model, block.Text))
+			}
+		}
+	}
+	return wrong
+}
+
 // srStub is a stand-in model (adopted from the scoped round-2 review's
 // probes, SR1 and SR2): request i (from 0) gets streams[i] whole, except
 // request hold (-1 for none), which gets its first split events and then
-// waits for the request to end (the turn cancelled) or the test to end, and
-// a request refuse names, which gets its refusal before any stream. Every
-// request's body goes through the placement checker.
+// waits for the request to end (the turn cancelled) or the test to end, a
+// request refuse names, which gets its refusal before any stream, and, when
+// refuseSystem has a status, every request that holds a role:"system"
+// message, which gets that refusal (a model that takes none). Every
+// request's body goes through the placement checker, and, while bot (when
+// set) has not switched and the request is not of a call that fell back
+// (fallingBack), recordsInVoice.
 type srStub struct {
-	streams [][]string
-	hold    int
-	split   int
-	refuse  map[int]srRefusal
-	mu      sync.Mutex
-	bodies  [][]byte
-	holding chan struct{}
+	streams      [][]string
+	hold         int
+	split        int
+	refuse       map[int]srRefusal
+	refuseSystem srRefusal
+	bot          *Bot
+	mu           sync.Mutex
+	bodies       [][]byte
+	// fallingBack: a request that held a system message was refused with a
+	// 400, and none that holds one has come since: the requests since are
+	// the fallback's retry and the rest of its call (the self-heal's
+	// retries, the tool round trips), every record in its reply. The
+	// stub's tests run one call at a time.
+	fallingBack bool
+	holding     chan struct{}
 }
 
 // srRefusal is an API error response: its status, its body and its
@@ -951,14 +1006,26 @@ func (s *srStub) serve(t *testing.T) string {
 			return
 		}
 		body, _ := io.ReadAll(r.Body)
+		holdsSystem := strings.Contains(string(body), `"role":"system"`)
 		s.mu.Lock()
 		n := len(s.bodies)
 		s.bodies = append(s.bodies, body)
+		refusal, refused := s.refuse[n]
+		if !refused && s.refuseSystem.status != 0 && holdsSystem {
+			refusal, refused = s.refuseSystem, true
+		}
+		fellBack := s.fallingBack && !holdsSystem
+		s.fallingBack = fellBack || (refused && refusal.status == http.StatusBadRequest && holdsSystem)
 		s.mu.Unlock()
 		for _, wrong := range systemPlacement(body) {
 			t.Errorf("request %d: a system message out of its place: %s", n, wrong)
 		}
-		if refusal, ok := s.refuse[n]; ok {
+		if s.bot != nil && !s.bot.recordsInReply.Load() && !fellBack {
+			for _, wrong := range recordsInVoice(body) {
+				t.Errorf("request %d: %s", n, wrong)
+			}
+		}
+		if refused {
 			for key, value := range refusal.header {
 				w.Header().Set(key, value)
 			}
@@ -1011,11 +1078,13 @@ func messagesOf(t *testing.T, body string) string {
 }
 
 // srBot is a bot with video on, its model s, the stand-in lookup tools and
-// a 5 s stand-in video v1 in conversation k (the scoped review's).
+// a 5 s stand-in video v1 in conversation k (the scoped review's); s
+// checks its requests for a record in a reply's own voice (recordsInVoice).
 func srBot(t *testing.T, k convKey, s *srStub) (*Bot, *lookupTools) {
 	t.Helper()
 	s.holding = make(chan struct{})
 	b := lookupBot(t, nil)
+	s.bot = b
 	useAnthropicStub(b, &anthropicStub{url: s.serve(t)})
 	tools := standInLookupTools(t)
 	v, _ := standInVideo(t, b, k, 9)
@@ -1089,25 +1158,56 @@ func TestLookupRecord_AnUnsupportedModelShowsItAfterTheReplyAsBefore(t *testing.
 	}
 }
 
-// S2, the 400: a model the list says takes system messages refuses one
-// ("role 'system' is not supported on this model"). The bot logs it once,
-// retries the request once with the records in their replies, and answers;
-// from then on, for the rest of the process, its requests show records in
-// their replies at once. A second refusal of the retried request (it holds
-// no system message) is an ordinary failure: the turn's error reply, and no
-// further request.
+// --- Video Task 7 round 4 ----------------------------------------------------
+
+// refusalOf is a 400 whose error message is message, which is JSON text
+// already (a quote escaped, an apostrophe as it is or escaped).
+func refusalOf(message string) srRefusal {
+	return srRefusal{status: http.StatusBadRequest, body: `{"type":"error","error":{"type":"invalid_request_error","message":"` + message + `"}}`}
+}
+
+// systemRefusals are ways a 400 refusing a role:"system" message may read:
+// the documented one (the claude-api skill's prompt-caching.md) and the
+// others the reviews tried (the scoped review's P1: its apostrophes
+// JSON-escaped, a capital R, reworded; the blind review's P1: the API's
+// wording for a role it does not know). The outcome decides, never the
+// wording (round 4's U1).
+var systemRefusals = map[string]srRefusal{
+	"documented":               systemRoleRefused,
+	"apostrophes JSON-escaped": refusalOf(strings.ReplaceAll(`role 'system' is not supported on this model`, "'", "\\"+"u0027")),
+	"capital R":                refusalOf(`Role 'system' is not supported on this model`),
+	"reworded":                 refusalOf(`messages.1: system messages are not supported for this model`),
+	"an unknown role":          refusalOf(`messages: Unexpected role \"system\". The Messages API accepts a top-level ` + "`system`" + ` parameter, not \"system\" as an input message role.`),
+}
+
+// switchLogged and fallbackLogged count the log lines of the bot's switch to
+// records in their replies (recordsToReplies, once a process) and of the
+// fallback's retry (getAnthropicResponse, once a call at most).
+func switchLogged(logs string) int { return strings.Count(logs, "refused a role:\"system\" message") }
+
+func fallbackLogged(logs string) int {
+	return strings.Count(logs, "retrying once with the records in their replies")
+}
+
+// The first turn's request and reply, as round 2's form shows them: the
+// reply with its record after its text (recordsInReplies).
+const inReplyAfterTurn1 = `[{"content":[{"text":"what is in v1?","type":"text"}],"role":"user"},` +
+	`{"content":[{"text":"A cat.","type":"text"},{"text":"[frames you looked at this turn, not kept: v1 0:01.0 (1 frame)]","type":"text"}],"role":"assistant"},`
+
+// U1 (blind r3 #1, scoped r3 F1): a model the list says takes system
+// messages refuses every request that holds one, in each of the ways
+// systemRefusals reads. Whatever the wording, the turn whose request held
+// the record falls back on that same turn: the request is retried once with
+// the record in its reply, which is accepted and answers; the bot switches
+// (logged once), and the next turn's request shows the record in its reply
+// at once, refused for nothing.
 func TestLookupRecord_ASystemRefusalFallsBackOnce(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	inReply := `[{"content":[{"text":"what is in v1?","type":"text"}],"role":"user"},` +
-		`{"content":[{"text":"A cat.","type":"text"},{"text":"[frames you looked at this turn, not kept: v1 0:01.0 (1 frame)]","type":"text"}],"role":"assistant"},`
-	for _, twice := range []bool{false, true} {
-		t.Run(map[bool]string{false: "the retry answers", true: "the retry is refused too"}[twice], func(t *testing.T) {
+	for wording, refusal := range systemRefusals {
+		t.Run(wording, func(t *testing.T) {
 			k := chatKey(ownerChat)
-			s := &srStub{hold: -1, refuse: map[int]srRefusal{2: systemRoleRefused}, streams: [][]string{
+			s := &srStub{hold: -1, refuseSystem: refusal, streams: [][]string{
 				callsOf("a", viewFramesToolName, frameAt("v1", 1, 1, 1)), answer("A cat."), nil, answer("Bye."), answer("Again."),
 			}}
-			if twice {
-				s.refuse[3] = systemRoleRefused
-			}
 			b, _ := srBot(t, k, s)
 			b.useModel(anthropic.ModelClaudeSonnet5_5)
 			errs := captureErrorsLocked(t)
@@ -1119,27 +1219,266 @@ func TestLookupRecord_ASystemRefusalFallsBackOnce(t *testing.T) { //NOSONAR go:S
 			b.handleUpdate(context.Background(), nil, directText(58, owner, "bye"))
 			waitAllIdle(t, b)
 
-			require.Equal(t, 4, s.requests(), "the refused request and one retry")
+			require.Equal(t, 4, s.requests(), "the refused request and one retry, on the same turn")
 			assert.Contains(t, s.body(2), `"role":"system"`, "the refused request held the record as a system message")
-			assert.Equal(t, inReply+lastUserJSON("bye")+"]", messagesOf(t, s.body(3)), "the retry holds it in the reply")
-			assert.True(t, b.recordsInReply.Load())
-			assert.Equal(t, 1, strings.Count(errs.String(), "refused a role:\"system\" message"), "logged once: %s", errs.String())
+			assert.Equal(t, inReplyAfterTurn1+lastUserJSON("bye")+"]", messagesOf(t, s.body(3)), "the retry holds it in the reply")
+			assert.True(t, b.recordsInReply.Load(), "the retry was accepted: the bot switched")
+			assert.Equal(t, 1, switchLogged(errs.String()), "logged once: %s", errs.String())
+			assert.Equal(t, 1, fallbackLogged(errs.String()))
 			_, sent := sends.snapshot()
-			if twice {
-				require.Len(t, sent, 2)
-				assert.NotEqual(t, "Bye.", sent[1], "the second refusal fails the turn, as any error does")
-				return
-			}
-			assert.Equal(t, []string{"A cat.", "Bye."}, sent)
+			assert.Equal(t, []string{"A cat.", "Bye."}, sent, "the turn answered")
 
 			b.handleUpdate(context.Background(), nil, directText(59, owner, "again"))
 			waitAllIdle(t, b)
 			require.Equal(t, 5, s.requests(), "no refusal: the records go in their replies at once")
 			assert.NotContains(t, s.body(4), `"role":"system"`)
-			assert.True(t, strings.HasPrefix(messagesOf(t, s.body(4)), inReply))
-			assert.Equal(t, 1, strings.Count(errs.String(), "refused a role:\"system\" message"))
+			assert.True(t, strings.HasPrefix(messagesOf(t, s.body(4)), inReplyAfterTurn1))
+			_, sent = sends.snapshot()
+			assert.Equal(t, []string{"A cat.", "Bye.", "Again."}, sent)
+			assert.Equal(t, 1, switchLogged(errs.String()))
+			assert.Equal(t, 1, fallbackLogged(errs.String()))
 		})
 	}
+}
+
+// U1: the fallback's retry is refused too. That is an ordinary failure: the
+// turn's error reply, which reports the retry's error, not the first one's;
+// nothing switches, and the next turn's request holds the record as a system
+// message again.
+func TestLookupRecord_ARefusedFallbackRetrySwitchesNothing(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	k := chatKey(ownerChat)
+	s := &srStub{hold: -1, refuse: map[int]srRefusal{2: refusalOf("the first refusal"), 3: refusalOf("the second refusal")}, streams: [][]string{
+		callsOf("a", viewFramesToolName, frameAt("v1", 1, 1, 1)), answer("A cat."), nil, nil, answer("Again."),
+	}}
+	b, _ := srBot(t, k, s)
+	b.useModel(anthropic.ModelClaudeSonnet5_5)
+	errs := captureErrorsLocked(t)
+	sends := installSends(b.tgBot.(*MockTelegramClient), nil)
+
+	for i, q := range []string{"what is in v1?", "bye"} {
+		b.handleUpdate(context.Background(), nil, directText(57+i, owner, q))
+		waitAllIdle(t, b)
+	}
+	require.Equal(t, 4, s.requests(), "the refused request and one retry")
+	assert.Contains(t, s.body(2), `"role":"system"`)
+	assert.Equal(t, inReplyAfterTurn1+lastUserJSON("bye")+"]", messagesOf(t, s.body(3)), "the retry holds the record in the reply")
+	assert.False(t, b.recordsInReply.Load(), "the retry was refused: nothing switches")
+	assert.Zero(t, switchLogged(errs.String()))
+	assert.Equal(t, 1, fallbackLogged(errs.String()))
+	_, sent := sends.snapshot()
+	require.Len(t, sent, 2)
+	assert.Contains(t, sent[1], "Anthropic API error 400", "the turn's error reply, as for any failed call")
+	assert.Contains(t, sent[1], "the second refusal", "the retry's error is the call's")
+	assert.NotContains(t, sent[1], "the first refusal")
+
+	b.handleUpdate(context.Background(), nil, directText(59, owner, "again"))
+	waitAllIdle(t, b)
+	require.Equal(t, 5, s.requests())
+	assert.Contains(t, s.body(4), systemJSON(shownBefore("v1 0:01.0 (1 frame)")), "not switched: the record is a system message again")
+	_, sent = sends.snapshot()
+	assert.Equal(t, "Again.", sent[2])
+}
+
+// U1: a 400 to a request that holds no system message is no refusal of
+// one, whatever its body says (here the documented wording): no fallback
+// retry, the turn's error reply, nothing switches. On a model on the list
+// whose history holds no record yet, or whose one record the window has
+// left out (the reply first); on a model off the list, its record in its
+// reply.
+func TestLookupRecord_ARefusalWithNoSystemMessageIsNotRetried(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, c := range []struct {
+		name   string
+		model  string
+		window int // memorySize; 0 for the test bot's
+		turns  int // the turn whose first request is refused, from 1
+	}{
+		{"a model on the list, no record yet", anthropic.ModelClaudeSonnet5_5, 0, 1},
+		{"a model on the list, its record left out (the reply first)", anthropic.ModelClaudeSonnet5_5, 1, 2},
+		{"a model off the list, its record in its reply", anthropic.ModelClaudeSonnet5, 0, 2},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			k := chatKey(ownerChat)
+			refused := 2 * (c.turns - 1) // turn 1 makes two requests: a lookup, then the answer
+			s := &srStub{hold: -1, refuse: map[int]srRefusal{refused: systemRoleRefused}, streams: [][]string{
+				callsOf("a", viewFramesToolName, frameAt("v1", 1, 1, 1)), answer("A cat."), nil,
+			}}
+			b, _ := srBot(t, k, s)
+			b.useModel(c.model)
+			if c.window > 0 {
+				b.memorySize = c.window
+			}
+			errs := captureErrorsLocked(t)
+			sends := installSends(b.tgBot.(*MockTelegramClient), nil)
+
+			for i, q := range []string{"what is in v1?", "bye"}[:c.turns] {
+				b.handleUpdate(context.Background(), nil, directText(57+i, owner, q))
+				waitAllIdle(t, b)
+			}
+			require.Equal(t, refused+1, s.requests(), "the refused request alone: no retry")
+			assert.NotContains(t, s.body(refused), `"role":"system"`)
+			assert.False(t, b.recordsInReply.Load())
+			assert.Zero(t, fallbackLogged(errs.String()))
+			_, sent := sends.snapshot()
+			require.NotEmpty(t, sent)
+			assert.Contains(t, sent[len(sent)-1], "Anthropic API error 400", "the turn's error reply")
+		})
+	}
+}
+
+// U1, the blind r3 review's P2: a 400 unrelated to the system role whose
+// body holds the words the round-3 fallback matched no longer matters: the
+// same 400 with and without them does the same. Either way the request
+// held a system message, so it falls back, and the retry, accepted,
+// switches the bot: the outcome decides.
+func TestLookupRecord_BlindP2_APhraseInAnUnrelatedRefusalNoLongerMatters(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	outcome := func(message string) string {
+		k := chatKey(ownerChat)
+		s := &srStub{hold: -1, refuse: map[int]srRefusal{2: refusalOf(message)},
+			streams: [][]string{callsOf("a", viewFramesToolName, frameAt("v1", 1, 1, 1)), answer("A cat."), nil, answer("Bye.")}}
+		b, _ := srBot(t, k, s)
+		b.useModel(anthropic.ModelClaudeSonnet5_5)
+		errs := captureErrorsLocked(t)
+		sends := installSends(b.tgBot.(*MockTelegramClient), nil)
+		for i, q := range []string{"what is in v1?", "bye"} {
+			b.handleUpdate(context.Background(), nil, directText(57+i, owner, q))
+			waitAllIdle(t, b)
+		}
+		_, sent := sends.snapshot()
+		return fmt.Sprintf("requests %d, the retry %s, switched %v, logged %d, sent %q", s.requests(), messagesOf(t, s.body(s.requests()-1)),
+			b.recordsInReply.Load(), switchLogged(errs.String()), sent)
+	}
+	with := outcome("messages.2.content.0.text: echoed: role 'system' is not supported")
+	without := outcome("messages.2.content.0.text: echoed: something else")
+	assert.Equal(t, without, with, "the phrase changes nothing")
+	assert.Equal(t, fmt.Sprintf("requests 4, the retry %s, switched true, logged 1, sent %q", inReplyAfterTurn1+lastUserJSON("bye")+"]",
+		[]string{"A cat.", "Bye."}), with)
+}
+
+// U1, the bound: one fallback retry a call, then nothing more. When every
+// request is refused, the call makes the refused request and its one retry,
+// then fails. When the retry is accepted and the call goes on (a lookup), a
+// later 400 of the call is an ordinary failure: that request holds no
+// system message.
+func TestLookupRecord_OneFallbackRetryACall(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	refused := refusalOf("refused")
+	for _, c := range []struct {
+		name     string
+		refuse   map[int]srRefusal
+		streams  [][]string
+		requests int
+		switched bool
+	}{
+		{"every request refused", map[int]srRefusal{2: refused, 3: refused, 4: refused, 5: refused},
+			[][]string{callsOf("a", viewFramesToolName, frameAt("v1", 1, 1, 1)), answer("A cat."), nil, nil, nil, nil, answer("Later.")}, 4, false},
+		{"the retry accepted, a later request of the call refused", map[int]srRefusal{2: refused, 4: refused, 5: refused},
+			[][]string{callsOf("a", viewFramesToolName, frameAt("v1", 1, 1, 1)), answer("A cat."), nil,
+				callsOf("b", viewFramesToolName, frameAt("v1", 2, 2, 1)), nil, nil, answer("Later.")}, 5, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			k := chatKey(ownerChat)
+			s := &srStub{hold: -1, refuse: c.refuse, streams: c.streams}
+			b, _ := srBot(t, k, s)
+			b.useModel(anthropic.ModelClaudeSonnet5_5)
+			errs := captureErrorsLocked(t)
+			sends := installSends(b.tgBot.(*MockTelegramClient), nil)
+			for i, q := range []string{"what is in v1?", "bye"} {
+				b.handleUpdate(context.Background(), nil, directText(57+i, owner, q))
+				waitAllIdle(t, b)
+			}
+			require.Equal(t, c.requests, s.requests(), "one fallback retry, then nothing more")
+			for i := 3; i < c.requests; i++ {
+				assert.NotContains(t, s.body(i), `"role":"system"`, "request %d", i)
+			}
+			assert.Equal(t, c.switched, b.recordsInReply.Load())
+			assert.Equal(t, 1, fallbackLogged(errs.String()))
+			_, sent := sends.snapshot()
+			require.Len(t, sent, 2)
+			assert.Contains(t, sent[1], "Anthropic API error 400", "the turn's error reply")
+		})
+	}
+}
+
+// U1 beside the self-heal of dead files, whose failure is a 404, not a 400:
+// each has its own branch, whichever comes first, the fallback once a call,
+// the heals within their bound, neither counted against the other. A dead
+// file first: healed in place, then the system message's refusal, whose
+// retry carries the heal too (both forms share the user messages) and is
+// accepted: the bot switches. The refusal first: the retry, every record
+// in its reply, meets the dead file and is healed in turn; the healed
+// request is accepted, but it is the self-heal's retry, not the
+// fallback's, so nothing switches (the next call's own fallback would).
+func TestLookupRecord_TheFallbackBesideTheSelfHeal(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	notFound := srRefusal{status: http.StatusNotFound, body: `{"type":"error","error":{"type":"not_found_error","message":"File not found: file_dead"}}`}
+	for _, c := range []struct {
+		name     string
+		refuse   map[int]srRefusal
+		switched bool
+	}{
+		{"a dead file first", map[int]srRefusal{0: notFound, 1: refusalOf("refused")}, true},
+		{"the refusal first", map[int]srRefusal{0: refusalOf("refused"), 1: notFound}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			k := chatKey(ownerChat)
+			s := &srStub{hold: -1, refuse: c.refuse, streams: [][]string{nil, nil, answer("Seen.")}}
+			b, _ := srBot(t, k, s)
+			b.useModel(anthropic.ModelClaudeSonnet5_5)
+			errs := captureErrorsLocked(t)
+			photo := b.createMessage(k, owner.ID, "owner", "user", "look", true)
+			photo.ImageFileIDs = []string{"file_dead"}
+			reply := b.createMessage(k, 0, "", "assistant", "A cat.", false)
+			reply.LookupNote = recordOf("v1 0:01.0 (1 frame)")
+			messages := b.buildContextMessages([]Message{photo, reply, b.createMessage(k, owner.ID, "owner", "user", "and?", true)})
+
+			got, err := b.getAnthropicResponse(t.Context(), k, messages, false, "owner", "", "", false, "en", 0, replySinks{})
+
+			require.NoError(t, err)
+			assert.Equal(t, "Seen.", got)
+			require.Equal(t, 3, s.requests(), "one heal, one fallback retry")
+			assert.Contains(t, s.body(0), `"role":"system"`, "the call began with the record as a system message")
+			last := s.body(2)
+			assert.NotContains(t, last, "file_dead", "the heal holds in the form sent last")
+			assert.Contains(t, last, imageGoneText)
+			assert.NotContains(t, last, `"role":"system"`)
+			assert.Contains(t, last, jsonString(shownAfter("v1 0:01.0 (1 frame)")), "every record in its reply")
+			assert.Equal(t, c.switched, b.recordsInReply.Load())
+			assert.Equal(t, 1, fallbackLogged(errs.String()))
+			assert.Equal(t, 1, strings.Count(errs.String(), "self-heal: replaced dead file_id file_dead"))
+		})
+	}
+}
+
+// U1 and U2: in a full window on a model on the list, the request starts
+// with a reply whose question the window dropped: its record is left out,
+// the next reply's is a system message. That request refused, its retry
+// shows every record after its reply's text, the one left out included,
+// round 2's form byte for byte.
+func TestLookupRecord_TheFallbackRetryShowsEveryRecord(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	k := chatKey(ownerChat)
+	s := &srStub{hold: -1, refuse: map[int]srRefusal{4: refusalOf("refused")}, streams: [][]string{
+		callsOf("a", viewFramesToolName, frameAt("v1", 1, 1, 1)), answer("A cat."),
+		callsOf("b", viewFramesToolName, frameAt("v1", 2, 2, 1)), answer("A dog."),
+		nil, answer("Bye."),
+	}}
+	b, _ := srBot(t, k, s)
+	b.useModel(anthropic.ModelClaudeSonnet5_5)
+	b.memorySize = 2 // a window of four messages
+	_ = captureErrorsLocked(t)
+	sends := installSends(b.tgBot.(*MockTelegramClient), nil)
+	for i, q := range []string{"what is in v1?", "and at 2 s?", "bye"} {
+		b.handleUpdate(context.Background(), nil, directText(57+i, owner, q))
+		waitAllIdle(t, b)
+	}
+
+	require.Equal(t, 6, s.requests())
+	first, second := "v1 0:01.0 (1 frame)", "v1 0:02.0 (1 frame)"
+	assert.Equal(t, "["+replyJSON("A cat.")+","+userJSON("and at 2 s?")+","+systemJSON(shownBefore(second))+","+replyJSON("A dog.")+","+lastUserJSON("bye")+"]",
+		messagesOf(t, s.body(4)), "the reply first in the window carries no record in any form")
+	assert.NotContains(t, s.body(4), first)
+	assert.Equal(t, "["+replyJSON("A cat.", shownAfter(first))+","+userJSON("and at 2 s?")+","+replyJSON("A dog.", shownAfter(second))+","+lastUserJSON("bye")+"]",
+		messagesOf(t, s.body(5)), "the retry shows every record, the one left out included")
+	assert.True(t, b.recordsInReply.Load())
+	_, sent := sends.snapshot()
+	assert.Equal(t, []string{"A cat.", "A dog.", "Bye."}, sent)
 }
 
 // S2, the list (the docs, read 2026-12-01): exactly these eleven models take
@@ -1165,14 +1504,16 @@ func TestRecordsAsSystem_TheModelList(t *testing.T) { //NOSONAR go:S100 -- under
 	}
 }
 
-// S2, Step 0's cases: where each reply's record goes in a request. Right
-// before the reply, in a system message, when a user message comes right
-// before it (a private chat; a group's several senders; a Business chat,
-// another business's message included, the owner's after the reply); else
-// after the reply's text (the reply first, its question out of the window;
-// after the owner's message; after another reply; a reply with no text).
-// On a model that takes none, every record is after its reply's text, as
-// round 2 showed it. The checker passes every request.
+// S2, Step 0's cases, and round 4's U2: where each reply's record goes in a
+// request. On a model that takes system messages: right before the reply,
+// in a system message, when a user message comes right before it (a private
+// chat; a group's several senders; a Business chat, another business's
+// message included, the owner's after the reply); else nowhere, never in
+// the reply's own voice (the reply first, its question out of the window;
+// after the owner's message; after another reply; a reply with no text,
+// whose message then goes too). On a model that takes none, every record is
+// after its reply's text, as round 2 showed it. The checker passes every
+// request, and no assistant message carries a record on the first.
 func TestBuildContextMessages_TheRecordsPlaceInEveryStep0Case(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _ := setupBotForTest(t, 123)
 	k := chatKey(ownerChat)
@@ -1202,23 +1543,30 @@ func TestBuildContextMessages_TheRecordsPlaceInEveryStep0Case(t *testing.T) { //
 			[]string{userJSON("look"), systemJSON(before), replyJSON("A cat."), replyJSON("OWNER: on its way")},
 			[]string{userJSON("look"), replyJSON("A cat.", after), replyJSON("OWNER: on its way")}},
 		{"Business: the reply right after the owner's message", []Message{user("look"), ownerSide, reply("A cat.", note)},
-			[]string{userJSON("look"), replyJSON("OWNER: on its way"), replyJSON("A cat.", after)},
+			[]string{userJSON("look"), replyJSON("OWNER: on its way"), replyJSON("A cat.")},
 			[]string{userJSON("look"), replyJSON("OWNER: on its way"), replyJSON("A cat.", after)}},
 		{"Business: another business's message before the reply", []Message{peer, reply("A cat.", note)},
 			[]string{userJSON("a peer's words"), systemJSON(before), replyJSON("A cat.")},
 			[]string{userJSON("a peer's words"), replyJSON("A cat.", after)}},
 		{"two replies in a row, each with a record", []Message{user("look"), reply("A cat.", note), reply("And a dog.", recordOf("v2 0:02.0 (1 frame)"))},
-			[]string{userJSON("look"), systemJSON(before), replyJSON("A cat."), replyJSON("And a dog.", shownAfter("v2 0:02.0 (1 frame)"))},
+			[]string{userJSON("look"), systemJSON(before), replyJSON("A cat."), replyJSON("And a dog.")},
 			[]string{userJSON("look"), replyJSON("A cat.", after), replyJSON("And a dog.", shownAfter("v2 0:02.0 (1 frame)"))}},
 		{"the reply first: its user message fell out of the window", []Message{reply("A cat.", note), user("and then?")},
-			[]string{replyJSON("A cat.", after), userJSON("and then?")},
+			[]string{replyJSON("A cat."), userJSON("and then?")},
 			[]string{replyJSON("A cat.", after), userJSON("and then?")}},
+		{"a full window: the reply first, then a question and its reply", []Message{reply("A cat.", note), user("and then?"),
+			reply("A dog.", recordOf("v2 0:02.0 (1 frame)")), user("bye")},
+			[]string{replyJSON("A cat."), userJSON("and then?"), systemJSON(shownBefore("v2 0:02.0 (1 frame)")), replyJSON("A dog."), userJSON("bye")},
+			[]string{replyJSON("A cat.", after), userJSON("and then?"), replyJSON("A dog.", shownAfter("v2 0:02.0 (1 frame)")), userJSON("bye")}},
 		{"a user message with nothing to show between", []Message{user("look"), user(""), reply("A cat.", note)},
 			[]string{userJSON("look"), systemJSON(before), replyJSON("A cat.")},
 			[]string{userJSON("look"), replyJSON("A cat.", after)}},
-		{"a reply with no text", []Message{user("look"), reply(" ", note)},
-			[]string{userJSON("look"), replyJSON(after)},
-			[]string{userJSON("look"), replyJSON(after)}},
+		{"a reply with no text", []Message{user("look"), reply(" ", note), user("and?")},
+			[]string{userJSON("look"), userJSON("and?")},
+			[]string{userJSON("look"), replyJSON(after), userJSON("and?")}},
+		{"a reply with no text, then one with text", []Message{user("look"), reply(" ", note), reply("A dog.", recordOf("v2 0:02.0 (1 frame)"))},
+			[]string{userJSON("look"), replyJSON("A dog.")},
+			[]string{userJSON("look"), replyJSON(after), replyJSON("A dog.", shownAfter("v2 0:02.0 (1 frame)"))}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			asSystem, inReplies := renderedMessages(t, b, c.rows...)
@@ -1229,9 +1577,11 @@ func TestBuildContextMessages_TheRecordsPlaceInEveryStep0Case(t *testing.T) { //
 }
 
 // S2, Step 0 end to end: a Business chat's segments, one row for the reply,
-// shown with its record in a system message right before it; and a reply
-// whose question the window has dropped, first in the next request, shown
-// with its record after its text.
+// shown with its record in a system message right before it; and (round 4's
+// U2) a reply whose question the window has dropped, first in the next
+// request: on a model that takes system messages its record is left out, in
+// any form; on one that takes none it is after its text, as round 2 showed
+// it.
 func TestLookupRecord_TheRecordsPlaceEndToEnd(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	t.Run("a Business chat's segments", func(t *testing.T) {
 		b, stub, _ := recordBot(t, shopChat,
@@ -1255,20 +1605,28 @@ func TestLookupRecord_TheRecordsPlaceEndToEnd(t *testing.T) { //NOSONAR go:S100 
 		assert.Equal(t, []string{textBlock(shownBefore("v1 0:02.0 (1 frame)"))}, []string{string(req.Messages[1].Content[0])})
 		assert.Equal(t, [][]string{{textBlock("Let me look.\n\nA cat.")}}, assistantBlocks(t, stub, 2), "the one row's text alone")
 	})
-	t.Run("the reply first: its question fell out of the window", func(t *testing.T) {
-		k := chatKey(ownerChat)
-		b, stub, _ := recordBot(t, k, callsOf("a", viewFramesToolName, frameAt("v1", 1, 1, 1)), answer("A cat."), answer("Bye."))
-		b.useModel(anthropic.ModelClaudeSonnet5_5)
-		b.memorySize = 1 // a window of two messages
-		b.handleUpdate(context.Background(), nil, directText(57, owner, "what is in v1?"))
-		waitAllIdle(t, b)
-		b.handleUpdate(context.Background(), nil, directText(58, owner, "bye"))
-		waitAllIdle(t, b)
+	for model, want := range map[string]string{
+		anthropic.ModelClaudeSonnet5_5: "[" + replyJSON("A cat.") + "," + lastUserJSON("bye") + "]",
+		anthropic.ModelClaudeSonnet5:   "[" + replyJSON("A cat.", shownAfter("v1 0:01.0 (1 frame)")) + "," + lastUserJSON("bye") + "]",
+	} {
+		t.Run("the reply first: its question fell out of the window, on "+model, func(t *testing.T) {
+			k := chatKey(ownerChat)
+			b, stub, _ := recordBot(t, k, callsOf("a", viewFramesToolName, frameAt("v1", 1, 1, 1)), answer("A cat."), answer("Bye."))
+			b.useModel(model)
+			b.memorySize = 1 // a window of two messages
+			b.handleUpdate(context.Background(), nil, directText(57, owner, "what is in v1?"))
+			waitAllIdle(t, b)
+			b.handleUpdate(context.Background(), nil, directText(58, owner, "bye"))
+			waitAllIdle(t, b)
 
-		require.Len(t, stub.requestBetas(), 3)
-		assert.Equal(t, "["+replyJSON("A cat.", shownAfter("v1 0:01.0 (1 frame)"))+","+lastUserJSON("bye")+"]", messagesOf(t, string(stub.body(t, 2))),
-			"a system message can't come first: the record goes after the reply's text")
-	})
+			require.Len(t, stub.requestBetas(), 3)
+			body := string(stub.body(t, 2))
+			assert.Equal(t, want, messagesOf(t, body), "a system message can't come first")
+			if model == anthropic.ModelClaudeSonnet5_5 {
+				assert.NotContains(t, body, "0:01.0 (1 frame)", "left out, in any form")
+			}
+		})
+	}
 }
 
 // S2, caching: no cache breakpoint ever lands on a system message. The
@@ -1298,7 +1656,11 @@ func TestMarkTrailingCacheBreakpoint_NeverOnASystemMessage(t *testing.T) { //NOS
 // The 12:43 production turn (progress.md: a lookup of v3, 8 frames,
 // 0:08.0–0:14.1): its reply's row would hold the entry alone, and the next
 // request shows it, on claude-sonnet-5-5, in a system message right before
-// the reply, and on a model that takes none, after the reply's text.
+// the reply, and on a model that takes none, after the reply's text. And
+// (round 4's U2) once the window is full, the 12:43 reply first in it, its
+// question gone: on claude-sonnet-5-5 its record is left out, the 12:58
+// reply's (a v4 lookup, its frame here a stand-in) in a system message; on
+// a model that takes none, both after their replies' text.
 func TestLookupRecord_The1243TurnsRecord(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _ := setupBotForTest(t, 123)
 	k := chatKey(ownerChat)
@@ -1306,27 +1668,42 @@ func TestLookupRecord_The1243TurnsRecord(t *testing.T) { //NOSONAR go:S100 -- un
 	budget.saw(fmt.Sprintf(lookupRecordSheet, "v3", lookupTime(8), lookupTime(14.125), 8))
 	stored := budget.record(1)
 	assert.Equal(t, "v3 0:08.0–0:14.1 (8 frames)", stored)
-	reply := b.createMessage(k, 0, "", "assistant", "The reply of 12:43.", false)
-	reply.LookupNote = stored
-	params := b.buildContextMessages([]Message{b.createMessage(k, owner.ID, "owner", "user", "The question of 12:43.", true), reply,
-		b.createMessage(k, owner.ID, "owner", "user", "The question of 12:58.", true)})
-	for model, want := range map[string]string{
-		"claude-sonnet-5-5": `[{"content":[{"text":"The question of 12:43.","type":"text"}],"role":"user"},` +
+	question := func(at string) Message {
+		return b.createMessage(k, owner.ID, "owner", "user", "The question of "+at+".", true)
+	}
+	reply := func(at, record string) Message {
+		m := b.createMessage(k, 0, "", "assistant", "The reply of "+at+".", false)
+		m.LookupNote = record
+		return m
+	}
+	next := []Message{question("12:43"), reply("12:43", stored), question("12:58")}
+	full := []Message{reply("12:43", stored), question("12:58"), reply("12:58", "v4 0:05.0 (1 frame)"), question("13:05")}
+	for _, c := range []struct {
+		model string
+		rows  []Message
+		want  string
+	}{
+		{"claude-sonnet-5-5", next, `[{"content":[{"text":"The question of 12:43.","type":"text"}],"role":"user"},` +
 			`{"content":[{"text":"Frames you looked at while writing the reply that follows (not kept): v3 0:08.0–0:14.1 (8 frames)","type":"text"}],"role":"system"},` +
 			`{"content":[{"text":"The reply of 12:43.","type":"text"}],"role":"assistant"},` +
-			`{"content":[{"text":"The question of 12:58.","cache_control":{"type":"ephemeral"},"type":"text"}],"role":"user"}]`,
-		"claude-sonnet-5": `[{"content":[{"text":"The question of 12:43.","type":"text"}],"role":"user"},` +
+			`{"content":[{"text":"The question of 12:58.","cache_control":{"type":"ephemeral"},"type":"text"}],"role":"user"}]`},
+		{"claude-sonnet-5", next, `[{"content":[{"text":"The question of 12:43.","type":"text"}],"role":"user"},` +
 			`{"content":[{"text":"The reply of 12:43.","type":"text"},{"text":"[frames you looked at this turn, not kept: v3 0:08.0–0:14.1 (8 frames)]","type":"text"}],"role":"assistant"},` +
-			`{"content":[{"text":"The question of 12:58.","cache_control":{"type":"ephemeral"},"type":"text"}],"role":"user"}]`,
+			`{"content":[{"text":"The question of 12:58.","cache_control":{"type":"ephemeral"},"type":"text"}],"role":"user"}]`},
+		{"claude-sonnet-5-5", full, `[{"content":[{"text":"The reply of 12:43.","type":"text"}],"role":"assistant"},` +
+			`{"content":[{"text":"The question of 12:58.","type":"text"}],"role":"user"},` +
+			`{"content":[{"text":"Frames you looked at while writing the reply that follows (not kept): v4 0:05.0 (1 frame)","type":"text"}],"role":"system"},` +
+			`{"content":[{"text":"The reply of 12:58.","type":"text"}],"role":"assistant"},` +
+			`{"content":[{"text":"The question of 13:05.","cache_control":{"type":"ephemeral"},"type":"text"}],"role":"user"}]`},
+		{"claude-sonnet-5", full, `[{"content":[{"text":"The reply of 12:43.","type":"text"},{"text":"[frames you looked at this turn, not kept: v3 0:08.0–0:14.1 (8 frames)]","type":"text"}],"role":"assistant"},` +
+			`{"content":[{"text":"The question of 12:58.","type":"text"}],"role":"user"},` +
+			`{"content":[{"text":"The reply of 12:58.","type":"text"},{"text":"[frames you looked at this turn, not kept: v4 0:05.0 (1 frame)]","type":"text"}],"role":"assistant"},` +
+			`{"content":[{"text":"The question of 13:05.","cache_control":{"type":"ephemeral"},"type":"text"}],"role":"user"}]`},
 	} {
-		sent := params
-		if !b.recordsAsSystem(model) {
-			sent = recordsInReplies(params)
-		}
-		raw, err := json.Marshal(sent)
+		raw, err := json.Marshal(b.placeRecords(c.model, b.buildContextMessages(c.rows)))
 		require.NoError(t, err)
-		assert.Equal(t, want, string(raw), model)
-		t.Logf("%s: %s", model, raw)
+		assert.Equal(t, c.want, string(raw), c.model)
+		t.Logf("%s, %d rows: %s", c.model, len(c.rows), raw)
 	}
 }
 
@@ -1400,6 +1777,62 @@ func TestLookupRecord_AStreamThatFailsAfterItBeganKeepsTheRecord(t *testing.T) {
 	rows := replyRowsOf(t, b, k)
 	require.Len(t, rows, 1)
 	assert.Equal(t, recordOf("v1 0:01.0 (1 frame)"), rows[0].LookupNote, "its stream began: the request was accepted")
+}
+
+// The scoped round-3 review's P5 (round 4's U3; it kills sR3c, a cancel
+// before message_start counted): the S1 boundary from the other side. The
+// request that carries a lookup's frame gets its response's headers and
+// then nothing (no message_start) before the user taps Stop: the API had
+// not begun the stream, so the lookup does not count, and the stopped
+// turn's partial carries no record. And the control: the same with
+// message_start delivered first counts.
+func TestLookupRecord_ScopedP5_AStopBeforeMessageStartLeavesNoRecord(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, c := range []struct {
+		name  string
+		split int
+		want  string
+	}{
+		{"no message_start yet", 0, ""},
+		{"message_start delivered", 1, recordOf("v1 0:01.0 (1 frame)")},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			k := chatKey(ownerChat)
+			s := &srStub{
+				streams: [][]string{
+					evStream(evTextBlock(0, "Let me look."), evToolUseBlock(1, "toolu_a1", viewFramesToolName, frameAt("v1", 1, 1, 1)), evMessageEnd("tool_use")),
+					answer("never"),
+				},
+				hold:  1,
+				split: c.split,
+			}
+			b, _ := srBot(t, k, s)
+			b.config.StreamDrafts = true
+			_ = captureErrors(t)
+			sends := installSends(b.tgBot.(*MockTelegramClient), nil)
+			ran := make(chan struct{})
+			go func() { // in tests the turn runs inside handleUpdate
+				defer close(ran)
+				b.handleUpdate(context.Background(), nil, directText(57, owner, "what is in v1?"))
+			}()
+			await(t, s.holding, "the held request")
+			time.Sleep(400 * time.Millisecond) // the bot reads what was flushed
+			b.turnsMu.Lock()
+			turn := b.turns[k]
+			b.turnsMu.Unlock()
+			require.NotNil(t, turn)
+			require.True(t, b.stopTurn(k, int(turn.seq)))
+			await(t, ran, "the stopped turn")
+			waitAllIdle(t, b)
+
+			require.Equal(t, 2, s.requests())
+			assert.Contains(t, s.body(1), "frame at 0:01.0", "the held request carried the frame")
+			_, sent := sends.snapshot()
+			assert.Equal(t, []string{"Let me look."}, sent, "the partial goes out")
+			rows := liveReplies(t, b, k)
+			require.Len(t, rows, 1, "the stopped turn files its partial")
+			assert.Equal(t, c.want, rows[0].LookupNote)
+		})
+	}
 }
 
 // SR1 (the scoped review's, sM1): the user taps Stop while the model streams
