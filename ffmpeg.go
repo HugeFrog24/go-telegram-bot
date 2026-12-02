@@ -936,14 +936,69 @@ func lookupTool(name string) (string, error) {
 // The gate's one version check (Ruling 12 item 6).
 const (
 	versionTimeout = 5 * time.Second
-	minFFmpegMajor = 8   // older releases lack fixes the security decisions rely on
 	maxVersionLine = 200 // bytes of the version line kept for the log
 )
 
-// ffmpegVersionLine reads the major version from the first line of
-// `ffmpeg -version`, such as "ffmpeg version 8.1.3 Copyright …" or
-// "ffmpeg version n7.1 …". Git builds ("N-118000-g…") have none.
-var ffmpegVersionLine = regexp.MustCompile(`^ffmpeg version n?(\d{1,4})\.`)
+// ffmpegVersionLine reads a release's version from the first line of
+// `ffmpeg -version`: "ffmpeg version 8.1.3 Copyright …", or "ffmpeg version
+// n7.1 …" from a build of a release's tag; the version alone, followed by a
+// space or nothing. Any other line names no release the gate knows: a git
+// build ("N-118000-g…", "git-…"), or a version with a suffix of its
+// builder's, as a distribution's ("6.1.1-3ubuntu5", whose package may carry
+// fixes its number does not show) or another's
+// ("9.0.2-essentials_build-www.gyan.dev").
+var ffmpegVersionLine = regexp.MustCompile(`^ffmpeg version (n?(\d{1,4})\.(\d{1,4})(?:\.(\d{1,4}))?)(?: |$)`)
+
+// ffmpegRelease is the release a version line names (ffmpegVersion): its
+// version as the line prints it, and its numbers, a missing patch number
+// read as 0.
+type ffmpegRelease struct {
+	version             string
+	major, minor, patch int
+}
+
+// ffmpegVersion is the release a toolVersion line names, when it names one
+// (ffmpegVersionLine).
+func ffmpegVersion(line string) (ffmpegRelease, bool) {
+	m := ffmpegVersionLine.FindStringSubmatch(line)
+	if m == nil {
+		return ffmpegRelease{}, false
+	}
+	r := ffmpegRelease{version: m[1]}
+	var err error
+	for i, n := range []*int{&r.major, &r.minor, &r.patch} {
+		if m[i+2] == "" {
+			continue // no patch number
+		}
+		if *n, err = strconv.Atoi(m[i+2]); err != nil {
+			return ffmpegRelease{}, false
+		}
+	}
+	return r, true
+}
+
+// ffmpegFloorCVE is the vulnerability the gate's floor is for: a heap
+// overflow in av_bprint_finalize, generic code rather than one codec's,
+// which FFmpeg's security page lists as fixed in 8.0.3, 8.1.2 and 9.0, and
+// in no release before 8.0 (blind Task 6's CVE note, Task 8).
+const ffmpegFloorCVE = "CVE-2026-30999"
+
+// belowFFmpegFloor reports whether release r lacks ffmpegFloorCVE's fix:
+// any release before 8.0.3, and 8.1.0 and 8.1.1. From 8.2 on every release
+// has it. The floor takes in what minFFmpegMajor was (a release before 8
+// only warned): every release before 8 is below it, so it turns video off
+// as an 8.0.2 does.
+func belowFFmpegFloor(r ffmpegRelease) bool {
+	switch {
+	case r.major != 8:
+		return r.major < 8
+	case r.minor == 0:
+		return r.patch < 3
+	case r.minor == 1:
+		return r.patch < 2
+	}
+	return false
+}
 
 // toolVersion runs `ffmpeg -hide_banner -version` once through runTool,
 // within versionTimeout and in a fresh directory holding one empty file (the
@@ -970,16 +1025,6 @@ func toolVersion(ctx context.Context) (string, error) {
 		return "", errors.New("ffmpeg -version printed nothing")
 	}
 	return line[:min(len(line), maxVersionLine)], nil
-}
-
-// ffmpegMajor is the major version in a toolVersion line, when it has one.
-func ffmpegMajor(line string) (int, bool) {
-	m := ffmpegVersionLine.FindStringSubmatch(line)
-	if m == nil {
-		return 0, false
-	}
-	major, err := strconv.Atoi(m[1])
-	return major, err == nil
 }
 
 // toolSlots bounds concurrent ffprobe/ffmpeg processes across the whole bot

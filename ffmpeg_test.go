@@ -1224,26 +1224,50 @@ echo $!`)
 		"the sleeping child %s died with the tool's process group", child)
 }
 
-func TestFFmpegMajor(t *testing.T) {
-	for line, want := range map[string]int{
-		"ffmpeg version 9.0.2-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers": 9,
-		"ffmpeg version 8.1.3 Copyright (c) 2000-2026 the FFmpeg developers":                               8,
-		"ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023 the FFmpeg developers":                      6,
-		"ffmpeg version n7.1 Copyright (c) 2000-2024 the FFmpeg developers":                                7,
-		"ffmpeg version 10.0 Copyright": 10,
-		// Unreadable: a git build, another tool, nothing, a number out of range.
-		"ffmpeg version N-118000-gabcdef0123 Copyright (c) 2000-2026": -1,
-		"ffmpeg version git-2026-11-01-abcdef":                        -1,
-		"ffprobe version 8.1.3 Copyright":                             -1,
-		"":                                                            -1,
-		"ffmpeg version 99999999999999999999.0":                       -1,
-		" ffmpeg version 8.1.3":                                       -1,
+// A release's version line is read as its numbers; anything else names no
+// release (Task 8's ruling: a git build, or a builder's suffix, only warns).
+func TestFFmpegVersion(t *testing.T) {
+	for line, want := range map[string]*ffmpegRelease{
+		"ffmpeg version 8.1.3 Copyright (c) 2000-2026 the FFmpeg developers": {"8.1.3", 8, 1, 3},
+		"ffmpeg version n7.1 Copyright (c) 2000-2024 the FFmpeg developers":  {"n7.1", 7, 1, 0},
+		"ffmpeg version 10.0 Copyright":                                      {"10.0", 10, 0, 0},
+		"ffmpeg version 8.0.2":                                               {"8.0.2", 8, 0, 2},
+		"ffmpeg version 8.1.12 Copyright":                                    {"8.1.12", 8, 1, 12},
+		// Unreadable: a builder's suffix, a git build, another tool, nothing,
+		// a number out of range, a version cut short or run on.
+		"ffmpeg version 9.0.2-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers": nil,
+		"ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023 the FFmpeg developers":                      nil,
+		"ffmpeg version 8.0.2-1~deb13u1 Copyright":                                                         nil,
+		"ffmpeg version N-118000-gabcdef0123 Copyright (c) 2000-2026":                                      nil,
+		"ffmpeg version git-2026-11-01-abcdef":                                                             nil,
+		"ffprobe version 8.1.3 Copyright":                                                                  nil,
+		"":                                                                                                 nil,
+		"ffmpeg version 99999999999999999999.0":                                                            nil,
+		" ffmpeg version 8.1.3":                                                                            nil,
+		"ffmpeg version 8 Copyright":                                                                       nil,
+		"ffmpeg version 8.1.3.4 Copyright":                                                                 nil,
+		"ffmpeg version 8.1.3+git Copyright":                                                               nil,
 	} {
-		major, ok := ffmpegMajor(line)
-		assert.Equal(t, want >= 0, ok, "%q", line)
-		if ok {
-			assert.Equal(t, want, major, "%q", line)
+		got, ok := ffmpegVersion(line)
+		assert.Equal(t, want != nil, ok, "%q", line)
+		if want != nil {
+			assert.Equal(t, *want, got, "%q", line)
 		}
+	}
+}
+
+// The floor for CVE-2026-30999: 8.0.3 of 8.0, 8.1.2 of 8.1, every release
+// from 8.2 on; every one before 8 is below it (minFFmpegMajor's old rule,
+// taken in).
+func TestBelowFFmpegFloor(t *testing.T) {
+	for version, below := range map[string]bool{
+		"6.1.1": true, "7.1.3": true, "7.99.99": true, "8.0": true, "8.0.2": true, "8.0.3": false, "8.0.10": false,
+		"8.1": true, "8.1.1": true, "8.1.2": false, "8.1.3": false, "8.2": false, "8.2.0": false, "8.10": false,
+		"9.0": false, "9.0.2": false, "10.0": false,
+	} {
+		r, ok := ffmpegVersion("ffmpeg version " + version + " Copyright")
+		require.True(t, ok, version)
+		assert.Equal(t, below, belowFFmpegFloor(r), version)
 	}
 }
 
@@ -1254,8 +1278,12 @@ func TestToolVersion(t *testing.T) {
 	t.Log(line)
 	assert.True(t, strings.HasPrefix(line, "ffmpeg version "), line)
 	assert.NotContains(t, line, "\n")
-	_, ok := ffmpegMajor(line)
-	assert.True(t, ok, "the local builds have release version numbers")
+	// The local builds name releases: plain (Alpine's 8.1.3), or with their
+	// builder's suffix (Ubuntu's 6.1.1-3ubuntu5, gyan.dev's 9.0.2-essentials_build-…),
+	// which the gate does not read.
+	version := strings.Fields(line)[2]
+	_, ok := ffmpegVersion(line)
+	assert.Equal(t, !strings.ContainsAny(version, "-+~"), ok, "%q", line)
 
 	t.Run("first line only, bounded", func(t *testing.T) {
 		fakeTool(t, "ffmpeg", `printf 'ffmpeg version 8.1.3 %0300d\nsecond line\n' 0`)

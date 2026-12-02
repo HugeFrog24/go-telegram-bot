@@ -8,7 +8,10 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -415,12 +418,15 @@ func TestNewBot_VideoGate(t *testing.T) { //NOSONAR go:S100 -- underscore separa
 		unsandboxedGrants.Add(-1)
 	})
 
-	// The version check never turns video off; it only warns (Ruling 12 item 6).
+	// A version the gate cannot read, or cannot get, only warns (Ruling 12
+	// item 6); a release at the floor or above logs its line alone. The
+	// real version run, through stand-in tools; TestNewBot_VideoGateFFmpegFloor
+	// has the floor's every edge.
 	for _, tc := range []struct{ name, ffmpeg, logs, warns string }{
-		{"ffmpeg older than 8", "echo 'ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023 the FFmpeg developers'",
-			`[video_gate_bot] video: "ffmpeg version 6.1.1-3ubuntu5`, "[video_gate_bot] Warning: video: ffmpeg below version 8"},
+		{"a distribution's version", "echo 'ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023 the FFmpeg developers'",
+			`[video_gate_bot] video: "ffmpeg version 6.1.1-3ubuntu5`, "[video_gate_bot] Warning: video: ffmpeg of a version the bot cannot read"},
 		{"a git build", "echo 'ffmpeg version N-118000-gabcdef0123 Copyright'",
-			`[video_gate_bot] video: "ffmpeg version N-118000`, "[video_gate_bot] Warning: video: ffmpeg below version 8 or of unknown version"},
+			`[video_gate_bot] video: "ffmpeg version N-118000`, "[video_gate_bot] Warning: video: ffmpeg of a version the bot cannot read"},
 		{"-version fails", "exit 1", "", "[video_gate_bot] Warning: video: could not read the ffmpeg version"},
 		{"ffmpeg 8", "echo 'ffmpeg version 8.1.3 Copyright (c) 2000-2026 the FFmpeg developers'",
 			`[video_gate_bot] video: "ffmpeg version 8.1.3`, ""},
@@ -436,7 +442,7 @@ func TestNewBot_VideoGate(t *testing.T) { //NOSONAR go:S100 -- underscore separa
 				})
 			reset()
 			b := videoGateBot(t, db, &VideoConfig{})
-			assert.True(t, b.videoOn(), "never fatal")
+			assert.True(t, b.videoOn(), "not fatal")
 			assert.Contains(t, logged.String(), "[video_gate_bot] video: ffmpeg sandbox on (Landlock ABI 7, seccomp filter)")
 			assert.Contains(t, logged.String(), tc.logs)
 			if tc.warns == "" {
@@ -511,6 +517,131 @@ func TestNewBot_VideoGate(t *testing.T) { //NOSONAR go:S100 -- underscore separa
 		assert.Nil(t, b.video)
 		assert.Contains(t, logged.String(), "[video_gate_bot] video: ffmpeg/ffprobe not found on PATH; video watching is off")
 	})
+}
+
+// stubVersion stands in for the gate's version run for one test, and counts
+// its runs.
+func stubVersion(t *testing.T, line string, err error) *atomic.Int32 {
+	t.Helper()
+	prev := gateVersion
+	t.Cleanup(func() { gateVersion = prev })
+	var runs atomic.Int32
+	gateVersion = func(context.Context) (string, error) {
+		runs.Add(1)
+		return line, err
+	}
+	return &runs
+}
+
+// The gate's ffmpeg floor (Task 8): a release it reads below the floor for
+// CVE-2026-30999 turns video off, with one line naming the version and the
+// CVE, as a missing ffmpeg does; a version it cannot read, or a version run
+// that fails, only warns; a missing ffprobe is off before any of it.
+func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	var logged, warned bytes.Buffer
+	prev, prevErr := InfoLogger, ErrorLogger
+	InfoLogger, ErrorLogger = log.New(&logged, "", 0), log.New(&warned, "", 0)
+	t.Cleanup(func() { InfoLogger, ErrorLogger = prev, prevErr })
+	const unread = "[video_gate_bot] Warning: video: ffmpeg of a version the bot cannot read; it may lack security fixes for untrusted media, " +
+		"the fix for CVE-2026-30999 among them (in 8.0.3 or later of 8.0, 8.1.2 or later of 8.1, or 8.2 or later)"
+	for _, tc := range []struct {
+		name, line string
+		err        error
+		on         bool
+		warns      string
+	}{
+		{"8.0.2: off", "ffmpeg version 8.0.2 Copyright (c) 2000-2026 the FFmpeg developers", nil, false, ""},
+		{"8.0.3: on", "ffmpeg version 8.0.3 Copyright (c) 2000-2026 the FFmpeg developers", nil, true, ""},
+		{"8.1.1: off", "ffmpeg version 8.1.1 Copyright (c) 2000-2026 the FFmpeg developers", nil, false, ""},
+		{"8.1.2: on", "ffmpeg version 8.1.2 Copyright (c) 2000-2026 the FFmpeg developers", nil, true, ""},
+		{"8.1, no patch number: off", "ffmpeg version 8.1 Copyright", nil, false, ""},
+		{"8.2: on", "ffmpeg version 8.2 Copyright (c) 2000-2026 the FFmpeg developers", nil, true, ""},
+		{"9.0.2: on", "ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers", nil, true, ""},
+		{"9.1: on", "ffmpeg version 9.1 Copyright", nil, true, ""},
+		{"a tag build of 8.1.1: off", "ffmpeg version n8.1.1 Copyright", nil, false, ""},
+		{"7.1.3, before 8: off", "ffmpeg version 7.1.3 Copyright (c) 2000-2025 the FFmpeg developers", nil, false, ""},
+		{"a distribution's 8.0.2: on, warned", "ffmpeg version 8.0.2-1ubuntu1 Copyright (c) 2000-2026 the FFmpeg developers", nil, true, unread},
+		{"a git build: on, warned", "ffmpeg version N-118000-gabcdef0123 Copyright (c) 2000-2026", nil, true, unread},
+		{"the version run fails: on, warned", "", errors.New("simulated: exit status 1"), true,
+			"[video_gate_bot] Warning: video: could not read the ffmpeg version: simulated: exit status 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			onPath(t)
+			stubGate(t, func() (int, error) { return 7, nil }, reporting(sandboxReport{ABI: 7, Seccomp: true, TaskCap: true}))
+			runs := stubVersion(t, tc.line, tc.err)
+			logged.Reset()
+			warned.Reset()
+			b := videoGateBot(t, setupTestDB(t), &VideoConfig{})
+			assert.Equal(t, int32(1), runs.Load(), "one version run")
+			assert.Equal(t, tc.on, b.videoOn())
+			if tc.warns == "" {
+				assert.Empty(t, warned.String())
+			} else {
+				assert.Contains(t, warned.String(), tc.warns)
+			}
+			if tc.on {
+				require.NotNil(t, b.video)
+				assertSandboxLines(t, logged.String(), "[video_gate_bot] video: ffmpeg sandbox on (Landlock ABI 7, seccomp filter")
+				if tc.err == nil {
+					assert.Contains(t, logged.String(), fmt.Sprintf("[video_gate_bot] video: %q\n", tc.line), "the version line")
+				}
+				assert.NotContains(t, logged.String(), "video watching is off")
+				return
+			}
+			assert.Nil(t, b.video)
+			version := strings.Fields(tc.line)[2]
+			assert.Equal(t, []string{"[video_gate_bot] video: ffmpeg " + version + " lacks the fix for CVE-2026-30999 " +
+				"(8.0.3 or later of 8.0, 8.1.2 or later of 8.1, or 8.2 or later has it); video watching is off"}, videoLines(logged.String()),
+				"one line, naming the version and the CVE, and nothing of the sandbox's")
+		})
+	}
+
+	// Under the opt-out, a gate the floor turns off takes back its grant, and
+	// never warns that ffmpeg runs without a sandbox.
+	t.Run("below the floor under allow_unsandboxed: off, no grant kept", func(t *testing.T) {
+		onPath(t)
+		stubGate(t, func() (int, error) { return 0, errors.New("simulated: no Landlock") }, reporting(sandboxReport{Seccomp: true, TaskCap: true}))
+		stubVersion(t, "ffmpeg version 8.0.1 Copyright", nil)
+		before := unsandboxedGrants.Load()
+		logged.Reset()
+		warned.Reset()
+		b := videoGateBot(t, setupTestDB(t), &VideoConfig{AllowUnsandboxed: true})
+		assert.False(t, b.videoOn())
+		assert.Equal(t, before, unsandboxedGrants.Load(), "the grant goes with the gate")
+		assert.Contains(t, logged.String(), "[video_gate_bot] video: ffmpeg 8.0.1 lacks the fix for CVE-2026-30999")
+		assert.Empty(t, warned.String())
+	})
+
+	// ffmpeg alone on PATH: off for the missing ffprobe, before the version
+	// is ever asked.
+	t.Run("ffprobe missing: off, no version run", func(t *testing.T) {
+		dir := t.TempDir()
+		name := "ffmpeg"
+		if runtime.GOOS == "windows" {
+			name += ".exe"
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\nexit 0\n"), 0o700)) // #nosec G306 -- an executable stand-in
+		t.Setenv("PATH", dir)
+		runs := stubVersion(t, "ffmpeg version 8.1.3 Copyright", nil)
+		logged.Reset()
+		warned.Reset()
+		b := videoGateBot(t, setupTestDB(t), &VideoConfig{})
+		assert.False(t, b.videoOn())
+		assert.Nil(t, b.video)
+		assert.Equal(t, []string{"[video_gate_bot] video: ffmpeg/ffprobe not found on PATH; video watching is off"}, videoLines(logged.String()))
+		assert.Zero(t, runs.Load())
+	})
+}
+
+// videoLines are the lines of a test's log that the video gate wrote.
+func videoLines(logged string) []string {
+	var lines []string
+	for line := range strings.SplitSeq(logged, "\n") {
+		if strings.Contains(line, "] video: ") {
+			lines = append(lines, line)
+		}
+	}
+	return lines
 }
 
 // Ruling 15: Landlock counts as a sandbox from ABI 3, the first that can deny

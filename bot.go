@@ -397,11 +397,13 @@ func (b *Bot) videoOn() bool {
 	return b.video != nil
 }
 
-// The gate's Landlock probe and self-test; variables so tests can stand in
-// for a host without Landlock or for tools that cannot pass a real self-test.
+// The gate's Landlock probe, self-test and version run; variables so tests
+// can stand in for a host without Landlock, for tools that cannot pass a
+// real self-test, or for another ffmpeg release.
 var (
 	gateSandbox  = sandboxAvailable
 	gateSelfTest = toolSelfTest
+	gateVersion  = toolVersion
 )
 
 // resolveVideo returns the defaulted video block when the feature can run:
@@ -410,8 +412,9 @@ var (
 // the bot's own directories, the video jobs of install (the database's
 // install marker) can make their directories where the sandbox lets the
 // tools read them (videoJobsReady), the Landlock sandbox is there (or
-// video.allow_unsandboxed accepts its absence, with a loud warning), and the
-// self-test passes through the production runner. Otherwise it returns nil,
+// video.allow_unsandboxed accepts its absence, with a loud warning), the
+// self-test passes through the production runner, and ffmpeg is no release
+// below the floor (checkToolVersion). Otherwise it returns nil,
 // logging why when the block asked for the feature: one line, naming the
 // cause (paths are configuration, not content).
 func resolveVideo(config *BotConfig, install string) *VideoConfig {
@@ -456,12 +459,19 @@ func resolveVideo(config *BotConfig, install string) *VideoConfig {
 		}
 		report, err = gateSelfTest(context.Background(), config.Video.FontFile, false)
 	}
-	if err != nil {
+	// A gate that turns video off after its grant takes the grant back.
+	off := func() *VideoConfig {
 		if granted {
 			unsandboxedGrants.Add(-1) // this bot's video is off: its grant goes too
 		}
-		InfoLogger.Printf("[%s] video: the ffmpeg self-test failed: %v, stderr %q; video watching is off", config.ID, err, toolStderr(err))
 		return nil
+	}
+	if err != nil {
+		InfoLogger.Printf("[%s] video: the ffmpeg self-test failed: %v, stderr %q; video watching is off", config.ID, err, toolStderr(err))
+		return off()
+	}
+	if !checkToolVersion(config.ID) {
+		return off()
 	}
 	if noSandbox != nil {
 		// From the self-test's report, so every missing layer is named, not
@@ -470,7 +480,6 @@ func resolveVideo(config *BotConfig, install string) *VideoConfig {
 			"a video that exploits ffmpeg could, %s", config.ID, noSandbox, unsandboxedHarm(sandboxHelper, report))
 	}
 	logSandbox(config.ID, noSandbox == nil, report)
-	logToolVersion(config.ID)
 	logVideoJobs()
 	video := config.Video.withDefaults()
 	return &video
@@ -535,20 +544,31 @@ func logSandbox(botID string, sandboxed bool, report sandboxReport) {
 	}
 }
 
-// logToolVersion logs the ffmpeg version line when the gate turns video on,
-// and warns when the version is below minFFmpegMajor or cannot be read. It is
-// never fatal (Ruling 12 item 6).
-func logToolVersion(botID string) {
-	line, err := toolVersion(context.Background())
+// checkToolVersion runs the gate's version check (Ruling 12 item 6) once
+// the self-test passed, and reports whether video may stay on. A release
+// below the floor (ffmpegVersion, belowFFmpegFloor) turns it off, with one
+// line naming the version and the CVE, as a missing ffmpeg does (Task 8).
+// Otherwise it logs the version line; a line that names no release the
+// gate knows (a git build, a distribution's own version), or a run that
+// fails, only warns: the floor judges releases alone.
+func checkToolVersion(botID string) bool {
+	line, err := gateVersion(context.Background())
 	if err != nil {
 		ErrorLogger.Printf("[%s] Warning: video: could not read the ffmpeg version: %v", botID, err)
-		return
+		return true
+	}
+	release, known := ffmpegVersion(line)
+	if known && belowFFmpegFloor(release) {
+		InfoLogger.Printf("[%s] video: ffmpeg %s lacks the fix for %s (8.0.3 or later of 8.0, 8.1.2 or later of 8.1, or 8.2 or later has it); "+
+			"video watching is off", botID, release.version, ffmpegFloorCVE)
+		return false
 	}
 	InfoLogger.Printf("[%s] video: %q", botID, line)
-	if major, ok := ffmpegMajor(line); !ok || major < minFFmpegMajor {
-		ErrorLogger.Printf("[%s] Warning: video: ffmpeg below version %d or of unknown version; it may lack security fixes for untrusted media",
-			botID, minFFmpegMajor)
+	if !known {
+		ErrorLogger.Printf("[%s] Warning: video: ffmpeg of a version the bot cannot read; it may lack security fixes for untrusted media, "+
+			"the fix for %s among them (in 8.0.3 or later of 8.0, 8.1.2 or later of 8.1, or 8.2 or later)", botID, ffmpegFloorCVE)
 	}
+	return true
 }
 
 // videoJobsLogged makes logVideoJobs log once in the process.
