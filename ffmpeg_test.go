@@ -1237,10 +1237,11 @@ func TestToolVersion(t *testing.T) {
 		r := judgeToolVersion(tool, out)
 		t.Logf("%s: %q, verdict %d %s, key %q", tool, r.line, r.verdict, r.why, r.acceptKey())
 		assert.True(t, strings.HasPrefix(r.line, tool+" version "), r.line)
-		if r.verdict == versionUnread {
+		if r.verdict == versionUnread || len(r.libs) > 0 {
 			// A master build, a pre-release, or libraries other than the
-			// build's, on this host (scoped r2 F6): the gate cannot judge it,
-			// and the test says so rather than failing.
+			// build's, on this host (scoped r2 F6), a distribution's package
+			// among them (scoped r3 I5): the gate cannot judge it, and the
+			// test says so rather than failing.
 			t.Logf("%s on this host cannot be judged (%s): nothing more to check", tool, unjudged(r))
 			continue
 		}

@@ -34,9 +34,15 @@ import (
 //     in another form is judged by its number, as a builder's is.
 //   - No upstream number ("N-119000-g…", a master build), or a token the
 //     gate cannot read, is not judged either, and runs on the same terms;
-//     nor is a pre-release or snapshot marker ("~", "-dev", "-rc1"…) after
-//     a number that would pass. After a number below its branch's floor,
-//     the marker changes nothing: that is below, as the release is.
+//     nor is a pre-release or snapshot marker ("~", "-dev", "-rc1"…), or a
+//     suffix the gate cannot read ("8.1.3.4", "8.1.3x"), after a number
+//     that would pass. After a number below its branch's floor, neither
+//     changes anything: that is below, as the release is ("8.1.2~rc1",
+//     "8.1.2.4", "8.1.2x"). So is a token the strict pattern refuses whose
+//     number a loose read finds below its branch's floor ("v8.1.2",
+//     "N7.1.1", "7:8.1.2"; looseVersion).
+//   - A build with the LCEVC decoder (lcevcOption on its configuration
+//     line) is always off, whatever its version: no opt-in accepts it.
 //   - A number that would pass but whose libraries are other than those the
 //     tool was built with (a shared-library mismatch, as -version prints
 //     them) is not judged either: the number then says nothing of the code
@@ -48,12 +54,21 @@ import (
 const (
 	maxVersionLine = 200 // bytes of a version line kept for the log
 	// maxAcceptedVersions and maxAcceptedVersionLen bound
-	// video.accept_tool_version: one entry for each tool, each a version
-	// as -version prints it (with its libraries, for a mismatch), compared
-	// whole; real tokens are 50 bytes or less.
+	// video.accept_tool_version: one entry for each tool, each a key, a
+	// version as -version prints it (with its libraries, for a mismatch:
+	// acceptKey), compared whole. Real tokens are 50 bytes or less, and a
+	// key naming all eight of a build's libraries as they run about 180
+	// (Ubuntu 24.04's, swapped whole).
 	maxAcceptedVersions   = 2
-	maxAcceptedVersionLen = 128
+	maxAcceptedVersionLen = 256
 )
+
+// keyCharsOK reports whether s holds only the characters an entry of
+// video.accept_tool_version may hold: printable ASCII, no space. validate
+// refuses any other entry, and acceptHint offers no key that holds another.
+func keyCharsOK(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool { return r < '!' || r > '~' }) < 0
+}
 
 // versionTimeout bounds a version run, its wait for a tool slot included;
 // a variable, so a test can shorten it.
@@ -66,28 +81,37 @@ var versionTimeout = 5 * time.Second
 // judges it below. REVIEW THIS TABLE, openBranch and floorText WHENEVER THE
 // FLOOR CHANGES (the controller's ruling for Task 8 round 3).
 //
-// As known on 2026-12-02 (cve-ffmpeg-8.1.3-r0.md § 3, checked against the
-// 8.1.3 source; NVD):
+// The table is about the memory-safety fixes the bot's inputs can reach,
+// and only those. As known on 2026-12-02 (cve-ffmpeg-8.1.3-r0.md, checked
+// against the 8.1.3 source; NVD; Debian's tracker):
 //   - 8.1.3 is the lowest 8.1 release with the fixes for the memory-safety
 //     CVEs the bot's inputs can reach: CVE-2026-40962, the MOV demuxer's
 //     out-of-bounds write on a CENC subsample (mov is one of the formats the
 //     bot reads), fixed from 8.1 on (n8.1); -52297, the MOV demuxer's iacb,
-//     from 8.1.1; -96611 (mov's HEIF) and -30999 (av_bprint_finalize) from
-//     8.1.2. 8.1.3 also adds fixes for decoders and a parser the allowlists
-//     already keep from the tools (-58049, RASC; -70628 to -70632, the
-//     dvbsub parser, rscc, screenpresso, tiff, cfhd), for a tool and a
-//     filter setting the bot does not use (-30998, zmqsend; -66036, hqdn3d
-//     under -reinit_filter 0), and for IAMF memory exhaustion through mov
-//     (-66037), which RLIMIT_AS caps. 8.1.4 adds fixes for denial-of-service
-//     ones (-107678, -125183, -125185), which the sandbox, RLIMIT_CPU and
-//     the timeouts contain.
+//     from 8.1.1; -96611 (mov's HEIF) from 8.1.2. 8.1.3 also adds fixes the
+//     bot does not rely on: for decoders and a parser the allowlists already
+//     keep from the tools (-58049, RASC; -70628 to -70632, the dvbsub
+//     parser, rscc, screenpresso, tiff, cfhd), for a tool and a filter
+//     setting the bot does not use (-30998, zmqsend; -66036, hqdn3d under
+//     -reinit_filter 0), for IAMF memory exhaustion through mov (-66037),
+//     which RLIMIT_AS caps, and for -30999 (av_bprint_finalize, from
+//     8.1.2), which Debian's tracker rates no security impact: a memory
+//     leak in the ffmpeg command-line tool.
+//   - 8.1.4 (2026-11-30) is the first release with the fixes for three
+//     denial-of-service CVEs the bot's inputs can reach (-107678, MOV's
+//     pssh; -125183 and -125185, HEVC), which the sandbox, RLIMIT_CPU and
+//     the timeouts contain. The floor does not require them. 9.1
+//     (2026-11-20) came out before 8.1.4, and Debian's tracker lists its
+//     9.1 package as open to all three, so no release before 8.1.4 is known
+//     to carry them.
 //   - 9.0.2: NVD lists fixes for "FFmpeg before 8.1.3 and 9.x before 9.0.2"
 //     (CVE-2026-125244, a VVC out-of-bounds write; -125267, an APAC heap
 //     out-of-bounds write; -125174, -125209, -125228, -107660), so 9.0 and
 //     9.0.1 lack fixes 8.1.3 has. None of them is reachable today (the
 //     allowlists keep VVC, APAC and the rest from the tools); the floor
 //     keeps 9.0 at 9.0.2 so that it carries what 8.1.3 does.
-//   - 9.1 and later carry them all.
+//   - 9.1 and later carry the memory-safety fixes above.
+//   - A build with the LCEVC decoder is off on any branch (lcevcOption).
 //   - 8.0, 7.x and older: NVD gives CVE-2026-40962 as "FFmpeg before 8.1",
 //     and the gate does not track which of their later point releases carry
 //     a backport of its fix, or of the others, so it judges them all below.
@@ -101,11 +125,24 @@ var branchFloors = []struct{ major, minor, patch int }{
 const openBranchMajor, openBranchMinor = 9, 1
 
 // floorText is branchFloors in words, and floorFixes what the floor's
-// releases carry that the bot relies on, for the log.
+// releases carry that the bot relies on, the reachable memory-safety fixes,
+// for the log.
 const (
 	floorText  = "8.1.3 or later of 8.1, 9.0.2 or later of 9.0, or 9.1 or later"
-	floorFixes = "CVE-2026-40962, CVE-2026-52297, CVE-2026-96611, CVE-2026-30999 and others"
+	floorFixes = "CVE-2026-40962, CVE-2026-52297, CVE-2026-96611 and others"
 )
+
+// lcevcOption is the configure option that builds the LCEVC decoder in
+// (liblcevc_dec). Its enhancement is applied inside the h264 and hevc
+// decoders the allowlist lets run, so no allowlist keeps a video's
+// enhancement data from it, and CVE-2026-125262, a heap overflow in
+// libavcodec/lcevcdec.c that 8.1.3 does not fix (upstream fixed it in
+// 8.1.4: cve-ffmpeg-8.1.3-r0.md), reaches it. A build whose -version
+// configuration line names it is off, and no opt-in accepts it: the opt-in
+// vouches for the floor's fixes, which do not cover it (the controller's
+// ruling for Task 9; revisit when the floor moves to 8.1.4). The Docker
+// image's Alpine build has no LCEVC decoder.
+const lcevcOption = "--enable-liblcevc-dec"
 
 // The ways a tool's version can stand (judgeToolVersion).
 type versionVerdict int
@@ -115,6 +152,7 @@ const (
 	versionBelow                        // a release below its branch's floor: always off
 	versionDistro                       // a distribution's package: not judged
 	versionUnread                       // no upstream number, a pre-release, an unreadable token, or mismatched libraries: not judged
+	versionLCEVC                        // a build with the LCEVC decoder (lcevcOption): always off, whatever its version
 )
 
 // toolRelease is what a tool's -version output says (judgeToolVersion).
@@ -142,6 +180,34 @@ type libraryVersion struct {
 // upstreamVersion reads the upstream number at the start of a version
 // token: "n"? MAJOR.MINOR(.PATCH)?, no leading zero, and what follows it.
 var upstreamVersion = regexp.MustCompile(`^n?(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})(?:\.(0|[1-9][0-9]{0,3}))?(.*)$`)
+
+// looseVersion reads, more loosely, a number at the start of a token that
+// upstreamVersion refuses: after an epoch ("7:"), a "v", "V", "n" or "N",
+// and leading zeros ("v8.1.2", "N7.1.1", "7:8.1.2", "08.1.2"). The gate
+// never lets a build run on it: it only finds a release below its branch's
+// floor, which is then below, as the plain release is (blind r3 #1).
+var looseVersion = regexp.MustCompile(`^(?:\d+:)?[vVnN]?0*(\d+)\.0*(\d+)(?:\.0*(\d+))?`)
+
+// looseRelease is the release looseVersion reads at the start of token, and
+// whether it reads one (each part a number an int holds).
+func looseRelease(token string) (toolRelease, bool) {
+	var r toolRelease
+	m := looseVersion.FindStringSubmatch(token)
+	if m == nil {
+		return r, false
+	}
+	for i, n := range []*int{&r.major, &r.minor, &r.patch} {
+		if m[i+1] == "" {
+			continue
+		}
+		v, err := strconv.Atoi(m[i+1])
+		if err != nil {
+			return r, false
+		}
+		*n = v
+	}
+	return r, true
+}
 
 // debianName is distroSuffixes' name for Debian's forms.
 const debianName = "a Debian"
@@ -182,10 +248,14 @@ const builderSeparators = "-+~_"
 var libVersionLine = regexp.MustCompile(`^(lib[a-z]+)\s+([0-9]+)\.\s*([0-9]+)\.\s*([0-9]+)\s*/\s*([0-9]+)\.\s*([0-9]+)\.\s*([0-9]+)\s*$`)
 
 // judgeToolVersion reads tool's -version output out: its first line, which
-// must be "<tool> version <token> …", its token, and its library lines. The
-// number is judged first: below its branch's floor is off whatever else is
-// true of the build; a pre-release marker or a library mismatch only keeps a
-// number that would pass from being judged.
+// must be "<tool> version <token> …", its token, its configuration line and
+// its library lines. A build with the LCEVC decoder is off whatever its
+// version. Then the number is judged first: below its branch's floor is off
+// whatever else is true of the build, whatever follows the number (a
+// pre-release marker, a suffix the gate cannot read) and whatever comes
+// before it in a token the strict pattern refuses (looseVersion); a
+// pre-release marker, an unreadable suffix or a library mismatch only keeps
+// a number that would pass from being judged.
 func judgeToolVersion(tool, out string) toolRelease {
 	first, rest, _ := strings.Cut(out, "\n")
 	first = strings.TrimSpace(first)
@@ -197,10 +267,13 @@ func judgeToolVersion(tool, out string) toolRelease {
 		return r
 	}
 	r.token = fields[0]
+	if builtWithLCEVC(rest) {
+		r.verdict = versionLCEVC
+		return r
+	}
 	m := upstreamVersion.FindStringSubmatch(r.token)
 	if m == nil {
-		r.why = "no upstream version number"
-		return r.withLibraries(rest)
+		return r.unnumbered(rest)
 	}
 	for i, n := range []*int{&r.major, &r.minor, &r.patch} {
 		if m[i+1] != "" {
@@ -216,13 +289,14 @@ func judgeToolVersion(tool, out string) toolRelease {
 	}
 	pre := preRelease.MatchString(suffix)
 	switch {
+	case belowFFmpegFloor(r):
+		// A pre-release of a release below its floor is older still, and a
+		// suffix the gate cannot read leaves the number below (scoped r3 F1).
+		r.verdict = versionBelow
+		return r
 	case !pre && suffix != "" && !strings.ContainsRune(builderSeparators, rune(suffix[0])):
 		r.why = "an unreadable version"
 		return r.withLibraries(rest)
-	case belowFFmpegFloor(r):
-		// A pre-release of a release below its floor is older still.
-		r.verdict = versionBelow
-		return r
 	case pre:
 		r.why = "a pre-release or snapshot"
 		return r.withLibraries(rest)
@@ -232,6 +306,30 @@ func judgeToolVersion(tool, out string) toolRelease {
 		r.verdict, r.why = versionUnread, "a release whose libraries are not those it was built with"
 	}
 	return r
+}
+
+// unnumbered judges r, whose token the strict pattern refuses, with lines,
+// the -version output's lines after the first: below when a loose read
+// finds a number below its branch's floor (looseVersion), else not judged.
+func (r toolRelease) unnumbered(lines string) toolRelease {
+	if l, ok := looseRelease(r.token); ok && belowFFmpegFloor(l) {
+		r.major, r.minor, r.patch, r.verdict = l.major, l.minor, l.patch, versionBelow
+		return r
+	}
+	r.why = "no upstream version number"
+	return r.withLibraries(lines)
+}
+
+// builtWithLCEVC reports whether one of the -version output's lines after
+// the first, lines, is its configuration line and names lcevcOption. An
+// output with no configuration line says nothing of it.
+func builtWithLCEVC(lines string) bool {
+	for line := range strings.SplitSeq(lines, "\n") {
+		if conf, ok := strings.CutPrefix(strings.TrimSpace(line), "configuration:"); ok && strings.Contains(conf, lcevcOption) {
+			return true
+		}
+	}
+	return false
 }
 
 // withLibraries is r with the libraries of the -version output's lines after
@@ -334,7 +432,12 @@ func checkToolVersions(botID string, accepted []string) bool {
 			InfoLogger.Printf("[%s] video: %q", botID, r.line)
 		case versionBelow:
 			InfoLogger.Printf("[%s] video: %s %s is below the floor (%s), whose releases carry the fixes for %s; video watching is off%s",
-				botID, tool, logToken(r.token), floorText, floorFixes, belowNote(r, accepted, seen))
+				botID, tool, logToken(r.token), floorText, floorFixes, neverNote(r, accepted, seen, "a release below its branch's floor"))
+			on = false
+		case versionLCEVC:
+			InfoLogger.Printf("[%s] video: %s %s is built with the LCEVC decoder (%s): CVE-2026-125262, a heap overflow in it that 8.1.3 "+
+				"does not fix, is reachable through H.264 and HEVC videos, past the decoder allowlist; video watching is off: use a build "+
+				"without liblcevc-dec%s", botID, tool, logToken(r.token), lcevcOption, neverNote(r, accepted, seen, "a build with the LCEVC decoder"))
 			on = false
 		default:
 			// Matched whole, never as a prefix or a pattern.
@@ -354,14 +457,15 @@ func checkToolVersions(botID string, accepted []string) bool {
 	return on
 }
 
-// belowNote is what the off line of r, a release below its branch's floor,
-// adds when accepted names it (its version, alone or with libraries): that
-// the key never vouches for such a release. It marks those entries seen.
-func belowNote(r toolRelease, accepted []string, seen map[string]bool) string {
+// neverNote is what the off line of r, a build no key accepts (a release
+// below its branch's floor, or one with the LCEVC decoder: what), adds when
+// accepted names it (its version, alone or with libraries): that the key
+// never vouches for such a build. It marks those entries seen.
+func neverNote(r toolRelease, accepted []string, seen map[string]bool, what string) string {
 	note := ""
 	for _, entry := range accepted {
 		if entry == r.token || strings.HasPrefix(entry, r.token+"@") {
-			note = " (" + acceptedVersionsKey + " vouches only for a build the bot cannot judge, never for a release below its branch's floor)"
+			note = " (" + acceptedVersionsKey + " vouches only for a build the bot cannot judge, never for " + what + ")"
 			seen[entry] = true
 		}
 	}
@@ -419,14 +523,22 @@ func unjudged(r toolRelease) string {
 
 // acceptHint is what the off line of r, a tool the gate cannot judge, adds:
 // what vouching for it means, and the key that would accept it, when it has
-// one the key can hold.
+// one an entry of the key can be (validate's rule: its length, and
+// keyCharsOK), else why it has none.
 func acceptHint(r toolRelease) string {
 	key := r.acceptKey()
 	switch {
 	case r.token == "":
 		return ""
 	case len(key) > maxAcceptedVersionLen:
-		return fmt.Sprintf(" (its version is longer than the %d bytes %s takes, so it cannot be vouched for)", maxAcceptedVersionLen, acceptedVersionsKey)
+		what := "the version"
+		if len(r.libs) > 0 {
+			what = "the version and its libraries"
+		}
+		return fmt.Sprintf(" (its key, %s, is %d bytes, more than the %d %s takes, so it cannot be vouched for)",
+			what, len(key), maxAcceptedVersionLen, acceptedVersionsKey)
+	case !keyCharsOK(key):
+		return fmt.Sprintf(" (its version holds characters other than the printable ASCII %s takes, so it cannot be vouched for)", acceptedVersionsKey)
 	}
 	return fmt.Sprintf(" (only if this exact build carries the fixes the floor's releases carry, %s, may you vouch for it: set %s to %q)",
 		floorFixes, acceptedVersionsKey, key)

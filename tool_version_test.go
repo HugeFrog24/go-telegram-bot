@@ -226,23 +226,53 @@ func TestJudgeToolVersion(t *testing.T) {
 		{"n9.0-dev-5-gabcdef0", below, ""},
 		{"7.1.1-1~bpo12+1", below, ""},
 		{"7.1.1-1~22.04.sav1", below, ""},
-		// No upstream number, or a token the gate cannot read.
+		// A suffix the gate cannot read after a number below its branch's
+		// floor changes nothing either (scoped r3 F1, blind r3 #1): below.
+		// The blind's forms, then the scoped reviewer's.
+		{"8.1.2rc1", below, ""},
+		{"7.1.1x", below, ""},
+		{"9.0.1a", below, ""},
+		{"8.1.2.1", below, ""},
+		{"8.0.4.1", below, ""},
+		{"8.1.02", below, ""}, // read as 8.1.0, then "2"
+		{"8.1.2.4", below, ""},
+		{"8.1.2x", below, ""},
+		{"7.0.2a", below, ""},
+		{"9.0.1.1", below, ""},
+		{"6.1.1.1", below, ""},
+		// Moved from unread (an unreadable suffix) to below: the strict
+		// pattern reads 8.0, and 8.1.0.
+		{"8.01.3", below, ""},
+		{"8.1.03", below, ""},
+		// A token the strict pattern refuses, whose number a loose read
+		// (looseVersion) finds below its branch's floor: below too. The
+		// blind's forms, and 7:6.1.1-3ubuntu5, moved from unread.
+		{"v8.1.2", below, ""},
+		{"N7.1.1", below, ""},
+		{"7:8.1.2", below, ""},
+		{"V7.1", below, ""},
+		{"n08.1.2", below, ""},
+		{"007.1.1-static", below, ""},
+		{"7:6.1.1-3ubuntu5", below, ""},
+		// No upstream number, or a token the gate cannot read, whose number
+		// a loose read finds none of, or none below.
 		{"N-119000-g0123456789-20250501", unread, "no upstream version number"},
 		{"N-121000-gabcdef0123-20261120", unread, "no upstream version number"},
 		{"git-2026-11-01-abcdef", unread, "no upstream version number"},
-		{"7:6.1.1-3ubuntu5", unread, "no upstream version number"},
+		{"release-8.1.2", unread, "no upstream version number"},
 		{"v8.1.3", unread, "no upstream version number"},
 		{"N8.1.3", unread, "no upstream version number"},
+		{"7:8.1.3-1ubuntu1", unread, "no upstream version number"},
 		{"８.1.3", unread, "no upstream version number"},
 		{"08.1.3", unread, "no upstream version number"},
 		{"0008.0001.0003", unread, "no upstream version number"},
 		{"8", unread, "no upstream version number"},
 		{"99999.0", unread, "no upstream version number"},
-		{"8.01.3", unread, "an unreadable version"},
-		{"8.1.03", unread, "an unreadable version"},
+		{"v99999999999999999999.1", unread, "no upstream version number"}, // more than an int holds
 		{"8.1.3.4", unread, "an unreadable version"},
 		{"8.1.3.0", unread, "an unreadable version"},
 		{"8.1.3x", unread, "an unreadable version"},
+		{"9.1a", unread, "an unreadable version"},
 	} {
 		r := judgeToolVersion("ffmpeg", versionOutput("ffmpeg", tc.token))
 		assert.Equal(t, tc.verdict, r.verdict, tc.token)
@@ -304,6 +334,32 @@ func TestJudgeToolVersion(t *testing.T) {
 		assert.Equal(t, versionPasses, r.verdict, "CRLF")
 		r = judgeToolVersion("ffmpeg", "ffmpeg version 8.1.3 Copyright\n  libavutil      60.  8.100 / 59.  8.100\n")
 		assert.Equal(t, versionUnread, r.verdict, "an indented library line")
+	})
+
+	// A build with the LCEVC decoder (blind r3 #2, the controller's ruling):
+	// off whatever its version, its libraries not read; a configuration line
+	// without the option, or none at all, changes nothing.
+	t.Run("the LCEVC decoder", func(t *testing.T) {
+		const with = "configuration: --prefix=/usr --enable-gpl --enable-liblcevc-dec --enable-libdav1d"
+		for _, token := range []string{"8.1.3", "9.1", "10.0", "6.1.1-3ubuntu5", "N-121000-gabcdef0123", "9.1-rc1", "8.1.2"} {
+			for _, tool := range []string{"ffmpeg", "ffprobe"} {
+				r := judgeToolVersion(tool, versionOutput(tool, token, with, "libavformat    62.  3.100 / 61.  7.100"))
+				assert.Equal(t, versionLCEVC, r.verdict, "%s %s", tool, token)
+				assert.Equal(t, token, r.token, token)
+				assert.Empty(t, r.libs, "%s: its libraries are not read", token)
+			}
+		}
+		for _, conf := range []string{"configuration: --prefix=/usr --enable-gpl --disable-liblcevc-dec", "configuration:", "configuration: --enable-liblcevc"} {
+			r := judgeToolVersion("ffprobe", versionOutput("ffprobe", "8.1.3", conf, "libavutil      60.  8.100 / 60.  8.100"))
+			assert.Equal(t, versionPasses, r.verdict, conf)
+		}
+		r := judgeToolVersion("ffprobe", "ffprobe version 9.1 Copyright\n  configuration: --enable-liblcevc-dec\r\n")
+		assert.Equal(t, versionLCEVC, r.verdict, "indented, CRLF")
+		r = judgeToolVersion("ffprobe", "ffprobe version 9.1 Copyright\nbuilt with gcc --enable-liblcevc-dec\n")
+		assert.Equal(t, versionPasses, r.verdict, "named on a line other than the configuration's")
+		r = judgeToolVersion("ffprobe", "garbage\nconfiguration: --enable-liblcevc-dec\n")
+		assert.Equal(t, versionUnread, r.verdict, "no version line: no key either way")
+		assert.Empty(t, r.token)
 	})
 }
 
@@ -381,7 +437,7 @@ func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- unders
 	t.Cleanup(func() { InfoLogger, ErrorLogger = prev, prevErr })
 	const (
 		floor = "8.1.3 or later of 8.1, 9.0.2 or later of 9.0, or 9.1 or later"
-		fixes = "CVE-2026-40962, CVE-2026-52297, CVE-2026-96611, CVE-2026-30999 and others"
+		fixes = "CVE-2026-40962, CVE-2026-52297, CVE-2026-96611 and others"
 	)
 	below := func(tool, token string) string {
 		return "[video_gate_bot] video: " + tool + " " + token + " is below the floor (" + floor + "), whose releases carry the fixes for " +
@@ -407,8 +463,54 @@ func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- unders
 		return func(tool string) (string, error) { return versionOutput(tool, token, lines...), nil }
 	}
 	const otherLib = "libavformat    62.  3.100 / 61.  7.100"
-	long := "6.1.1-3ubuntu5+custom-" + strings.Repeat("x", 60) // 82 bytes: within the key's 128
-	tooLong := "N-119000-g" + strings.Repeat("a", 130)         // over them
+	long := "6.1.1-3ubuntu5+custom-" + strings.Repeat("x", 60) // 82 bytes: within the key's 256
+	tooLong := "N-119000-g" + strings.Repeat("a", 250)         // 260 bytes: over them
+	atLimit := "N-" + strings.Repeat("a", 254)                 // 256 bytes: the longest key
+	overLimit := atLimit + "a"                                 // 257
+	overLine := func(tool, token, cause, what string, n int) string {
+		return "[video_gate_bot] video: " + tool + " \"" + logToken(token) + "\", " + cause + ", cannot be judged against the floor (" + floor + "); " +
+			"video watching is off (its key, " + what + ", is " + strconv.Itoa(n) + " bytes, more than the 256 video.accept_tool_version takes, " +
+			"so it cannot be vouched for)"
+	}
+	// A whole shared-library swap (scoped r3 F2): Ubuntu 24.04's eight
+	// libraries, each running at another version, after a 100-byte package
+	// version, so that the key naming the first seven fits the 256 bytes and
+	// the one naming all eight does not, while the version alone is far
+	// within them.
+	swapped := []string{
+		"libavutil      58. 29.100 / 58. 36.100", "libavcodec     60. 31.102 / 60. 40.100", "libavformat    60. 16.100 / 60. 23.100",
+		"libavdevice    60.  3.100 / 60.  4.100", "libavfilter     9. 12.100 /  9. 20.100", "libswscale      7.  5.100 /  7.  6.100",
+		"libswresample   4. 12.100 /  4. 13.100", "libpostproc    57.  3.100 / 57.  4.100",
+	}
+	pkg := "6.1.1-3ubuntu5+local" + strings.Repeat("x", 80)
+	swappedKey := func(n int) (string, string) {
+		r := judgeToolVersion("ffmpeg", versionOutput("ffmpeg", pkg, swapped[:n]...))
+		return r.acceptKey(), unjudged(r)
+	}
+	key7, cause7 := swappedKey(7)
+	key8, cause8 := swappedKey(8)
+	require.Len(t, pkg, 100)
+	require.LessOrEqual(t, len(key7), maxAcceptedVersionLen, "seven libraries fit")
+	require.Greater(t, len(key8), maxAcceptedVersionLen, "eight do not")
+	// A build with the LCEVC decoder (blind r3 #2).
+	const withLCEVC = "configuration: --prefix=/usr --enable-gpl --enable-liblcevc-dec"
+	lcevc := func(tool, token string) string {
+		return versionOutput(tool, token, withLCEVC, "libavutil      60.  8.100 / 60.  8.100")
+	}
+	lcevcLine := func(tool, token string) string {
+		return "[video_gate_bot] video: " + tool + " " + token + " is built with the LCEVC decoder (--enable-liblcevc-dec): CVE-2026-125262, " +
+			"a heap overflow in it that 8.1.3 does not fix, is reachable through H.264 and HEVC videos, past the decoder allowlist; " +
+			"video watching is off: use a build without liblcevc-dec"
+	}
+	const neverLCEVC = " (video.accept_tool_version vouches only for a build the bot cannot judge, never for a build with the LCEVC decoder)"
+	built := func(lcevcTool, token, other string) func(string) (string, error) {
+		return func(tool string) (string, error) {
+			if tool == lcevcTool {
+				return lcevc(tool, token), nil
+			}
+			return versionOutput(tool, other), nil
+		}
+	}
 	failed := errors.New("simulated: exit status 1")
 	for _, tc := range []struct {
 		name   string
@@ -478,8 +580,44 @@ func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- unders
 		{"a long token, accepted by its first 64 bytes: off", tokens(long, long), acceptedVersions{long[:64]}, false,
 			[]string{unjudgedOff("ffmpeg", long, ubuntu, long), unjudgedOff("ffprobe", long, ubuntu, long)}, nil},
 		{"a token over the key's limit: off, no key to set", tokens(tooLong, "8.1.3"), nil, false,
-			[]string{"[video_gate_bot] video: ffmpeg \"" + tooLong[:128] + "…\", no upstream version number, cannot be judged against the floor (" + floor + "); " +
-				"video watching is off (its version is longer than the 128 bytes video.accept_tool_version takes, so it cannot be vouched for)"}, nil},
+			[]string{overLine("ffmpeg", tooLong, "no upstream version number", "the version", 260)}, nil},
+		// The key's length (scoped r3 F2, k1 and k2): 256 bytes at most, the
+		// libraries counted; the line names the key and its length.
+		{"a key of exactly the limit: off, the key given", tokens(atLimit, "8.1.3"), nil, false,
+			[]string{unjudgedOff("ffmpeg", atLimit, "no upstream version number", atLimit)}, nil},
+		{"a key of exactly the limit, accepted: on", tokens(atLimit, atLimit), acceptedVersions{atLimit}, true, nil,
+			[]string{vouched("ffmpeg", atLimit, "no upstream version number"), vouched("ffprobe", atLimit, "no upstream version number")}},
+		{"a key one byte over the limit: off, no key to set", tokens(overLimit, "8.1.3"), nil, false,
+			[]string{overLine("ffmpeg", overLimit, "no upstream version number", "the version", 257)}, nil},
+		{"seven libraries swapped: off, the key given", libs(pkg, swapped[:7]...), nil, false, []string{
+			unjudgedOff("ffmpeg", pkg, cause7, key7), unjudgedOff("ffprobe", pkg, cause7, key7)}, nil},
+		{"seven libraries swapped, accepted: on", libs(pkg, swapped[:7]...), acceptedVersions{key7}, true, nil,
+			[]string{vouched("ffmpeg", key7, cause7), vouched("ffprobe", key7, cause7)}},
+		{"eight libraries swapped: off, no key to set, the key's length named", libs(pkg, swapped...), nil, false, []string{
+			overLine("ffmpeg", pkg, cause8, "the version and its libraries", len(key8)),
+			overLine("ffprobe", pkg, cause8, "the version and its libraries", len(key8))}, nil},
+		// The key's characters (scoped r3 I2): the hint offers no key that
+		// validate would refuse, and says why.
+		{"a version holding a non-ASCII character: off, no key to set", tokens("N-119000-gé", "8.1.3"), nil, false, []string{
+			"[video_gate_bot] video: ffmpeg \"N-119000-gé\", no upstream version number, cannot be judged against the floor (" + floor + "); " +
+				"video watching is off (its version holds characters other than the printable ASCII video.accept_tool_version takes, so it cannot be vouched for)"}, nil},
+		{"a version holding a control character: off, no key to set", tokens("8.1.3", "N-1-g0\x01x"), nil, false, []string{
+			"[video_gate_bot] video: ffprobe \"N-1-g0\\x01x\", no upstream version number, cannot be judged against the floor (" + floor + "); " +
+				"video watching is off (its version holds characters other than the printable ASCII video.accept_tool_version takes, so it cannot be vouched for)"}, nil},
+		// A build with the LCEVC decoder (blind r3 #2): off whatever its
+		// version, and no key accepts it.
+		{"ffmpeg with the LCEVC decoder: off", built("ffmpeg", "8.1.3", "8.1.3"), nil, false, []string{lcevcLine("ffmpeg", "8.1.3")}, nil},
+		{"ffprobe with the LCEVC decoder: off", built("ffprobe", "9.1", "9.1"), nil, false, []string{lcevcLine("ffprobe", "9.1")}, nil},
+		{"the LCEVC decoder disabled: on", libs("8.1.3", "configuration: --prefix=/usr --disable-liblcevc-dec"), nil, true, nil, nil},
+		{"a distribution's package with the LCEVC decoder, named exactly: off", built("ffmpeg", "6.1.1-3ubuntu5", "8.1.3"),
+			acceptedVersions{"6.1.1-3ubuntu5"}, false, []string{lcevcLine("ffmpeg", "6.1.1-3ubuntu5") + neverLCEVC}, nil},
+		{"a build with the LCEVC decoder named beside an accepted one: off, no stale warning", func(tool string) (string, error) {
+			if tool == "ffmpeg" {
+				return versionOutput(tool, "6.1.1-3ubuntu5"), nil
+			}
+			return lcevc(tool, "N-121000-gabcdef0123"), nil
+		}, acceptedVersions{"6.1.1-3ubuntu5", "N-121000-gabcdef0123"}, false,
+			[]string{lcevcLine("ffprobe", "N-121000-gabcdef0123") + neverLCEVC}, []string{vouched("ffmpeg", "6.1.1-3ubuntu5", ubuntu)}},
 		// No upstream number: off unless accepted (scoped P4, P4b).
 		{"a master build: off", tokens("N-119000-g0123456789-20250501", "8.1.3"), nil, false,
 			[]string{unjudgedOff("ffmpeg", "N-119000-g0123456789-20250501", "no upstream version number", "N-119000-g0123456789-20250501")}, nil},
@@ -564,6 +702,7 @@ func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- unders
 			for _, tool := range []string{"ffmpeg", "ffprobe"} {
 				out, _ := tc.run(tool)
 				first, _, _ := strings.Cut(out, "\n")
+				first = first[:min(len(first), maxVersionLine)] // the log keeps that much of it
 				assert.Contains(t, videoLines(logged.String()), "[video_gate_bot] video: "+strconv.Quote(first), "%s's version line", tool)
 			}
 		})

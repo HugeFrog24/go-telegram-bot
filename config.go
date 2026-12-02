@@ -53,9 +53,10 @@ type VideoConfig struct {
 	// pre-release) that the operator vouches carries the fixes the floor's
 	// releases carry (floorFixes): a string, or a list of two when ffmpeg's
 	// and ffprobe's differ; null is unset. Matched whole, never as a prefix
-	// or a pattern; it never lets a release below its branch's floor run
-	// (checkToolVersions). The name says what it does: it accepts a tool's
-	// version, one for the usual case of both tools from one package.
+	// or a pattern; it never lets a release below its branch's floor run,
+	// nor a build with the LCEVC decoder (checkToolVersions). The name says
+	// what it does: it accepts a tool's version, one for the usual case of
+	// both tools from one package.
 	AcceptToolVersion acceptedVersions `json:"accept_tool_version,omitempty"`
 }
 
@@ -140,13 +141,14 @@ func (c VideoConfig) validate() error {
 
 // validate checks video.accept_tool_version: at most maxAcceptedVersions
 // versions, each 1 to maxAcceptedVersionLen bytes of printable ASCII with no
-// space, as a version token is.
+// space (keyCharsOK), as a version token is; the gate's hint offers no key
+// it would refuse (acceptHint).
 func (a acceptedVersions) validate() error {
 	if len(a) > maxAcceptedVersions {
 		return fmt.Errorf("'video.accept_tool_version' names %d versions: at most %d, one for ffmpeg and one for ffprobe", len(a), maxAcceptedVersions)
 	}
 	for _, v := range a {
-		if v == "" || len(v) > maxAcceptedVersionLen || strings.IndexFunc(v, func(r rune) bool { return r < '!' || r > '~' }) >= 0 {
+		if v == "" || len(v) > maxAcceptedVersionLen || !keyCharsOK(v) {
 			return fmt.Errorf("'video.accept_tool_version' entry %q is not a version as -version prints it: "+
 				"1 to %d characters of printable ASCII, no space", v, maxAcceptedVersionLen)
 		}
