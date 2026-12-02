@@ -59,7 +59,12 @@ var seccompAllowed = [][]string{
 	// IDs, like the user IDs, are the libc baseline a shell needs.
 	{"getpid", "getppid", "getuid", "geteuid", "getgid", "getegid", "getrandom", "getrusage"},
 	// The Go runtime's poller: the helper's check run is Go code under this
-	// filter, and so are the tests' stand-in tools.
+	// filter, and so are the tests' stand-in tools, whose runtime starts
+	// its poller under it and dies if epoll_create1 or eventfd2 is refused
+	// ("netpollinit failed"). No real tool and nothing the helper does
+	// between the filter and its exec makes these calls (Task 9's trace
+	// matrix, T9-8.3); keeping them out of a real tool's filter would take a
+	// filter of the tests' own for the stand-ins, so they stay.
 	{"epoll_create1", "epoll_ctl", "epoll_pwait", "eventfd2"},
 	// The helper's last calls: the exec of the tool, which Landlock lets run
 	// only the tool and its ELF interpreter, and the exit after the check
@@ -121,16 +126,22 @@ var seccompFutexOps = []uint32{
 const seccompFutexFlags = 128 | 256
 
 // seccompMadviseAdvice are the madvise(2) advice values allowed (Ruling 21
-// item 6): those the trace matrix saw, MADV_DONTNEED (glibc returning thread
-// stacks on Ubuntu, and the Go stand-ins) and MADV_NOHUGEPAGE (the Go
-// runtime), with the rest the Go runtime of go1.27.4 can give, MADV_FREE
-// (which falls back to MADV_DONTNEED on any error) and MADV_HUGEPAGE. musl
-// on Alpine gave none, nor did the helper's check run. Every other advice
-// gets EPERM: MADV_MERGEABLE, which would put the tool's pages up for KSM's
-// merging and its timing side channels, MADV_HWPOISON and MADV_SOFT_OFFLINE
-// (already refused without capabilities), and the runtime's unused
-// MADV_COLLAPSE among them.
-var seccompMadviseAdvice = []uint32{unix.MADV_DONTNEED, unix.MADV_FREE, unix.MADV_HUGEPAGE, unix.MADV_NOHUGEPAGE}
+// item 6; Task 9, T9-8.3): MADV_DONTNEED alone, the one advice a real tool
+// gives. The trace matrix of Task 9 (probes/task9/trace: strace -f over the
+// real-tool and stand-in tests, Alpine 8.1.3 and Ubuntu 6.1.1) saw Ubuntu's
+// ffmpeg give it (glibc returning thread stacks) and no other, Alpine's
+// tools (musl) give none, and the helper give none between the filter and
+// its exec. Go code under the filter (the check run, the tests' stand-ins)
+// also gives MADV_NOHUGEPAGE, and could give MADV_HUGEPAGE or MADV_FREE: the
+// go1.27.4 runtime ignores a refused MADV_NOHUGEPAGE or MADV_HUGEPAGE, and
+// gives MADV_FREE only under GODEBUG=madvdontneed=0, falling back to
+// MADV_DONTNEED when refused. Every other advice gets EPERM: MADV_HUGEPAGE,
+// with which a tool could put up to its 1.5 GiB in transparent huge pages
+// on a host whose THP mode is madvise; MADV_MERGEABLE, which would put the
+// tool's pages up for KSM's merging and its timing side channels;
+// MADV_HWPOISON and MADV_SOFT_OFFLINE (already refused without
+// capabilities); and the runtime's unused MADV_COLLAPSE among them.
+var seccompMadviseAdvice = []uint32{unix.MADV_DONTNEED}
 
 // seccompIoctlRequests are the only ioctl(2) requests allowed: isatty(3) on
 // the tool's stderr (TCGETS for glibc, TIOCGWINSZ for musl). TIOCSTI and

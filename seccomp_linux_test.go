@@ -166,13 +166,14 @@ func testSeccompFilter(t *testing.T, arch seccompArch) {
 		{"tgkill another process", "tgkill", []uint64{1}, seccompEPERM},
 		{"tkill its main thread", "tkill", []uint64{self}, seccompAllow},
 		{"tkill another thread", "tkill", []uint64{self + 3}, seccompEPERM},
-		// madvise's advice, its third argument, on its low 32 bits: what the
-		// trace matrix saw (DONTNEED, NOHUGEPAGE) and what the Go runtime
-		// gives (FREE, HUGEPAGE); everything else is EPERM (Ruling 21 item 6).
+		// madvise's advice, its third argument, on its low 32 bits: only
+		// DONTNEED, the one a real tool gives (Task 9's trace matrix,
+		// T9-8.3); the Go runtime's others fail softly, and everything else
+		// is EPERM (Ruling 21 item 6).
 		{"madvise DONTNEED", "madvise", []uint64{0, 4096, unix.MADV_DONTNEED}, seccompAllow},
-		{"madvise FREE", "madvise", []uint64{0, 4096, unix.MADV_FREE}, seccompAllow},
-		{"madvise HUGEPAGE", "madvise", []uint64{0, 4096, unix.MADV_HUGEPAGE}, seccompAllow},
-		{"madvise NOHUGEPAGE", "madvise", []uint64{0, 4096, unix.MADV_NOHUGEPAGE}, seccompAllow},
+		{"madvise FREE", "madvise", []uint64{0, 4096, unix.MADV_FREE}, seccompEPERM},
+		{"madvise HUGEPAGE", "madvise", []uint64{0, 4096, unix.MADV_HUGEPAGE}, seccompEPERM},
+		{"madvise NOHUGEPAGE", "madvise", []uint64{0, 4096, unix.MADV_NOHUGEPAGE}, seccompEPERM},
 		{"madvise DONTNEED, high bits set", "madvise", []uint64{0, 4096, unix.MADV_DONTNEED | 1<<40}, seccompAllow},
 		{"madvise MERGEABLE (KSM)", "madvise", []uint64{0, 4096, unix.MADV_MERGEABLE}, seccompEPERM},
 		{"madvise HWPOISON", "madvise", []uint64{0, 4096, unix.MADV_HWPOISON}, seccompEPERM},

@@ -830,10 +830,11 @@ func TestMediaSandbox_AllowlistRefusals(t *testing.T) { //NOSONAR go:S100 -- und
 	}
 	refused(enosys, "fanotify_init", "sandbox-probe", "fanotify")
 
-	// madvise takes only the advice the tools and the Go runtime use
-	// (Ruling 21 item 6): MADV_MERGEABLE is refused, and without the filter
-	// it is the kernel's to answer (EINVAL where there is no KSM).
+	// madvise takes only the advice the tools use (Ruling 21 item 6; T9-8.3):
+	// MADV_MERGEABLE and MADV_HUGEPAGE are refused, and without the filter
+	// they are the kernel's to answer (EINVAL where there is no KSM).
 	refused(eperm, "MADV_MERGEABLE", "sandbox-probe", "madvise", strconv.Itoa(unix.MADV_MERGEABLE))
+	refused(eperm, "MADV_HUGEPAGE", "sandbox-probe", "madvise", strconv.Itoa(unix.MADV_HUGEPAGE))
 	_, err := runTool(ctx, "noseccomp-sandbox-probe", inputDir(t), "", []string{"madvise", strconv.Itoa(unix.MADV_MERGEABLE)})
 	assert.NotContains(t, strings.ToLower(toolStderr(err)), eperm, "MADV_MERGEABLE without the filter")
 	_, err = runTool(ctx, "sandbox-probe", inputDir(t), "", []string{"madvise", strconv.Itoa(unix.MADV_DONTNEED)})
