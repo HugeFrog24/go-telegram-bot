@@ -32,9 +32,11 @@ import (
 //     exact version in video.accept_tool_version, vouching that it carries
 //     the fixes the floor's releases carry (floorFixes). A package's suffix
 //     in another form is judged by its number, as a builder's is.
-//   - No upstream number ("N-119000-g…", a master build), a pre-release or
-//     snapshot marker after the number ("~", "-dev", "-rc1"…), or a token
-//     the gate cannot read is not judged either, and runs on the same terms.
+//   - No upstream number ("N-119000-g…", a master build), or a token the
+//     gate cannot read, is not judged either, and runs on the same terms;
+//     nor is a pre-release or snapshot marker ("~", "-dev", "-rc1"…) after
+//     a number that would pass. After a number below its branch's floor,
+//     the marker changes nothing: that is below, as the release is.
 //   - A number that would pass but whose libraries are other than those the
 //     tool was built with (a shared-library mismatch, as -version prints
 //     them) is not judged either: the number then says nothing of the code
@@ -167,7 +169,9 @@ var distroSuffixes = []struct {
 // number overstates its code: a "~" anywhere (it sorts before the release
 // in Debian's order), or a dev, rc, pre, alpha, beta, snapshot or git
 // marker right after its separator ("-dev", "-rc1", ".rc1", "~rc1",
-// "_beta1", a git describe "n9.1-dev-3-g…"), in any case.
+// "_beta1", a git describe "n9.1-dev-3-g…"), in any case. It only keeps a
+// number that would pass from being judged: one below its branch's floor
+// is below, whatever follows it.
 var preRelease = regexp.MustCompile(`(?i)~|^[-._+](dev|rc|pre|alpha|beta|snapshot|git)`)
 
 // builderSeparators begin a builder's or a distribution's suffix.
@@ -180,8 +184,8 @@ var libVersionLine = regexp.MustCompile(`^(lib[a-z]+)\s+([0-9]+)\.\s*([0-9]+)\.\
 // judgeToolVersion reads tool's -version output out: its first line, which
 // must be "<tool> version <token> …", its token, and its library lines. The
 // number is judged first: below its branch's floor is off whatever else is
-// true of the build; a library mismatch only keeps a number that would pass
-// from being judged.
+// true of the build; a pre-release marker or a library mismatch only keeps a
+// number that would pass from being judged.
 func judgeToolVersion(tool, out string) toolRelease {
 	first, rest, _ := strings.Cut(out, "\n")
 	first = strings.TrimSpace(first)
@@ -210,16 +214,18 @@ func judgeToolVersion(tool, out string) toolRelease {
 			return r.withLibraries(rest)
 		}
 	}
+	pre := preRelease.MatchString(suffix)
 	switch {
-	case preRelease.MatchString(suffix):
-		r.why = "a pre-release or snapshot"
-		return r.withLibraries(rest)
-	case suffix != "" && !strings.ContainsRune(builderSeparators, rune(suffix[0])):
+	case !pre && suffix != "" && !strings.ContainsRune(builderSeparators, rune(suffix[0])):
 		r.why = "an unreadable version"
 		return r.withLibraries(rest)
 	case belowFFmpegFloor(r):
+		// A pre-release of a release below its floor is older still.
 		r.verdict = versionBelow
 		return r
+	case pre:
+		r.why = "a pre-release or snapshot"
+		return r.withLibraries(rest)
 	}
 	r.verdict = versionPasses
 	if r = r.withLibraries(rest); len(r.libs) > 0 {
