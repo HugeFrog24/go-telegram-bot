@@ -977,27 +977,32 @@ func ffmpegVersion(line string) (ffmpegRelease, bool) {
 	return r, true
 }
 
-// ffmpegFloorCVE is the vulnerability the gate's floor is for: a heap
-// overflow in av_bprint_finalize, generic code rather than one codec's,
-// which FFmpeg's security page lists as fixed in 8.0.3, 8.1.2 and 9.0, and
-// in no release before 8.0 (blind Task 6's CVE note, Task 8).
-const ffmpegFloorCVE = "CVE-2026-30999"
+// ffmpegFloor is the lowest ffmpeg release the gate lets video run on, and
+// ffmpegFloorWhy what it carries: 8.1.3, the lowest release with every
+// known fix the bot's inputs can reach (the controller's corrected ruling
+// for Task 8, from cve-ffmpeg-8.1.3-r0.md § 3, checked against the 8.1.3
+// source). CVE-2026-40962, the MOV demuxer's out-of-bounds write on a CENC
+// subsample (mov is one of the formats the bot reads), is fixed from 8.1 on
+// (n8.1), and in the 8.1 line CVE-2026-30997 from 8.1.1, -30999 from 8.1.2,
+// and -30998, -58049, -66036, -66037 and -70628 to -70632 first in 8.1.3.
+const (
+	ffmpegFloor    = "8.1.3"
+	ffmpegFloorWhy = "which carries the fixes for CVE-2026-40962, CVE-2026-30999 and others"
+)
 
-// belowFFmpegFloor reports whether release r lacks ffmpegFloorCVE's fix:
-// any release before 8.0.3, and 8.1.0 and 8.1.1. From 8.2 on every release
-// has it. The floor takes in what minFFmpegMajor was (a release before 8
-// only warned): every release before 8 is below it, so it turns video off
-// as an 8.0.2 does.
+// belowFFmpegFloor reports whether release r is below ffmpegFloor: every
+// release before 8.1.3, all of 8.0 and 7.x and below among them. 8.1.3 and
+// later of 8.1, and every release from 8.2 on, pass. The floor takes in
+// what minFFmpegMajor was (a release before 8 only warned): every release
+// before 8 is below it, so it turns video off as an 8.1.2 does.
 func belowFFmpegFloor(r ffmpegRelease) bool {
 	switch {
 	case r.major != 8:
 		return r.major < 8
-	case r.minor == 0:
-		return r.patch < 3
-	case r.minor == 1:
-		return r.patch < 2
+	case r.minor != 1:
+		return r.minor < 1
 	}
-	return false
+	return r.patch < 3
 }
 
 // toolVersion runs `ffmpeg -hide_banner -version` once through runTool,

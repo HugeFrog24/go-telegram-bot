@@ -1256,13 +1256,14 @@ func TestFFmpegVersion(t *testing.T) {
 	}
 }
 
-// The floor for CVE-2026-30999: 8.0.3 of 8.0, 8.1.2 of 8.1, every release
-// from 8.2 on; every one before 8 is below it (minFFmpegMajor's old rule,
-// taken in).
+// The floor, 8.1.3 (the corrected ruling): every release below it is below
+// the floor, all of 8.0 and every one before 8 among them (minFFmpegMajor's
+// old rule, taken in); 8.1.3 and later of 8.1, and every release from 8.2
+// on, pass.
 func TestBelowFFmpegFloor(t *testing.T) {
 	for version, below := range map[string]bool{
-		"6.1.1": true, "7.1.3": true, "7.99.99": true, "8.0": true, "8.0.2": true, "8.0.3": false, "8.0.10": false,
-		"8.1": true, "8.1.1": true, "8.1.2": false, "8.1.3": false, "8.2": false, "8.2.0": false, "8.10": false,
+		"6.1.1": true, "7.1": true, "7.1.3": true, "7.99.99": true, "8.0": true, "8.0.2": true, "8.0.3": true, "8.0.10": true,
+		"8.1": true, "8.1.1": true, "8.1.2": true, "8.1.3": false, "8.1.4": false, "8.1.10": false, "8.2": false, "8.2.0": false, "8.10": false,
 		"9.0": false, "9.0.2": false, "10.0": false,
 	} {
 		r, ok := ffmpegVersion("ffmpeg version " + version + " Copyright")

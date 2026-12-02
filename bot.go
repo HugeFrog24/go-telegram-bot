@@ -547,7 +547,8 @@ func logSandbox(botID string, sandboxed bool, report sandboxReport) {
 // checkToolVersion runs the gate's version check (Ruling 12 item 6) once
 // the self-test passed, and reports whether video may stay on. A release
 // below the floor (ffmpegVersion, belowFFmpegFloor) turns it off, with one
-// line naming the version and the CVE, as a missing ffmpeg does (Task 8).
+// line naming the version, the floor and what the floor carries, as a
+// missing ffmpeg does (Task 8).
 // Otherwise it logs the version line; a line that names no release the
 // gate knows (a git build, a distribution's own version), or a run that
 // fails, only warns: the floor judges releases alone.
@@ -559,14 +560,14 @@ func checkToolVersion(botID string) bool {
 	}
 	release, known := ffmpegVersion(line)
 	if known && belowFFmpegFloor(release) {
-		InfoLogger.Printf("[%s] video: ffmpeg %s lacks the fix for %s (8.0.3 or later of 8.0, 8.1.2 or later of 8.1, or 8.2 or later has it); "+
-			"video watching is off", botID, release.version, ffmpegFloorCVE)
+		InfoLogger.Printf("[%s] video: ffmpeg %s is below %s, %s; video watching is off",
+			botID, release.version, ffmpegFloor, ffmpegFloorWhy)
 		return false
 	}
 	InfoLogger.Printf("[%s] video: %q", botID, line)
 	if !known {
-		ErrorLogger.Printf("[%s] Warning: video: ffmpeg of a version the bot cannot read; it may lack security fixes for untrusted media, "+
-			"the fix for %s among them (in 8.0.3 or later of 8.0, 8.1.2 or later of 8.1, or 8.2 or later)", botID, ffmpegFloorCVE)
+		ErrorLogger.Printf("[%s] Warning: video: ffmpeg of a version the bot cannot read; it may lack security fixes for untrusted media "+
+			"(%s, %s)", botID, ffmpegFloor, ffmpegFloorWhy)
 	}
 	return true
 }

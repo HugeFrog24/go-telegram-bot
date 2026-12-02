@@ -533,33 +533,35 @@ func stubVersion(t *testing.T, line string, err error) *atomic.Int32 {
 	return &runs
 }
 
-// The gate's ffmpeg floor (Task 8): a release it reads below the floor for
-// CVE-2026-30999 turns video off, with one line naming the version and the
-// CVE, as a missing ffmpeg does; a version it cannot read, or a version run
-// that fails, only warns; a missing ffprobe is off before any of it.
+// The gate's ffmpeg floor (Task 8, the corrected ruling): a release it reads
+// below 8.1.3 turns video off, with one line naming the version, the floor
+// and the fixes it carries, as a missing ffmpeg does; a version it cannot
+// read, or a version run that fails, only warns; a missing ffprobe is off
+// before any of it.
 func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	var logged, warned bytes.Buffer
 	prev, prevErr := InfoLogger, ErrorLogger
 	InfoLogger, ErrorLogger = log.New(&logged, "", 0), log.New(&warned, "", 0)
 	t.Cleanup(func() { InfoLogger, ErrorLogger = prev, prevErr })
-	const unread = "[video_gate_bot] Warning: video: ffmpeg of a version the bot cannot read; it may lack security fixes for untrusted media, " +
-		"the fix for CVE-2026-30999 among them (in 8.0.3 or later of 8.0, 8.1.2 or later of 8.1, or 8.2 or later)"
+	const unread = "[video_gate_bot] Warning: video: ffmpeg of a version the bot cannot read; it may lack security fixes for untrusted media " +
+		"(8.1.3, which carries the fixes for CVE-2026-40962, CVE-2026-30999 and others)"
 	for _, tc := range []struct {
 		name, line string
 		err        error
 		on         bool
 		warns      string
 	}{
-		{"8.0.2: off", "ffmpeg version 8.0.2 Copyright (c) 2000-2026 the FFmpeg developers", nil, false, ""},
-		{"8.0.3: on", "ffmpeg version 8.0.3 Copyright (c) 2000-2026 the FFmpeg developers", nil, true, ""},
-		{"8.1.1: off", "ffmpeg version 8.1.1 Copyright (c) 2000-2026 the FFmpeg developers", nil, false, ""},
-		{"8.1.2: on", "ffmpeg version 8.1.2 Copyright (c) 2000-2026 the FFmpeg developers", nil, true, ""},
+		{"7.1: off", "ffmpeg version 7.1 Copyright (c) 2000-2024 the FFmpeg developers", nil, false, ""},
+		{"8.0.3: off", "ffmpeg version 8.0.3 Copyright (c) 2000-2026 the FFmpeg developers", nil, false, ""},
+		{"8.0.10: off", "ffmpeg version 8.0.10 Copyright", nil, false, ""},
 		{"8.1, no patch number: off", "ffmpeg version 8.1 Copyright", nil, false, ""},
-		{"8.2: on", "ffmpeg version 8.2 Copyright (c) 2000-2026 the FFmpeg developers", nil, true, ""},
-		{"9.0.2: on", "ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers", nil, true, ""},
+		{"8.1.2: off", "ffmpeg version 8.1.2 Copyright (c) 2000-2026 the FFmpeg developers", nil, false, ""},
+		{"8.1.3: on", "ffmpeg version 8.1.3 Copyright (c) 2000-2026 the FFmpeg developers", nil, true, ""},
+		{"8.1.4: on", "ffmpeg version 8.1.4 Copyright (c) 2000-2026 the FFmpeg developers", nil, true, ""},
+		{"8.2: on", "ffmpeg version 8.2 Copyright", nil, true, ""},
+		{"9.0: on", "ffmpeg version 9.0 Copyright (c) 2000-2026 the FFmpeg developers", nil, true, ""},
 		{"9.1: on", "ffmpeg version 9.1 Copyright", nil, true, ""},
-		{"a tag build of 8.1.1: off", "ffmpeg version n8.1.1 Copyright", nil, false, ""},
-		{"7.1.3, before 8: off", "ffmpeg version 7.1.3 Copyright (c) 2000-2025 the FFmpeg developers", nil, false, ""},
+		{"a tag build of 8.1.2: off", "ffmpeg version n8.1.2 Copyright", nil, false, ""},
 		{"a distribution's 8.0.2: on, warned", "ffmpeg version 8.0.2-1ubuntu1 Copyright (c) 2000-2026 the FFmpeg developers", nil, true, unread},
 		{"a git build: on, warned", "ffmpeg version N-118000-gabcdef0123 Copyright (c) 2000-2026", nil, true, unread},
 		{"the version run fails: on, warned", "", errors.New("simulated: exit status 1"), true,
@@ -590,9 +592,9 @@ func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- unders
 			}
 			assert.Nil(t, b.video)
 			version := strings.Fields(tc.line)[2]
-			assert.Equal(t, []string{"[video_gate_bot] video: ffmpeg " + version + " lacks the fix for CVE-2026-30999 " +
-				"(8.0.3 or later of 8.0, 8.1.2 or later of 8.1, or 8.2 or later has it); video watching is off"}, videoLines(logged.String()),
-				"one line, naming the version and the CVE, and nothing of the sandbox's")
+			assert.Equal(t, []string{"[video_gate_bot] video: ffmpeg " + version + " is below 8.1.3, " +
+				"which carries the fixes for CVE-2026-40962, CVE-2026-30999 and others; video watching is off"}, videoLines(logged.String()),
+				"one line, naming the version, the floor and its fixes, and nothing of the sandbox's")
 		})
 	}
 
@@ -601,14 +603,14 @@ func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- unders
 	t.Run("below the floor under allow_unsandboxed: off, no grant kept", func(t *testing.T) {
 		onPath(t)
 		stubGate(t, func() (int, error) { return 0, errors.New("simulated: no Landlock") }, reporting(sandboxReport{Seccomp: true, TaskCap: true}))
-		stubVersion(t, "ffmpeg version 8.0.1 Copyright", nil)
+		stubVersion(t, "ffmpeg version 8.1.2 Copyright", nil)
 		before := unsandboxedGrants.Load()
 		logged.Reset()
 		warned.Reset()
 		b := videoGateBot(t, setupTestDB(t), &VideoConfig{AllowUnsandboxed: true})
 		assert.False(t, b.videoOn())
 		assert.Equal(t, before, unsandboxedGrants.Load(), "the grant goes with the gate")
-		assert.Contains(t, logged.String(), "[video_gate_bot] video: ffmpeg 8.0.1 lacks the fix for CVE-2026-30999")
+		assert.Contains(t, logged.String(), "[video_gate_bot] video: ffmpeg 8.1.2 is below 8.1.3, which carries the fixes for CVE-2026-40962")
 		assert.Empty(t, warned.String())
 	})
 
