@@ -4,7 +4,7 @@ package main
 
 // seccompNumbers numbers each system call the seccomp filter names, on
 // x86-64 and on AArch64 (-1: the call does not exist there), from the
-// kernel's tables as golang.org/x/sys v0.35.0 has them. The filter is built
+// kernel's tables as golang.org/x/sys v0.44.0 has them. The filter is built
 // from names (seccomp_linux.go), so that the tests can build and evaluate
 // AArch64's program on an x86-64 host too. Every number is checked against
 // x/sys at compile time: seccomp_linux_amd64_test.go on x86-64, and

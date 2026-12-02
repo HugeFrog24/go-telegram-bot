@@ -33,7 +33,7 @@ func landlockABI() (int, error) {
 	return int(abi), nil
 }
 
-// Landlock access rights x/sys v0.35.0 does not name yet (linux/landlock.h).
+// Landlock access rights x/sys v0.44.0 does not name yet (linux/landlock.h).
 const (
 	landlockAccessFSResolveUnix     = 1 << 16 // ABI 9: connecting to a pathname unix socket
 	landlockAccessNetBindUDP        = 1 << 2  // ABI 10
