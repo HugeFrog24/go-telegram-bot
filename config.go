@@ -45,6 +45,34 @@ type VideoConfig struct {
 	// exploit in a video could then read every bot's tokens, the chat
 	// database and other chats' media.
 	AllowUnsandboxed bool `json:"allow_unsandboxed,omitempty"`
+	// AcceptToolVersion names, exactly as -version prints it, the version of
+	// an ffmpeg or ffprobe build the gate cannot judge against the floor (a
+	// distribution's package, such as "6.1.1-3ubuntu5", or a build with no
+	// upstream number) that the operator vouches for: a string, or a list of
+	// two when ffmpeg's and ffprobe's differ. Matched whole, never as a
+	// prefix or a pattern; it never lets a release below the floor run
+	// (checkToolVersions). The name says what it does: it accepts a tool's
+	// version, one for the usual case of both tools from one package.
+	AcceptToolVersion acceptedVersions `json:"accept_tool_version,omitempty"`
+}
+
+// acceptedVersions is video.accept_tool_version: one version, as a JSON
+// string, or several, as a JSON array of strings.
+type acceptedVersions []string
+
+// UnmarshalJSON takes a string or an array of strings.
+func (a *acceptedVersions) UnmarshalJSON(data []byte) error {
+	var one string
+	if err := json.Unmarshal(data, &one); err == nil {
+		*a = acceptedVersions{one}
+		return nil
+	}
+	var many []string
+	if err := json.Unmarshal(data, &many); err != nil {
+		return errors.New("'video.accept_tool_version' must be a string or a list of strings")
+	}
+	*a = many
+	return nil
 }
 
 // The video block's defaults and inclusive bounds.
@@ -97,6 +125,22 @@ func (c VideoConfig) validate() error {
 		if f.value != 0 && (f.value < f.lo || f.value > f.hi) {
 			return fmt.Errorf("'video.%s' of %d is out of range: must be between %d and %d (or omitted for the default)",
 				f.key, f.value, f.lo, f.hi)
+		}
+	}
+	return c.AcceptToolVersion.validate()
+}
+
+// validate checks video.accept_tool_version: at most maxAcceptedVersions
+// versions, each 1 to maxAcceptedVersionLen bytes of printable ASCII with no
+// space, as a version token is.
+func (a acceptedVersions) validate() error {
+	if len(a) > maxAcceptedVersions {
+		return fmt.Errorf("'video.accept_tool_version' names %d versions: at most %d, one for ffmpeg and one for ffprobe", len(a), maxAcceptedVersions)
+	}
+	for _, v := range a {
+		if v == "" || len(v) > maxAcceptedVersionLen || strings.IndexFunc(v, func(r rune) bool { return r < '!' || r > '~' }) >= 0 {
+			return fmt.Errorf("'video.accept_tool_version' entry %q is not a version as -version prints it: "+
+				"1 to %d characters of printable ASCII, no space", v, maxAcceptedVersionLen)
 		}
 	}
 	return nil

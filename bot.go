@@ -397,9 +397,9 @@ func (b *Bot) videoOn() bool {
 	return b.video != nil
 }
 
-// The gate's Landlock probe, self-test and version run; variables so tests
+// The gate's Landlock probe, self-test and version runs; variables so tests
 // can stand in for a host without Landlock, for tools that cannot pass a
-// real self-test, or for another ffmpeg release.
+// real self-test, or for other ffmpeg and ffprobe builds.
 var (
 	gateSandbox  = sandboxAvailable
 	gateSelfTest = toolSelfTest
@@ -413,10 +413,13 @@ var (
 // install marker) can make their directories where the sandbox lets the
 // tools read them (videoJobsReady), the Landlock sandbox is there (or
 // video.allow_unsandboxed accepts its absence, with a loud warning), the
-// self-test passes through the production runner, and ffmpeg is no release
-// below the floor (checkToolVersion). Otherwise it returns nil,
-// logging why when the block asked for the feature: one line, naming the
-// cause (paths are configuration, not content).
+// self-test passes through the production runner, and neither ffmpeg nor
+// ffprobe is a release below the floor, a build the gate cannot judge that
+// video.accept_tool_version does not name, or a version run that failed
+// (checkToolVersions). Otherwise it returns nil, logging why when the block
+// asked for the feature: one line, naming the cause (paths are
+// configuration, not content), or one for each tool the version check
+// turned it off for.
 func resolveVideo(config *BotConfig, install string) *VideoConfig {
 	if config.Video == nil {
 		return nil
@@ -470,7 +473,7 @@ func resolveVideo(config *BotConfig, install string) *VideoConfig {
 		InfoLogger.Printf("[%s] video: the ffmpeg self-test failed: %v, stderr %q; video watching is off", config.ID, err, toolStderr(err))
 		return off()
 	}
-	if !checkToolVersion(config.ID) {
+	if !checkToolVersions(config.ID, config.Video.AcceptToolVersion) {
 		return off()
 	}
 	if noSandbox != nil {
@@ -542,34 +545,6 @@ func logSandbox(botID string, sandboxed bool, report sandboxReport) {
 	if toolMemoryCapped && !report.OOMScoreAdj {
 		InfoLogger.Printf("[%s] video: oom_score_adj could not be set; under memory pressure the OOM killer may pick the bot before ffmpeg", botID)
 	}
-}
-
-// checkToolVersion runs the gate's version check (Ruling 12 item 6) once
-// the self-test passed, and reports whether video may stay on. A release
-// below the floor (ffmpegVersion, belowFFmpegFloor) turns it off, with one
-// line naming the version, the floor and what the floor carries, as a
-// missing ffmpeg does (Task 8).
-// Otherwise it logs the version line; a line that names no release the
-// gate knows (a git build, a distribution's own version), or a run that
-// fails, only warns: the floor judges releases alone.
-func checkToolVersion(botID string) bool {
-	line, err := gateVersion(context.Background())
-	if err != nil {
-		ErrorLogger.Printf("[%s] Warning: video: could not read the ffmpeg version: %v", botID, err)
-		return true
-	}
-	release, known := ffmpegVersion(line)
-	if known && belowFFmpegFloor(release) {
-		InfoLogger.Printf("[%s] video: ffmpeg %s is below %s, %s; video watching is off",
-			botID, release.version, ffmpegFloor, ffmpegFloorWhy)
-		return false
-	}
-	InfoLogger.Printf("[%s] video: %q", botID, line)
-	if !known {
-		ErrorLogger.Printf("[%s] Warning: video: ffmpeg of a version the bot cannot read; it may lack security fixes for untrusted media "+
-			"(%s, %s)", botID, ffmpegFloor, ffmpegFloorWhy)
-	}
-	return true
 }
 
 // videoJobsLogged makes logVideoJobs log once in the process.

@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -1098,12 +1099,13 @@ func TestValidateConfig_Video(t *testing.T) { //NOSONAR go:S100 -- underscore se
 
 func TestVideoConfig_WithDefaults(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	want := VideoConfig{MaxDurationSeconds: 600, SheetFrames: 12, MaxLookups: 6, MaxFramesPerLookup: 12, RetentionHours: 24}
-	if got := (VideoConfig{}).withDefaults(); got != want {
+	if got := (VideoConfig{}).withDefaults(); !reflect.DeepEqual(got, want) {
 		t.Errorf("VideoConfig{}.withDefaults() = %+v, want %+v", got, want)
 	}
 
-	set := VideoConfig{MaxDurationSeconds: 30, SheetFrames: 8, MaxLookups: 2, MaxFramesPerLookup: 4, RetentionHours: 1, FontFile: "f.ttf"}
-	if got := set.withDefaults(); got != set {
+	set := VideoConfig{MaxDurationSeconds: 30, SheetFrames: 8, MaxLookups: 2, MaxFramesPerLookup: 4, RetentionHours: 1, FontFile: "f.ttf",
+		AcceptToolVersion: acceptedVersions{"6.1.1-3ubuntu5"}}
+	if got := set.withDefaults(); !reflect.DeepEqual(got, set) {
 		t.Errorf("withDefaults() = %+v, want the set values %+v kept", got, set)
 	}
 

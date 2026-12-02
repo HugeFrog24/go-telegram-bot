@@ -181,11 +181,14 @@ func sandboxUsable(abi int, err error) error {
 // sandboxGapList is what the sandbox's two layers may leave open: what each
 // Landlock ABI cannot deny, and whether the seccomp allowlist denies it
 // instead (Ruling 18 items 1 and 4, Ruling 19 item 8). Without Landlock the
-// tool reaches every file the bot's user may, though not the bot's own
+// tool reaches every file the bot's user may. Not the bot's own
 // /proc/<pid>/environ or memory: the bot's process is not dumpable
 // (hardenProcess) and the tool holds no capability (dropCapabilities), so
 // the kernel gives those files to root and refuses the tool access to its
-// memory. Neither layer hides a file's metadata from a read by
+// memory. But it does reach the environment of every dumpable process of
+// the bot's user, and under Docker's init (the compose file's init: true)
+// PID 1, docker-init, is one, holding the same environment as the bot
+// (task 8 round 2). Neither layer hides a file's metadata from a read by
 // path (stat, access, readlink, statfs), which the tools use, nor whether a
 // process exists (a stat of /proc/<pid>), nor keeps the parent-death signal
 // (Ruling 19 item 1): the filter refuses
@@ -204,7 +207,8 @@ var sandboxGapList = []struct {
 	seccomp bool // whether the seccomp filter denies it
 	what    string
 }{
-	{1, false, "files: reading, writing and running any the bot's user may"},
+	{1, false, "files: reading, writing and running any the bot's user may, the environment of each dumpable process of that user among them " +
+		"(under Docker's init, PID 1, which holds the bot's environment)"},
 	{3, false, "file truncation"},
 	{4, true, "TCP"},
 	{6, true, "abstract unix sockets and signals"},
