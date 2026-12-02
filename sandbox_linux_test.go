@@ -1070,8 +1070,10 @@ func TestKernelUIDTasks_Terminates(t *testing.T) { //NOSONAR go:S100 -- undersco
 	assert.LessOrEqual(t, *calls, maxTaskProbes)
 }
 
-// A tool can fill only 64 of its user's pending-signal quota (Ruling 21
-// item 1). The quota is per kernel uid, shared with the bot, the host and
+// A tool queues real-time signals to itself only while its user's
+// pending-signal count is under 64 (Ruling 21 item 1; legacy ones sent with
+// kill() are counted past that, one of each at a time: toolPendingSignals'
+// comment). The count is per kernel uid, shared with the bot, the host and
 // other containers (and root's under the root opt-out); the kernel compares
 // the user's count with the receiver's RLIMIT_SIGPENDING, so a tool that
 // queues real-time signals to itself stops there. Without the cap the blind

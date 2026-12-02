@@ -277,8 +277,9 @@ func probeDemuxer(abs string, formats []string) (string, error) {
 		return "", fmt.Errorf("%w: %w", errMediaUnreadable, err)
 	}
 	defer func() { _ = f.Close() }()
-	if opened, err := f.Stat(); err != nil || !os.SameFile(info, opened) {
-		return "", fmt.Errorf("%w: the file changed as it was opened (%w)", errMediaUnreadable, err)
+	opened, err := f.Stat()
+	if err = openedAsStated(info, opened, err); err != nil {
+		return "", err
 	}
 	head := make([]byte, probeMagicLen)
 	switch _, err := io.ReadFull(f, head); {
@@ -295,6 +296,21 @@ func probeDemuxer(abs string, formats []string) (string, error) {
 		return "", fmt.Errorf("%w: %s is not a container for this kind", errUnsupportedMedia, demuxer)
 	}
 	return demuxer, nil
+}
+
+// openedAsStated checks the file probeDemuxer opened, whose Stat gave opened
+// and err, against what Lstat stated of its path, info: errMediaUnreadable
+// when the Stat failed (wrapping its error) or the file is another one,
+// swapped in between (blind Task 2b r5 #4: that message once wrapped the
+// nil error, "%!w(<nil>)").
+func openedAsStated(info, opened os.FileInfo, err error) error {
+	switch {
+	case err != nil:
+		return fmt.Errorf("%w: the opened file could not be stated: %w", errMediaUnreadable, err)
+	case !os.SameFile(info, opened):
+		return fmt.Errorf("%w: the file changed as it was opened", errMediaUnreadable)
+	}
+	return nil
 }
 
 // probeStream is one stream of ffprobe's JSON output.

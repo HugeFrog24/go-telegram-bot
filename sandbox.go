@@ -194,14 +194,16 @@ func sandboxUsable(abi int, err error) error {
 // (Ruling 19 item 1): the filter refuses
 // prctl(PR_SET_PDEATHSIG), but the signal is per task and a new thread has
 // none, so a thread the tool starts can exec it again without one, and
-// de_thread keeps its PID. That orphan keeps Landlock, the filter, the
-// rlimits, its PID and its group; it outlives only a bot that dies, and only
-// outside a supervisor: Docker's PID namespace and systemd's default
-// KillMode=control-group kill it. Without the filter (the opt-out) the tool
-// can also fork, and a child that calls setsid leaves the group, so it
-// outlives the run even while the bot lives, with a fresh RLIMIT_CPU budget
-// (Ruling 21 item 2); the entry that is always printed does not claim the
-// group kill covers it.
+// de_thread keeps its PID. That orphan keeps the layers it ran under (in the
+// whole sandbox, Landlock and the filter; under the opt-out, those the host
+// had, perhaps neither), the rlimits, its PID and its group; it outlives
+// only a bot that dies, and only outside a supervisor: Docker's PID
+// namespace and systemd's default KillMode=control-group kill it. Without
+// the filter (the opt-out) the tool can also clear the signal itself, and
+// fork, and a child that calls setsid leaves the group, so it outlives the
+// run even while the bot lives, with a fresh RLIMIT_CPU budget (Ruling 21
+// item 2); the entry that is always printed does not claim the group kill
+// covers it, nor that the orphan is sandboxed.
 var sandboxGapList = []struct {
 	abi     int  // the Landlock ABI that denies it; 0 for none
 	seccomp bool // whether the seccomp filter denies it
@@ -211,7 +213,8 @@ var sandboxGapList = []struct {
 		"(under Docker's init, PID 1, which holds the bot's environment)"},
 	{3, false, "file truncation"},
 	{4, true, "TCP"},
-	{6, true, "abstract unix sockets and signals"},
+	{6, true, "abstract unix sockets, and signals to other processes of the user, which may fill the user's pending-signal count " +
+		"up to the receivers' own limits"},
 	{9, true, "pathname unix sockets"},
 	{10, true, "UDP"},
 	{0, true, "other processes' resource limits, priority and CPU affinity"},
@@ -223,9 +226,12 @@ var sandboxGapList = []struct {
 	{0, true, "every other system call (ptrace, namespaces, io_uring, bpf)"},
 	{0, false, "file and process metadata (stat: whether a path exists, its size and times, and through /proc/<pid> whether a process does)"},
 	{0, false, "readlink targets and statfs"},
-	{0, false, "the parent-death signal, which a thread the tool starts drops by exec: a tool that outlives a dead bot, still sandboxed, " +
-		"ends only with Docker's PID namespace or a systemd unit's control-group kill"},
-	{0, false, "the user's pending-signal quota, which the tool shares but may fill only to 64 queued signals (RLIMIT_SIGPENDING)"},
+	{0, false, "the parent-death signal, which a thread the tool starts drops by exec (and which, without the filter, the tool can clear): " +
+		"a tool may outlive a dead bot, under the layers and limits it ran with, until Docker's PID namespace or a systemd unit's " +
+		"control-group kill ends it"},
+	{0, false, "the user's pending-signal count, which the tool shares: real-time signals are queued to the tool only while that count " +
+		"is under 64 (RLIMIT_SIGPENDING), but legacy ones that kill() or the kernel sends it are queued past that and counted, " +
+		"at most one of each at a time for the process and for each thread (a run reached 92)"},
 }
 
 // The task cap's gap (Ruling 19 items 2 and 4): RLIMIT_NPROC is per user, so

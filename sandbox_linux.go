@@ -51,13 +51,21 @@ const sandboxHelper = true
 const toolOpenFiles = 64
 
 // toolPendingSignals is RLIMIT_SIGPENDING inside the sandbox (Ruling 21 item
-// 1). The quota is per kernel uid, shared with the bot, the host and other
+// 1). The count is per kernel uid, shared with the bot, the host and other
 // containers (root's, under the root opt-out), and the kernel compares the
 // user's count of queued signals with the receiver's limit, so a tool that
-// queues real-time signals to itself stops at 64 instead of the user's
-// whole quota, which once full fails timer_create and sigqueue in every
-// other process of the user. Legacy signals are delivered past it, without
-// their siginfo; nothing the tools run queues real-time signals.
+// queues real-time signals to itself stops once the count reaches 64,
+// instead of filling the user's whole quota, which once full fails
+// timer_create and sigqueue in every other process of the user. The limit
+// does not bound the count, though: a legacy signal sent with kill(), or by
+// the kernel, is queued past it and counted, at most one of each at a time
+// for the process and for each thread (sigq.c in probes/task9: 64, then 92
+// after one kill() of each legacy signal; task-2b-review-r5.md measured
+// 89); one sent past it with tgkill or tkill is delivered without its
+// siginfo and not counted. Signals the tool sends another process are
+// counted against that process's limit: the filter, or Landlock from ABI 6,
+// keeps the tool from sending any (sandboxGapList). Nothing the tools run
+// queues real-time signals.
 const toolPendingSignals = 64
 
 // toolLockedMemory is RLIMIT_MEMLOCK inside the sandbox, in bytes (Ruling 19

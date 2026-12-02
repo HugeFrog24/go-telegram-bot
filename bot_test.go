@@ -566,9 +566,17 @@ const (
 		"every other system call (ptrace, namespaces, io_uring, bpf); "
 	gapAlways = "file and process metadata (stat: whether a path exists, its size and times, and through /proc/<pid> whether a process does); " +
 		"readlink targets and statfs; " +
-		"the parent-death signal, which a thread the tool starts drops by exec: a tool that outlives a dead bot, still sandboxed, " +
-		"ends only with Docker's PID namespace or a systemd unit's control-group kill; " +
-		"the user's pending-signal quota, which the tool shares but may fill only to 64 queued signals (RLIMIT_SIGPENDING)"
+		"the parent-death signal, which a thread the tool starts drops by exec (and which, without the filter, the tool can clear): " +
+		"a tool may outlive a dead bot, under the layers and limits it ran with, until Docker's PID namespace or a systemd unit's " +
+		"control-group kill ends it; " +
+		"the user's pending-signal count, which the tool shares: real-time signals are queued to the tool only while that count " +
+		"is under 64 (RLIMIT_SIGPENDING), but legacy ones that kill() or the kernel sends it are queued past that and counted, " +
+		"at most one of each at a time for the process and for each thread (a run reached 92)"
+	// Signals to other processes: only without the filter, below Landlock
+	// ABI 6, which scopes them (T9-8.1: the always-printed entry's 64 is
+	// the tool's own limit, not a bound on what it adds to the count here).
+	gapSignals = "abstract unix sockets, and signals to other processes of the user, which may fill the user's pending-signal count " +
+		"up to the receivers' own limits (ABI 6)"
 	gapPool = "the user's task pool: RLIMIT_NPROC counts every task of the bot's user, so a compromised tool can take what is left of it " +
 		"while other runs are going and make them fail until it ends, on any host, as every host runs two or more at once"
 	gapThreads = "threads: RLIMIT_NPROC does not bind the bot's user (root), so a tool can start them until the host, " +
@@ -584,9 +592,9 @@ func TestSandboxGaps(t *testing.T) {
 		assert.Equal(t, full, sandboxGaps(sandboxReport{ABI: abi, Seccomp: true, TaskCap: true}), "ABI %d with the filter", abi)
 	}
 	// Without the filter (Landlock from ABI 3, under the opt-out).
-	assert.Equal(t, "TCP (ABI 4); abstract unix sockets and signals (ABI 6); pathname unix sockets (ABI 9); UDP (ABI 10); "+
+	assert.Equal(t, "TCP (ABI 4); "+gapSignals+"; pathname unix sockets (ABI 9); UDP (ABI 10); "+
 		gapFilterOnly+full, sandboxGaps(sandboxReport{ABI: 3, TaskCap: true}))
-	assert.Equal(t, "abstract unix sockets and signals (ABI 6); pathname unix sockets (ABI 9); UDP (ABI 10); "+gapFilterOnly+full,
+	assert.Equal(t, gapSignals+"; pathname unix sockets (ABI 9); UDP (ABI 10); "+gapFilterOnly+full,
 		sandboxGaps(sandboxReport{ABI: 4, TaskCap: true}))
 	assert.Equal(t, "pathname unix sockets (ABI 9); UDP (ABI 10); "+gapFilterOnly+full, sandboxGaps(sandboxReport{ABI: 7, TaskCap: true}))
 	assert.Equal(t, "UDP (ABI 10); "+gapFilterOnly+full, sandboxGaps(sandboxReport{ABI: 9, TaskCap: true}))
@@ -596,12 +604,12 @@ func TestSandboxGaps(t *testing.T) {
 	// Without Landlock: the filter alone, then nothing but the limits.
 	assert.Equal(t, gapFiles+"; file truncation (ABI 3); "+full, sandboxGaps(sandboxReport{Seccomp: true, TaskCap: true}),
 		"the filter alone, under video.allow_unsandboxed")
-	assert.Equal(t, gapFiles+"; file truncation (ABI 3); TCP (ABI 4); abstract unix sockets and signals (ABI 6); "+
+	assert.Equal(t, gapFiles+"; file truncation (ABI 3); TCP (ABI 4); "+gapSignals+"; "+
 		"pathname unix sockets (ABI 9); UDP (ABI 10); "+gapFilterOnly+full, sandboxGaps(sandboxReport{TaskCap: true}))
 	// A task cap that binds no user (root, under the opt-out).
 	assert.Equal(t, gapAlways+"; "+gapThreads, sandboxGaps(sandboxReport{ABI: 7, Seccomp: true}))
 	for _, gaps := range []string{sandboxGaps(sandboxReport{ABI: 3, Seccomp: true}), sandboxGaps(sandboxReport{Seccomp: true})} {
-		assert.NotContains(t, gaps, "signals;")
+		assert.NotContains(t, gaps, "signals to other processes")
 	}
 }
 

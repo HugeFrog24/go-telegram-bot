@@ -374,6 +374,29 @@ func TestProbeDemuxer_ErrorClasses(t *testing.T) { //NOSONAR go:S100 -- undersco
 	}
 }
 
+// The probe's check of the file it opened against the path's Lstat: another
+// file swapped in between, or a Stat that fails, is errMediaUnreadable, and
+// its message wraps no nil error (blind Task 2b r5 #4, scoped r5 Minor 2:
+// "the file changed as it was opened (%!w(<nil>))").
+func TestOpenedAsStated(t *testing.T) {
+	a, err := os.Lstat(textFixture(t, "a", "GIF89a"))
+	require.NoError(t, err)
+	b, err := os.Lstat(textFixture(t, "b", "GIF89a"))
+	require.NoError(t, err)
+	require.NoError(t, openedAsStated(a, a, nil), "the same file")
+
+	err = openedAsStated(a, b, nil)
+	require.ErrorIs(t, err, errMediaUnreadable)
+	assert.Equal(t, "cannot read the media file: the file changed as it was opened", err.Error())
+
+	failed := errors.New("simulated: fstat failed")
+	err = openedAsStated(a, nil, failed)
+	require.ErrorIs(t, err, errMediaUnreadable)
+	require.ErrorIs(t, err, failed, "the cause is wrapped")
+	assert.Equal(t, "cannot read the media file: the opened file could not be stated: simulated: fstat failed", err.Error())
+	assert.NotContains(t, err.Error(), "%!")
+}
+
 // A tool's exit status 125 is the sandbox helper's refusal, a bot-side
 // condition, wherever a helper runs (errSandboxRefused); neither ffmpeg nor
 // ffprobe exits with it (Ruling 21 item 5). Any other failure, and 125 where
