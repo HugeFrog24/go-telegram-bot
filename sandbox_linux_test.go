@@ -649,7 +649,7 @@ func TestMediaSandbox_FileAccess(t *testing.T) { //NOSONAR go:S100 -- underscore
 // are tried at ABI 4 too, where Landlock does not scope them, so the filter
 // alone keeps the bot and other processes safe.
 func TestMediaSandbox_Seccomp(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	requireLandlock(t)
+	abi := requireLandlock(t)
 	for _, name := range []string{"sandbox-probe", "noseccomp-sandbox-probe", "abi4-sandbox-probe", "noseccomp-abi4-sandbox-probe"} {
 		standInTool(t, name)
 	}
@@ -668,6 +668,33 @@ func TestMediaSandbox_Seccomp(t *testing.T) { //NOSONAR go:S100 -- underscore se
 		_, err := runTool(ctx, tool, inputDir(t), "", args)
 		assert.NoError(t, err, "%s without the filter: %q", what, toolStderr(err))
 	}
+	// unfiltered is the control for what Landlock itself denies from ABI
+	// from on, and reports how many of its tries got through: from ABI 9
+	// Landlock refuses connecting to a pathname unix socket made outside
+	// the tool's domain (LANDLOCK_ACCESS_FS_RESOLVE_UNIX, EACCES), and from
+	// ABI 10 a UDP socket's bind and its connect or send
+	// (LANDLOCK_ACCESS_NET_BIND_UDP, LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP):
+	// the kernel's Landlock documentation, "Pathname UNIX sockets (ABI < 9)"
+	// and "UDP bind, connect and send* (ABI < 10)". The helper handles both
+	// where the kernel has them (landlockAccess) and grants neither. So
+	// there the try without the filter is Landlock's own refusal, and the
+	// control that the filter refuses it runs with Landlock held to ABI 4,
+	// which restricts neither; below, both work.
+	unfiltered := func(what string, from int, args ...string) int32 {
+		t.Helper()
+		works(what+" at ABI 4", "noseccomp-abi4-sandbox-probe", args...)
+		if abi < from {
+			works(what, "noseccomp-sandbox-probe", args...)
+			return 2
+		}
+		out, err := runTool(ctx, "noseccomp-sandbox-probe", inputDir(t), "", args)
+		var te *toolError
+		if assert.ErrorAs(t, err, &te, "%s without the filter at ABI %d: Landlock's refusal", what, abi) {
+			assert.Regexp(t, "permission denied|operation not permitted", te.Stderr(), what)
+		}
+		assert.Empty(t, out, what)
+		return 1
+	}
 
 	udp, err := net.ListenPacket("udp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -683,8 +710,8 @@ func TestMediaSandbox_Seccomp(t *testing.T) { //NOSONAR go:S100 -- underscore se
 		}
 	}()
 	denied("UDP", "sandbox-probe", "udp", udp.LocalAddr().String())
-	works("UDP", "noseccomp-sandbox-probe", "udp", udp.LocalAddr().String())
-	assert.Eventually(t, func() bool { return datagrams.Load() == 1 }, 2*time.Second, 10*time.Millisecond, "only the unfiltered datagram arrived")
+	sent := unfiltered("UDP", 10, "udp", udp.LocalAddr().String())
+	assert.Eventually(t, func() bool { return datagrams.Load() == sent }, 2*time.Second, 10*time.Millisecond, "only the unfiltered datagrams arrived")
 
 	sock := filepath.Join(t.TempDir(), "bus")
 	ln, err := net.Listen("unix", sock)
@@ -702,8 +729,8 @@ func TestMediaSandbox_Seccomp(t *testing.T) { //NOSONAR go:S100 -- underscore se
 		}
 	}()
 	denied("pathname unix connect", "sandbox-probe", "unix", sock)
-	works("pathname unix connect", "noseccomp-sandbox-probe", "unix", sock)
-	assert.Eventually(t, func() bool { return connections.Load() == 1 }, 2*time.Second, 10*time.Millisecond, "only the unfiltered connection arrived")
+	connected := unfiltered("pathname unix connect", 9, "unix", sock)
+	assert.Eventually(t, func() bool { return connections.Load() == connected }, 2*time.Second, 10*time.Millisecond, "only the unfiltered connections arrived")
 
 	for _, action := range []string{"netlink", "fork", "setpgid"} {
 		denied(action, "sandbox-probe", action)

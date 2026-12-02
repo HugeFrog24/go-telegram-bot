@@ -529,8 +529,7 @@ func TestSandboxUsable(t *testing.T) {
 // what one layer, or none, leaves open (Rulings 18 item 4, 19 items 1, 2
 // and 8).
 const (
-	gapFiles = "files: reading, writing and running any the bot's user may, /proc/<bot>/environ (any token in the bot's environment) " +
-		"among them, and /proc/<bot>/mem where Yama's ptrace_scope is 0 (ABI 1)"
+	gapFiles      = "files: reading, writing and running any the bot's user may (ABI 1)"
 	gapFilterOnly = "other processes' resource limits, priority and CPU affinity; " +
 		"file metadata changes (mode, owner, times, extended attributes); SysV IPC, inotify and fanotify; " +
 		"ioctl requests (TIOCSTI among them), priority-inheriting futexes and other prctl options; " +

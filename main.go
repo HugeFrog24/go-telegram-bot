@@ -19,6 +19,11 @@ func main() {
 	}
 
 	initLoggers()
+	// Before the bot makes or opens anything: its files its user's alone,
+	// and its process not dumpable (harden_linux.go).
+	if err := hardenProcess(); err != nil {
+		ErrorLogger.Printf("Warning: %v; the bot's /proc/<pid> files stay readable by its user", err)
+	}
 
 	InfoLogger.Println("Starting Telegram Bot Application")
 
