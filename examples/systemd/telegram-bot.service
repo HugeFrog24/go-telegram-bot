@@ -68,7 +68,8 @@ TasksMax=384
 # run's a customer's video.
 LimitCORE=0
 # Every file and directory the bot makes (its database and its log, the
-# stored videos) is its user's alone.
+# stored videos) is its user's alone. (The bot sets the same umask itself
+# as it starts.)
 UMask=0077
 # The whole file system is read-only for the service, but for the data
 # directory below and the private /tmp and /var/tmp above. The config files
@@ -224,13 +225,22 @@ IPAddressDeny=link-local multicast
 # Not set: a general SystemCallFilter= allow list (it risks the self-test
 # of the bot's own seccomp and Landlock; the deny list above is not one),
 # ProcSubset=pid (Go, ffmpeg may read more of /proc).
-# Optional: a memory limit for the service (the bot and its ffmpeg runs).
-# Measured: each ffprobe or ffmpeg run peaks at 48-124 MiB resident, about
-# 250 MiB at worst with the two video job slots busy; the bot's own Go heap
-# grows by about 40 MiB a video job, 80 MiB with both; a /tmp on tmpfs
-# counts as well. ffmpeg is the OOM killer's first pick, but a limit too
-# low still fails videos, so leave headroom:
-# MemoryMax=768M
+# Optional: a memory limit for the service (the bot and its ffmpeg runs),
+# yours to decide. Each ffmpeg or ffprobe run has an address-space cap:
+# 1.5 GiB for a video's and a frame lookup's, 768 MiB for a video
+# sticker's. Up to 3 CPUs the bot runs one video job, one sticker job and
+# one lookup at once (3.75 GiB of caps), from 4 CPUs two video jobs (5.25
+# GiB). Measured resident on Linux: 48-124 MiB an ordinary run, 56-63 MiB
+# a real sticker; about 650 MiB a crafted sticker on Alpine (360 MiB on
+# Ubuntu) and about 580 MiB a lookup into a crafted 4096x4096 video; a
+# video's, a sticker's and a lookup's run at once, on 2 CPUs, 1465-1627 MiB
+# together. The bot's own Go heap grows by about 40 MiB a video job, and a
+# /tmp on tmpfs counts as well. A limit that never cuts a run short is the
+# runs at once x 1.5 GiB + 512 MiB: 5 GiB up to 3 CPUs, 6.5 GiB from 4 (the
+# README's video "Memory"). Below it a crafted file can take the service
+# to the limit, where the OOM killer takes an ffmpeg run first, and that
+# video, sticker or lookup fails:
+# MemoryMax=5G
 
 [Install]
 # The bot will start automatically at system boot

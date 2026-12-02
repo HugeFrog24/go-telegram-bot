@@ -78,9 +78,11 @@ services:
       #   sudo chmod 0660 config/mybot.json
       - ./config:/app/config:ro
       # Bind mount for persistent database storage. The bot runs as uid and
-      # gid 1001, which must own ./data, private to it (mode 0700: the
-      # container's umask is 0022, so SQLite makes its files readable by
-      # all). Before the first start, check that no account or group on
+      # gid 1001, which must own ./data, private to it (mode 0700: before
+      # this version the bot ran with the container's umask, 0022, and
+      # SQLite made its files readable by all; the bot now sets umask 0077
+      # itself, but files keep the modes they have). Before the first
+      # start, check that no account or group on
       # this host has id 1001 (getent passwd 1001 and getent group 1001 must
       # print nothing), then:
       #   sudo install -d -m 0700 -o 1001 -g 1001 data
@@ -180,14 +182,22 @@ services:
     ulimits:
       core: 0
 
-    # Optional: a memory limit. Measured: each ffprobe or ffmpeg run peaks
-    # at 48-124 MiB resident, about 250 MiB at worst with the two video job
-    # slots busy; the bot's own Go heap grows by about 40 MiB a video job,
-    # 80 MiB with both; the tmpfs mounts count against the limit too (up to
-    # 64 MiB for /tmp, 64 MiB for /var/tmp). ffmpeg is the OOM
-    # killer's first pick, but a limit too low still fails videos, so leave
-    # headroom:
-    # mem_limit: 768m
+    # Optional: a memory limit, yours to decide. Each ffmpeg or ffprobe run
+    # has an address-space cap: 1.5 GiB for a video's and a frame lookup's,
+    # 768 MiB for a video sticker's. Up to 3 CPUs the bot runs one video
+    # job, one sticker job and one lookup at once (3.75 GiB of caps), from
+    # 4 CPUs two video jobs (5.25 GiB). Measured resident on Linux: 48-124
+    # MiB an ordinary run, 56-63 MiB a real sticker; about 650 MiB a crafted
+    # sticker on Alpine (360 MiB on Ubuntu) and about 580 MiB a lookup into a
+    # crafted 4096x4096 video; a video's, a sticker's and a lookup's run at
+    # once, on 2 CPUs, 1465-1627 MiB together. The bot's own Go heap grows
+    # by about 40 MiB a video job, and the tmpfs mounts count too (up to 64
+    # MiB for /tmp, 64 MiB for /var/tmp). A limit that never cuts a run
+    # short is the runs at once x 1.5 GiB + 512 MiB: 5 GiB up to 3 CPUs,
+    # 6.5 GiB from 4 (the README's video "Memory"). Below it a crafted
+    # file can take the container to the limit, where the OOM killer takes
+    # an ffmpeg run first, and that video, sticker or lookup fails:
+    # mem_limit: 5g
 
     # Health check
     healthcheck:
