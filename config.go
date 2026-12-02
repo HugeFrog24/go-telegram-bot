@@ -45,12 +45,15 @@ type VideoConfig struct {
 	// exploit in a video could then read every bot's tokens, the chat
 	// database and other chats' media.
 	AllowUnsandboxed bool `json:"allow_unsandboxed,omitempty"`
-	// AcceptToolVersion names, exactly as -version prints it, the version of
-	// an ffmpeg or ffprobe build the gate cannot judge against the floor (a
-	// distribution's package, such as "6.1.1-3ubuntu5", or a build with no
-	// upstream number) that the operator vouches for: a string, or a list of
-	// two when ffmpeg's and ffprobe's differ. Matched whole, never as a
-	// prefix or a pattern; it never lets a release below the floor run
+	// AcceptToolVersion names, exactly as the gate's log line gives it (the
+	// version -version prints, and, for libraries other than the build's,
+	// "@" and each one as it runs: acceptKey), a build of ffmpeg or ffprobe
+	// the gate cannot judge against the floor (a distribution's package in
+	// one of the forms it knows, a build with no upstream number, a
+	// pre-release) that the operator vouches carries the fixes the floor's
+	// releases carry (floorFixes): a string, or a list of two when ffmpeg's
+	// and ffprobe's differ; null is unset. Matched whole, never as a prefix
+	// or a pattern; it never lets a release below its branch's floor run
 	// (checkToolVersions). The name says what it does: it accepts a tool's
 	// version, one for the usual case of both tools from one package.
 	AcceptToolVersion acceptedVersions `json:"accept_tool_version,omitempty"`
@@ -60,8 +63,13 @@ type VideoConfig struct {
 // string, or several, as a JSON array of strings.
 type acceptedVersions []string
 
-// UnmarshalJSON takes a string or an array of strings.
+// UnmarshalJSON takes a string or an array of strings; null is unset, as an
+// absent key is.
 func (a *acceptedVersions) UnmarshalJSON(data []byte) error {
+	if string(bytes.TrimSpace(data)) == "null" {
+		*a = nil
+		return nil
+	}
 	var one string
 	if err := json.Unmarshal(data, &one); err == nil {
 		*a = acceptedVersions{one}

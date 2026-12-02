@@ -62,10 +62,11 @@ func tokens(ffmpeg, ffprobe string) func(string) (string, error) {
 }
 
 // testAcceptedTools is what the test's video block accepts for the real
-// ffmpeg and ffprobe on PATH (videoGateBot): the version of each that the
-// gate cannot judge (a distribution's package, as Ubuntu's in CI and in
-// gtb-test-ubuntu), read by running it directly; nil where the gate judges
-// both, or where they are not there to run.
+// ffmpeg and ffprobe on PATH (videoGateBot): the key of each that the gate
+// cannot judge (a distribution's package, as Ubuntu's in CI and in
+// gtb-test-ubuntu; with its libraries, should they differ from its build's:
+// acceptKey), read by running it directly; nil where the gate judges both,
+// or where they are not there to run.
 func testAcceptedTools(t *testing.T) acceptedVersions {
 	t.Helper()
 	var accept acceptedVersions
@@ -79,8 +80,8 @@ func testAcceptedTools(t *testing.T) acceptedVersions {
 			continue
 		}
 		r := judgeToolVersion(tool, string(out))
-		if (r.verdict == versionDistro || r.verdict == versionUnread) && r.token != "" && !slices.Contains(accept, r.token) {
-			accept = append(accept, r.token)
+		if key := r.acceptKey(); (r.verdict == versionDistro || r.verdict == versionUnread) && r.token != "" && !slices.Contains(accept, key) {
+			accept = append(accept, key)
 		}
 	}
 	return accept
@@ -108,70 +109,128 @@ func linesWith(logged, part string) []string {
 	return lines
 }
 
-// The verdicts of a version's token (Task 8 round 2, "Judge builds, opt-in
-// for distros"): a release's own number, and a builder's suffix after it,
-// judged against the floor; each distribution's form, not judged; no
-// upstream number, an unreadable token, mismatched libraries or no version
-// line, not judged. The blind review's list is among them.
+// The verdicts of a version's token (Task 8 rounds 2 and 3, "Judge builds,
+// opt-in for distros"): a release's own number, and a builder's suffix after
+// it, judged against its branch's floor; each distribution's form, not
+// judged; no upstream number, a pre-release or snapshot, or an unreadable
+// token, not judged. The blind r2 review's token battery is among them.
 func TestJudgeToolVersion(t *testing.T) {
 	const (
 		pass, below, distro, unread = versionPasses, versionBelow, versionDistro, versionUnread
 	)
+	const pre = "a pre-release or snapshot"
 	for _, tc := range []struct {
 		token   string
 		verdict versionVerdict
 		why     string
 	}{
-		// Releases, and builders' suffixes, judged by the upstream number.
+		// Releases, and builders' suffixes, judged by the upstream number
+		// against their branch's floor (branchFloors).
 		{"8.1.3", pass, ""},
 		{"n8.1.3", pass, ""},
 		{"8.1.4", pass, ""},
-		{"8.2", pass, ""},
-		{"9.0", pass, ""},
+		{"8.1.10", pass, ""},
+		{"9.0.2", pass, ""},
+		{"9.0.3", pass, ""},
 		{"9.1", pass, ""},
+		{"9.2", pass, ""},
 		{"10.0.1", pass, ""},
+		{"9999.0", pass, ""},
 		{"8.1.2", below, ""},
 		{"8.1", below, ""},
+		{"9.0", below, ""},
+		{"9.0.1", below, ""},
+		{"n9.0.1", below, ""},
+		{"9.0.1-static", below, ""},
+		{"8.0.4", below, ""},
 		{"8.0.3", below, ""},
 		{"n8.0.1", below, ""},
-		{"8.0.2", below, ""},
+		{"7.1.6", below, ""},
 		{"7.1", below, ""},
+		{"8.2", below, ""},
+		{"8.10.0", below, ""},
 		{"9.0.2-essentials_build-www.gyan.dev", pass, ""},
 		{"9.1-full_build-www.gyan.dev", pass, ""},
 		{"8.1.3-static", pass, ""},
 		{"n8.1.3-12-gabcdef0123", pass, ""},
 		{"8.1.3_custom", pass, ""},
+		{"8.1.3-", pass, ""},
+		{"8.1.3_", pass, ""},
+		{"8.1.3+", pass, ""},
+		{"8.1.3-2.1", pass, ""},
+		{"8.1.3-0.1", pass, ""},
+		{"8.1.3-1build1", pass, ""},
+		{"8.1.3-1.1", pass, ""},
+		{"8.1.3-lp160.1.1", pass, ""},
+		{"8.1.3-150600.1.1", pass, ""},
 		{"7.0.2-static", below, ""},
 		{"n7.1.1-56-gc2184b65d2-20250501", below, ""},
 		{"7.1.1-Jellyfin", below, ""},
 		{"n8.1.2-7-gdeadbeef", below, ""},
 		{"8.1.2-dirty", below, ""},
 		{"8.0.1-tessus", below, ""},
+		{"7.1.1-1.1", below, ""},
 		// Distributions' packages: one per form of distroSuffixes.
 		{"6.1.1-3ubuntu5", distro, "an Ubuntu"},
+		{"6.1.1-3ubuntu5+esm10", distro, "an Ubuntu"},
+		{"6.1.1-3ubuntu5+esm1", distro, "an Ubuntu"},
 		{"4.4.2-0ubuntu0.22.04.1", distro, "an Ubuntu"},
 		{"8.1.3-1ubuntu1", distro, "an Ubuntu"},
-		{"5.1.6-0+deb12u1", distro, "a Debian"},
-		{"7.1.2-0+deb13u1", distro, "a Debian"},
-		{"7.1.2+deb13u1", distro, "a Debian"},
-		{"5.1.6~deb12u1", distro, "a Debian"},
-		{"7.1.1-1+b2", distro, "a Debian"},
-		{"7.1.1+dfsg", distro, "a Debian"},
-		{"8.1.3-1", distro, "a Debian"},
+		{"8.1.3-1ubuntu0.1~ppa1", distro, "an Ubuntu"},
+		{"5.1.6-0+deb12u1", distro, debianName},
+		{"5.1.9-0+deb12u1", distro, debianName},
+		{"7.1.2-0+deb13u1", distro, debianName},
+		{"7.1.2+deb13u1", distro, debianName},
+		{"5.1.6~deb12u1", distro, debianName},
+		{"7.1.1-1+b2", distro, debianName},
+		{"7.1.1+dfsg", distro, debianName},
+		{"8.1.3+really8.0.2-1", distro, debianName},
+		{"8.1.3-1", distro, debianName},
 		{"7.1.1.el9", distro, "a Fedora or RHEL"},
 		{"7.1.1-1.el9_4", distro, "a Fedora or RHEL"},
 		{"7.1.1.fc41", distro, "a Fedora or RHEL"},
+		{"8.1.3-1.fc43", distro, "a Fedora or RHEL"},
 		{"8.1.3-r0", distro, "an Alpine"},
+		{"8.1.3-r1", distro, "an Alpine"},
+		// Pre-releases and snapshots: their number overstates their code.
+		{"8.1.3~rc1", unread, pre},
+		{"8.1.3~git20261101.abcdef", unread, pre},
+		{"8.1.3~", unread, pre},
+		{"8.2-dev", unread, pre},
+		{"n8.2-dev-12-gabcdef0", unread, pre},
+		{"n9.1-dev-3-gabcdef0", unread, pre},
+		{"n9.1-dev-123-gabcdef0123", unread, pre},
+		{"8.2-rc1", unread, pre},
+		{"8.1.3.rc1", unread, pre},
+		{"8.1.3-RC2", unread, pre},
+		{"8.2_beta1", unread, pre},
+		{"8.1.3-alpha", unread, pre},
+		{"8.1.3-pre1", unread, pre},
+		{"8.1.3-git", unread, pre},
+		{"8.2-git20261101", unread, pre},
+		{"8.1.3-snapshot", unread, pre},
+		{"8.1.3+git20261101", unread, pre},
+		{"8.1.3-1~bpo13+1", unread, pre},
+		{"7.1.1-1~bpo12+1", unread, pre},
+		{"7.1.1-1~22.04.sav1", unread, pre},
+		{"8.1.3-1~24.04.sav0", unread, pre},
 		// No upstream number, or a token the gate cannot read.
 		{"N-119000-g0123456789-20250501", unread, "no upstream version number"},
+		{"N-121000-gabcdef0123-20261120", unread, "no upstream version number"},
 		{"git-2026-11-01-abcdef", unread, "no upstream version number"},
+		{"7:6.1.1-3ubuntu5", unread, "no upstream version number"},
+		{"v8.1.3", unread, "no upstream version number"},
+		{"N8.1.3", unread, "no upstream version number"},
+		{"８.1.3", unread, "no upstream version number"},
 		{"08.1.3", unread, "no upstream version number"},
-		{"8.01.3", unread, "an unreadable version"},
 		{"0008.0001.0003", unread, "no upstream version number"},
 		{"8", unread, "no upstream version number"},
-		{"8.1.3.4", unread, "an unreadable version"},
-		{"8.1.3x", unread, "an unreadable version"},
 		{"99999.0", unread, "no upstream version number"},
+		{"8.01.3", unread, "an unreadable version"},
+		{"8.1.03", unread, "an unreadable version"},
+		{"8.1.3.4", unread, "an unreadable version"},
+		{"8.1.3.0", unread, "an unreadable version"},
+		{"8.1.3x", unread, "an unreadable version"},
 	} {
 		r := judgeToolVersion("ffmpeg", versionOutput("ffmpeg", tc.token))
 		assert.Equal(t, tc.verdict, r.verdict, tc.token)
@@ -188,43 +247,67 @@ func TestJudgeToolVersion(t *testing.T) {
 		assert.Equal(t, versionPasses, r.verdict, "a tab ends the token")
 		r = judgeToolVersion("ffmpeg", "ffmpeg version 8.1.3")
 		assert.Equal(t, versionPasses, r.verdict, "nothing after the token")
-		for _, out := range []string{"", "\n", "ffmpeg version", "ffmpeg version \n", "ffprobe version 8.1.3 Copyright", "garbage"} {
+		r = judgeToolVersion("ffmpeg", "ffmpeg version 8.1.3 x\n")
+		assert.Equal(t, "8.1.3", r.token, "a space ends the token")
+		for _, out := range []string{"", "\n", "ffmpeg version", "ffmpeg version \n", "ffprobe version 8.1.3 Copyright", "garbage",
+			"\nffmpeg version 8.1.3 Copyright\n", "ffmpeg  version 8.1.3 Copyright\n"} {
 			r := judgeToolVersion("ffmpeg", out)
 			assert.Equal(t, versionUnread, r.verdict, "%q", out)
 			assert.Equal(t, "no version line", r.why, "%q", out)
 			assert.Empty(t, r.token, "%q", out)
 		}
-		long := judgeToolVersion("ffmpeg", "ffmpeg version 8.1.3-"+strings.Repeat("x", 300)+" Copyright")
-		assert.Len(t, long.token, maxAcceptedVersionLen, "a token is cut for the log")
+		// A token is kept whole, and compared whole (blind r2 #3); the log
+		// cuts it.
+		token := "8.1.3-" + strings.Repeat("x", 300)
+		long := judgeToolVersion("ffmpeg", "ffmpeg version "+token+" Copyright")
+		assert.Equal(t, token, long.token, "the whole token")
 		assert.LessOrEqual(t, len(long.line), maxVersionLine)
+		assert.Equal(t, token[:maxAcceptedVersionLen]+"…", logToken(long.token))
 	})
 
-	// A shared-library build that prints one release and loads another's
-	// libraries says nothing of the code that runs: unread.
+	// The number is judged first (blind r2 #2): a release below its branch's
+	// floor stays below whatever its libraries; one that would pass, with
+	// libraries other than its build's, is not judged, and its key names
+	// them as they run.
 	t.Run("libraries", func(t *testing.T) {
 		r := judgeToolVersion("ffprobe", versionOutput("ffprobe", "8.1.3", "libavutil      60.  8.100 / 60.  8.100", "libavformat    62.  3.100 / 61.  7.100"))
 		assert.Equal(t, versionUnread, r.verdict)
-		assert.Equal(t, "its libavformat is 61.7.100, not the 62.3.100 it was built with", r.why)
-		assert.Equal(t, "8.1.3", r.token)
+		assert.Equal(t, "a release whose libraries are not those it was built with", r.why)
+		assert.Equal(t, []libraryVersion{{"libavformat", "62.3.100", "61.7.100"}}, r.libs)
+		assert.Equal(t, "8.1.3@libavformat=61.7.100", r.acceptKey())
+		r = judgeToolVersion("ffprobe", versionOutput("ffprobe", "8.1.3", "libavformat    62.  3.100 / 62.  3.101", "libavcodec     62. 11.100 / 62. 12.100"))
+		assert.Equal(t, versionUnread, r.verdict, "a micro version alone differs (scoped r2 P7)")
+		assert.Equal(t, "8.1.3@libavformat=62.3.101,libavcodec=62.12.100", r.acceptKey(), "each, in the order printed")
+		r = judgeToolVersion("ffprobe", versionOutput("ffprobe", "7.1", "libavformat    61.  7.100 / 61.  9.100"))
+		assert.Equal(t, versionBelow, r.verdict, "below its floor, whatever its libraries")
+		r = judgeToolVersion("ffprobe", versionOutput("ffprobe", "6.1.1-3ubuntu5", "libavformat    60. 16.100 / 60. 17.100"))
+		assert.Equal(t, versionDistro, r.verdict)
+		assert.Equal(t, "6.1.1-3ubuntu5@libavformat=60.17.100", r.acceptKey(), "a package's key names its libraries too")
 		r = judgeToolVersion("ffprobe", versionOutput("ffprobe", "8.1.3", "libswresample   6.  1.100 /  6.  1.100", "libpostproc    59.  1.100 / 59.  1.100"))
 		assert.Equal(t, versionPasses, r.verdict, "matching, with the widths ffmpeg prints")
+		assert.Equal(t, "8.1.3", r.acceptKey())
 		r = judgeToolVersion("ffprobe", "ffprobe version 8.1.3 Copyright\nconfiguration: --enable-gpl\n")
 		assert.Equal(t, versionPasses, r.verdict, "no library lines: nothing to compare")
+		r = judgeToolVersion("ffmpeg", "ffmpeg version 8.1.3 Copyright\r\nlibavutil      60.  8.100 / 60.  8.100\r\n")
+		assert.Equal(t, versionPasses, r.verdict, "CRLF")
+		r = judgeToolVersion("ffmpeg", "ffmpeg version 8.1.3 Copyright\n  libavutil      60.  8.100 / 59.  8.100\n")
+		assert.Equal(t, versionUnread, r.verdict, "an indented library line")
 	})
 }
 
-// The floor, 8.1.3 (the corrected ruling): every release below it is below
-// the floor, all of 8.0 and every one before 8 among them (minFFmpegMajor's
-// old rule, taken in); 8.1.3 and later of 8.1, and every release from 8.2
-// on, pass.
+// The floor by branch (branchFloors, the controller's round 3 ruling): 8.1
+// from 8.1.3, 9.0 from 9.0.2, every release from 9.1 on; never 8.0, 7.x and
+// older (minFFmpegMajor's old rule, taken in), nor a branch before 9.1 the
+// table does not name.
 func TestBelowFFmpegFloor(t *testing.T) {
 	for version, below := range map[string]bool{
-		"6.1.1": true, "7.1": true, "7.1.3": true, "7.99.99": true, "8.0": true, "8.0.2": true, "8.0.3": true, "8.0.10": true,
-		"8.1": true, "8.1.1": true, "8.1.2": true, "8.1.3": false, "8.1.4": false, "8.1.10": false, "8.2": false, "8.2.0": false, "8.10": false,
-		"9.0": false, "9.0.2": false, "10.0": false,
+		"6.1.1": true, "7.1": true, "7.1.6": true, "7.99.99": true, "8.0": true, "8.0.2": true, "8.0.4": true, "8.0.10": true,
+		"8.1": true, "8.1.1": true, "8.1.2": true, "8.1.3": false, "8.1.4": false, "8.1.10": false,
+		"8.2": true, "8.10": true,
+		"9.0": true, "9.0.1": true, "9.0.2": false, "9.0.3": false, "9.1": false, "9.1.1": false, "9.2": false, "10.0": false, "11.0": false,
 	} {
 		r := judgeToolVersion("ffmpeg", versionOutput("ffmpeg", version))
-		require.NotEqual(t, versionUnread, r.verdict, version)
+		require.Contains(t, []versionVerdict{versionPasses, versionBelow}, r.verdict, version)
 		assert.Equal(t, below, belowFFmpegFloor(r), version)
 	}
 }
@@ -249,6 +332,12 @@ func TestVideoConfig_AcceptToolVersion(t *testing.T) { //NOSONAR go:S100 -- unde
 	c, err = parse(t, `{}`)
 	require.NoError(t, err)
 	assert.Nil(t, c.AcceptToolVersion)
+	c, err = parse(t, `{"accept_tool_version": null}`)
+	require.NoError(t, err, "null is unset (scoped r2 F4)")
+	assert.Nil(t, c.AcceptToolVersion)
+	c, err = parse(t, `{"accept_tool_version": "8.1.3@libavformat=61.7.100"}`)
+	require.NoError(t, err, "a key that names libraries")
+	assert.Equal(t, acceptedVersions{"8.1.3@libavformat=61.7.100"}, c.AcceptToolVersion)
 
 	_, err = parse(t, `{"accept_tool_version": 6}`)
 	assert.ErrorContains(t, err, "must be a string or a list of strings")
@@ -263,32 +352,51 @@ func TestVideoConfig_AcceptToolVersion(t *testing.T) { //NOSONAR go:S100 -- unde
 	assert.NoError(t, err, "the longest allowed")
 }
 
-// The gate's version check (Task 8 and its round 2): both tools, each
-// judged on its own, video on only when both pass; a release below 8.1.3,
-// a build the gate cannot judge that video.accept_tool_version does not
-// name exactly, and a version run that fails each turn video off, with a
-// line naming the tool; an accepted build logs that the operator vouches
-// for it; a key that accepts nothing warns; a missing ffprobe is off before
-// any of it.
+// The gate's version check (Task 8 and its rounds 2 and 3): both tools,
+// each judged on its own, video on only when both pass; a release below its
+// branch's floor, a build the gate cannot judge that video.accept_tool_version
+// does not name exactly (with its libraries, should they differ from its
+// build's), and a version run that fails each turn video off, with a line
+// naming the tool and, where vouching would help, what it vouches for and
+// the key to set; an accepted build logs that the operator vouches for it;
+// a key, or an entry, that accepts nothing warns; a missing ffprobe is off
+// before any of it. The reviewers' r2 probes (scoped P2–P4, P7; the blind's
+// long token and its mismatches) are among the cases.
 func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	var logged, warned bytes.Buffer
 	prev, prevErr := InfoLogger, ErrorLogger
 	InfoLogger, ErrorLogger = log.New(&logged, "", 0), log.New(&warned, "", 0)
 	t.Cleanup(func() { InfoLogger, ErrorLogger = prev, prevErr })
-	const why = "which carries the fixes for CVE-2026-40962, CVE-2026-30999 and others; video watching is off"
+	const (
+		floor = "8.1.3 or later of 8.1, 9.0.2 or later of 9.0, or 9.1 or later"
+		fixes = "CVE-2026-40962, CVE-2026-52297, CVE-2026-96611, CVE-2026-30999 and others"
+	)
 	below := func(tool, token string) string {
-		return "[video_gate_bot] video: " + tool + " " + token + " is below 8.1.3, " + why
+		return "[video_gate_bot] video: " + tool + " " + token + " is below the floor (" + floor + "), whose releases carry the fixes for " +
+			fixes + "; video watching is off"
 	}
-	unjudgedOff := func(tool, token, cause string) string {
-		return "[video_gate_bot] video: " + tool + " \"" + token + "\", " + cause + ", cannot be judged against 8.1.3; video watching is off " +
-			"(to vouch for this exact build, set video.accept_tool_version to \"" + token + "\")"
+	unjudgedOff := func(tool, token, cause, key string) string {
+		return "[video_gate_bot] video: " + tool + " \"" + token + "\", " + cause + ", cannot be judged against the floor (" + floor + "); " +
+			"video watching is off (only if this exact build carries the fixes the floor's releases carry, " + fixes +
+			", may you vouch for it: set video.accept_tool_version to \"" + key + "\")"
 	}
 	const ubuntu = "an Ubuntu package, whose version does not show the fixes it carries"
-	vouched := func(tool, token, cause string) string {
-		return "[video_gate_bot] Warning: video: " + tool + " " + token + ", " + cause + ", is accepted by video.accept_tool_version: " +
-			"the bot cannot judge it, so you vouch that it carries its distribution's or builder's security fixes (those of 8.1.3 and later)"
+	const debian = "a Debian package, whose version does not show the fixes it carries"
+	vouched := func(tool, key, cause string) string {
+		return "[video_gate_bot] Warning: video: " + tool + " " + key + ", " + cause + ", is accepted by video.accept_tool_version: " +
+			"the bot cannot judge it, so you vouch that it carries the fixes the floor's releases carry (" + fixes + ")"
 	}
 	const needless = "[video_gate_bot] Warning: video: video.accept_tool_version is set, but ffmpeg and ffprobe pass the floor without it; it accepts nothing"
+	stale := func(entry string) string {
+		return "[video_gate_bot] Warning: video: video.accept_tool_version's entry \"" + entry + "\" is neither ffmpeg's nor ffprobe's build as the log names it: it accepts nothing"
+	}
+	const mismatch = "a release whose libraries are not those it was built with, its libavformat 61.7.100, not the 62.3.100 it was built with"
+	libs := func(token string, lines ...string) func(string) (string, error) {
+		return func(tool string) (string, error) { return versionOutput(tool, token, lines...), nil }
+	}
+	const otherLib = "libavformat    62.  3.100 / 61.  7.100"
+	long := "6.1.1-3ubuntu5+custom-" + strings.Repeat("x", 60) // 82 bytes: within the key's 128
+	tooLong := "N-119000-g" + strings.Repeat("a", 130)         // over them
 	failed := errors.New("simulated: exit status 1")
 	for _, tc := range []struct {
 		name   string
@@ -298,57 +406,95 @@ func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- unders
 		off    []string // the lines that turn video off
 		warns  []string // every warning
 	}{
-		// The floor, on ffmpeg's number (ffprobe at it).
+		// The floor by branch, on ffmpeg's number (ffprobe passing).
 		{"7.1: off", tokens("7.1", "8.1.3"), nil, false, []string{below("ffmpeg", "7.1")}, nil},
-		{"8.0.3: off", tokens("8.0.3", "8.1.3"), nil, false, []string{below("ffmpeg", "8.0.3")}, nil},
-		{"8.0.10: off", tokens("8.0.10", "8.1.3"), nil, false, []string{below("ffmpeg", "8.0.10")}, nil},
+		{"7.1.6: off", tokens("7.1.6", "8.1.3"), nil, false, []string{below("ffmpeg", "7.1.6")}, nil},
+		{"8.0.4: off", tokens("8.0.4", "8.1.3"), nil, false, []string{below("ffmpeg", "8.0.4")}, nil},
 		{"8.1, no patch number: off", tokens("8.1", "8.1.3"), nil, false, []string{below("ffmpeg", "8.1")}, nil},
 		{"8.1.2: off", tokens("8.1.2", "8.1.3"), nil, false, []string{below("ffmpeg", "8.1.2")}, nil},
 		{"a tag build of 8.1.2: off", tokens("n8.1.2", "8.1.3"), nil, false, []string{below("ffmpeg", "n8.1.2")}, nil},
 		{"8.1.3: on", tokens("8.1.3", "8.1.3"), nil, true, nil, nil},
 		{"8.1.4: on", tokens("8.1.4", "8.1.4"), nil, true, nil, nil},
-		{"8.2: on", tokens("8.2", "8.2"), nil, true, nil, nil},
-		{"9.0: on", tokens("9.0", "9.0"), nil, true, nil, nil},
+		{"8.2, no such branch: off", tokens("8.2", "8.1.3"), nil, false, []string{below("ffmpeg", "8.2")}, nil},
+		{"9.0: off", tokens("9.0", "8.1.3"), nil, false, []string{below("ffmpeg", "9.0")}, nil},
+		{"9.0.1: off", tokens("9.0.1", "8.1.3"), nil, false, []string{below("ffmpeg", "9.0.1")}, nil},
+		{"a static 9.0.1: off", tokens("9.0.1-static", "8.1.3"), nil, false, []string{below("ffmpeg", "9.0.1-static")}, nil},
+		{"9.0.2: on", tokens("9.0.2", "9.0.2"), nil, true, nil, nil},
 		{"9.1: on", tokens("9.1", "9.1"), nil, true, nil, nil},
-		// ffprobe is judged too (blind #1).
+		{"9.2: on", tokens("9.2", "9.2"), nil, true, nil, nil},
+		// ffprobe is judged too.
 		{"ffprobe 8.1.2 beside ffmpeg 8.1.3: off", tokens("8.1.3", "8.1.2"), nil, false, []string{below("ffprobe", "8.1.2")}, nil},
 		{"ffprobe 7.1.1, a distribution's ffmpeg accepted: off", tokens("6.1.1-3ubuntu5", "7.1.1"), acceptedVersions{"6.1.1-3ubuntu5"}, false,
 			[]string{below("ffprobe", "7.1.1")}, []string{vouched("ffmpeg", "6.1.1-3ubuntu5", ubuntu)}},
 		{"both 7.1: off, a line each", tokens("7.1", "7.1"), nil, false, []string{below("ffmpeg", "7.1"), below("ffprobe", "7.1")}, nil},
-		// Builders' suffixes: judged by the upstream number (blind #2).
+		// Builders' suffixes: judged by the upstream number.
 		{"gyan.dev's 9.1: on", tokens("9.1-essentials_build-www.gyan.dev", "9.1-essentials_build-www.gyan.dev"), nil, true, nil, nil},
 		{"a static 8.1.3: on", tokens("8.1.3-static", "8.1.3-static"), nil, true, nil, nil},
 		{"a static 7.0.2: off", tokens("7.0.2-static", "8.1.3"), nil, false, []string{below("ffmpeg", "7.0.2-static")}, nil},
-		{"8.1.2-dirty: off", tokens("8.1.2-dirty", "8.1.3"), nil, false, []string{below("ffmpeg", "8.1.2-dirty")}, nil},
 		{"a git describe of 8.1.2: off", tokens("n8.1.2-7-gdeadbeef", "8.1.3"), nil, false, []string{below("ffmpeg", "n8.1.2-7-gdeadbeef")}, nil},
-		{"Jellyfin's 7.1.1: off", tokens("7.1.1-Jellyfin", "7.1.1-Jellyfin"), nil, false,
-			[]string{below("ffmpeg", "7.1.1-Jellyfin"), below("ffprobe", "7.1.1-Jellyfin")}, nil},
+		// Pre-releases: not judged; off unless accepted.
+		{"a dev build of 9.1: off", tokens("n9.1-dev-3-gabcdef0", "8.1.3"), nil, false,
+			[]string{unjudgedOff("ffmpeg", "n9.1-dev-3-gabcdef0", "a pre-release or snapshot", "n9.1-dev-3-gabcdef0")}, nil},
+		{"8.1.3~rc1: off", tokens("8.1.3~rc1", "8.1.3"), nil, false,
+			[]string{unjudgedOff("ffmpeg", "8.1.3~rc1", "a pre-release or snapshot", "8.1.3~rc1")}, nil},
 		// A distribution's package: off unless accepted exactly.
 		{"Ubuntu's 6.1.1: off", tokens("6.1.1-3ubuntu5", "6.1.1-3ubuntu5"), nil, false,
-			[]string{unjudgedOff("ffmpeg", "6.1.1-3ubuntu5", ubuntu), unjudgedOff("ffprobe", "6.1.1-3ubuntu5", ubuntu)}, nil},
+			[]string{unjudgedOff("ffmpeg", "6.1.1-3ubuntu5", ubuntu, "6.1.1-3ubuntu5"), unjudgedOff("ffprobe", "6.1.1-3ubuntu5", ubuntu, "6.1.1-3ubuntu5")}, nil},
 		{"Ubuntu's 6.1.1, accepted: on, vouched", tokens("6.1.1-3ubuntu5", "6.1.1-3ubuntu5"), acceptedVersions{"6.1.1-3ubuntu5"}, true, nil,
 			[]string{vouched("ffmpeg", "6.1.1-3ubuntu5", ubuntu), vouched("ffprobe", "6.1.1-3ubuntu5", ubuntu)}},
 		{"two builds, each accepted: on", tokens("6.1.1-3ubuntu5", "6.1.1-3ubuntu5.1"), acceptedVersions{"6.1.1-3ubuntu5", "6.1.1-3ubuntu5.1"}, true, nil,
 			[]string{vouched("ffmpeg", "6.1.1-3ubuntu5", ubuntu), vouched("ffprobe", "6.1.1-3ubuntu5.1", ubuntu)}},
 		{"accepted by a prefix: off", tokens("6.1.1-3ubuntu5", "6.1.1-3ubuntu5"), acceptedVersions{"6.1.1"}, false,
-			[]string{unjudgedOff("ffmpeg", "6.1.1-3ubuntu5", ubuntu), unjudgedOff("ffprobe", "6.1.1-3ubuntu5", ubuntu)}, nil},
+			[]string{unjudgedOff("ffmpeg", "6.1.1-3ubuntu5", ubuntu, "6.1.1-3ubuntu5"), unjudgedOff("ffprobe", "6.1.1-3ubuntu5", ubuntu, "6.1.1-3ubuntu5")}, nil},
+		{"scoped P2, accepted in another case: off", tokens("6.1.1-3ubuntu5", "6.1.1-3ubuntu5"), acceptedVersions{"6.1.1-3UBUNTU5"}, false,
+			[]string{unjudgedOff("ffmpeg", "6.1.1-3ubuntu5", ubuntu, "6.1.1-3ubuntu5"), unjudgedOff("ffprobe", "6.1.1-3ubuntu5", ubuntu, "6.1.1-3ubuntu5")}, nil},
+		{"scoped P3, an entry the token is a prefix of: off", tokens("6.1.1-3ubuntu5", "6.1.1-3ubuntu5"), acceptedVersions{"6.1.1-3ubuntu5.1"}, false,
+			[]string{unjudgedOff("ffmpeg", "6.1.1-3ubuntu5", ubuntu, "6.1.1-3ubuntu5"), unjudgedOff("ffprobe", "6.1.1-3ubuntu5", ubuntu, "6.1.1-3ubuntu5")}, nil},
 		{"accepted for one tool alone: off", tokens("6.1.1-3ubuntu5", "6.1.1-3ubuntu5.1"), acceptedVersions{"6.1.1-3ubuntu5"}, false,
-			[]string{unjudgedOff("ffprobe", "6.1.1-3ubuntu5.1", ubuntu)}, []string{vouched("ffmpeg", "6.1.1-3ubuntu5", ubuntu)}},
-		{"Debian's 5.1.6: off", tokens("5.1.6-0+deb12u1", "5.1.6-0+deb12u1"), nil, false,
-			[]string{unjudgedOff("ffmpeg", "5.1.6-0+deb12u1", "a Debian package, whose version does not show the fixes it carries"),
-				unjudgedOff("ffprobe", "5.1.6-0+deb12u1", "a Debian package, whose version does not show the fixes it carries")}, nil},
-		// No upstream number, mismatched libraries: off unless accepted.
+			[]string{unjudgedOff("ffprobe", "6.1.1-3ubuntu5.1", ubuntu, "6.1.1-3ubuntu5.1")}, []string{vouched("ffmpeg", "6.1.1-3ubuntu5", ubuntu)}},
+		{"scoped P8, a stale second entry: on, warned", tokens("6.1.1-3ubuntu5", "6.1.1-3ubuntu5"), acceptedVersions{"6.1.1-3ubuntu5", "9.9.9-junk"}, true, nil,
+			[]string{vouched("ffmpeg", "6.1.1-3ubuntu5", ubuntu), vouched("ffprobe", "6.1.1-3ubuntu5", ubuntu), stale("9.9.9-junk")}},
+		{"Debian bookworm's 5.1.6: off", tokens("5.1.6-0+deb12u1", "5.1.6-0+deb12u1"), nil, false,
+			[]string{unjudgedOff("ffmpeg", "5.1.6-0+deb12u1", debian, "5.1.6-0+deb12u1"), unjudgedOff("ffprobe", "5.1.6-0+deb12u1", debian, "5.1.6-0+deb12u1")}, nil},
+		// Tokens are compared whole (blind r2 #3, scoped r2 P1).
+		{"a long token, accepted whole: on", tokens(long, long), acceptedVersions{long}, true, nil,
+			[]string{vouched("ffmpeg", long, ubuntu), vouched("ffprobe", long, ubuntu)}},
+		{"a long token, accepted by its first 64 bytes: off", tokens(long, long), acceptedVersions{long[:64]}, false,
+			[]string{unjudgedOff("ffmpeg", long, ubuntu, long), unjudgedOff("ffprobe", long, ubuntu, long)}, nil},
+		{"a token over the key's limit: off, no key to set", tokens(tooLong, "8.1.3"), nil, false,
+			[]string{"[video_gate_bot] video: ffmpeg \"" + tooLong[:128] + "…\", no upstream version number, cannot be judged against the floor (" + floor + "); " +
+				"video watching is off (its version is longer than the 128 bytes video.accept_tool_version takes, so it cannot be vouched for)"}, nil},
+		// No upstream number: off unless accepted (scoped P4, P4b).
 		{"a master build: off", tokens("N-119000-g0123456789-20250501", "8.1.3"), nil, false,
-			[]string{unjudgedOff("ffmpeg", "N-119000-g0123456789-20250501", "no upstream version number")}, nil},
-		{"mismatched libraries: off", func(tool string) (string, error) {
-			return versionOutput(tool, "8.1.3", "libavformat    62.  3.100 / 61.  7.100"), nil
-		}, nil, false, []string{
-			unjudgedOff("ffmpeg", "8.1.3", "its libavformat is 61.7.100, not the 62.3.100 it was built with"),
-			unjudgedOff("ffprobe", "8.1.3", "its libavformat is 61.7.100, not the 62.3.100 it was built with")}, nil},
+			[]string{unjudgedOff("ffmpeg", "N-119000-g0123456789-20250501", "no upstream version number", "N-119000-g0123456789-20250501")}, nil},
+		{"scoped P4, a master build accepted exactly: on", tokens("N-119000-g0123456789", "N-119000-g0123456789"), acceptedVersions{"N-119000-g0123456789"}, true, nil,
+			[]string{vouched("ffmpeg", "N-119000-g0123456789", "no upstream version number"), vouched("ffprobe", "N-119000-g0123456789", "no upstream version number")}},
+		{"scoped P4b, an unreadable 8.1.3.4 accepted exactly: on", tokens("8.1.3.4", "8.1.3.4"), acceptedVersions{"8.1.3.4"}, true, nil,
+			[]string{vouched("ffmpeg", "8.1.3.4", "an unreadable version"), vouched("ffprobe", "8.1.3.4", "an unreadable version")}},
+		// Libraries other than the build's (blind r2 #2): a passing number is
+		// demoted, and accepted only with its libraries named; a number below
+		// its floor stays off.
+		{"mismatched libraries: off, the key naming them", libs("8.1.3", otherLib), nil, false, []string{
+			unjudgedOff("ffmpeg", "8.1.3", mismatch, "8.1.3@libavformat=61.7.100"),
+			unjudgedOff("ffprobe", "8.1.3", mismatch, "8.1.3@libavformat=61.7.100")}, nil},
+		{"mismatched libraries, accepted with them: on", libs("8.1.3", otherLib), acceptedVersions{"8.1.3@libavformat=61.7.100"}, true, nil,
+			[]string{vouched("ffmpeg", "8.1.3@libavformat=61.7.100", mismatch), vouched("ffprobe", "8.1.3@libavformat=61.7.100", mismatch)}},
+		{"mismatched libraries, accepted by the token alone: off", libs("8.1.3", otherLib), acceptedVersions{"8.1.3"}, false, []string{
+			unjudgedOff("ffmpeg", "8.1.3", mismatch, "8.1.3@libavformat=61.7.100"),
+			unjudgedOff("ffprobe", "8.1.3", mismatch, "8.1.3@libavformat=61.7.100")}, nil},
+		{"blind r2: other libraries than the vouched ones: off", libs("8.1.3", "libavformat    62.  3.100 / 58. 76.100"), acceptedVersions{"8.1.3@libavformat=61.7.100"}, false,
+			[]string{unjudgedOff("ffmpeg", "8.1.3", "a release whose libraries are not those it was built with, its libavformat 58.76.100, not the 62.3.100 it was built with", "8.1.3@libavformat=58.76.100"),
+				unjudgedOff("ffprobe", "8.1.3", "a release whose libraries are not those it was built with, its libavformat 58.76.100, not the 62.3.100 it was built with", "8.1.3@libavformat=58.76.100")}, nil},
+		{"scoped P7, a micro version alone: off", libs("8.1.3", "libavformat    62.  3.100 / 62.  3.101"), nil, false, []string{
+			unjudgedOff("ffmpeg", "8.1.3", "a release whose libraries are not those it was built with, its libavformat 62.3.101, not the 62.3.100 it was built with", "8.1.3@libavformat=62.3.101"),
+			unjudgedOff("ffprobe", "8.1.3", "a release whose libraries are not those it was built with, its libavformat 62.3.101, not the 62.3.100 it was built with", "8.1.3@libavformat=62.3.101")}, nil},
+		{"blind r2, 7.1 with mismatched libraries, named: off", libs("7.1", "libavformat    61.  7.100 / 61.  9.100"), acceptedVersions{"7.1"}, false, []string{
+			below("ffmpeg", "7.1") + " (video.accept_tool_version vouches only for a build the bot cannot judge, never for a release below its branch's floor)",
+			below("ffprobe", "7.1") + " (video.accept_tool_version vouches only for a build the bot cannot judge, never for a release below its branch's floor)"}, nil},
 		{"no version line: off", func(string) (string, error) { return "garbage\n", nil }, nil, false, []string{
-			"[video_gate_bot] video: ffmpeg, no version line, cannot be judged against 8.1.3; video watching is off",
-			"[video_gate_bot] video: ffprobe, no version line, cannot be judged against 8.1.3; video watching is off"}, nil},
-		// A failed version run is off (V4); the other tool is still read.
+			"[video_gate_bot] video: ffmpeg, no version line, cannot be judged against the floor (" + floor + "); video watching is off",
+			"[video_gate_bot] video: ffprobe, no version line, cannot be judged against the floor (" + floor + "); video watching is off"}, nil},
+		// A failed version run is off; the other tool is still read.
 		{"ffmpeg's run fails: off", func(tool string) (string, error) {
 			if tool == "ffmpeg" {
 				return "", failed
@@ -361,10 +507,24 @@ func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- unders
 			}
 			return versionOutput(tool, "8.1.3"), nil
 		}, nil, false, []string{"[video_gate_bot] video: could not read the ffprobe version (simulated: exit status 1); video watching is off"}, nil},
-		// The key never lets a release below the floor run, and warns when it
+		// The key never lets a release below its floor run, and warns when it
 		// accepts nothing.
 		{"a release below the floor, named: off", tokens("8.1.2", "8.1.3"), acceptedVersions{"8.1.2"}, false,
-			[]string{below("ffmpeg", "8.1.2") + " (video.accept_tool_version vouches only for a build the bot cannot judge, never for a release below the floor)"}, nil},
+			[]string{below("ffmpeg", "8.1.2") + " (video.accept_tool_version vouches only for a build the bot cannot judge, never for a release below its branch's floor)"}, nil},
+		{"a release below the floor named with its libraries: off", libs("7.1", "libavformat    61.  7.100 / 61.  9.100"), acceptedVersions{"7.1@libavformat=61.9.100"}, false, []string{
+			below("ffmpeg", "7.1") + " (video.accept_tool_version vouches only for a build the bot cannot judge, never for a release below its branch's floor)",
+			below("ffprobe", "7.1") + " (video.accept_tool_version vouches only for a build the bot cannot judge, never for a release below its branch's floor)"}, nil},
+		{"a release below the floor named beside an accepted build: off, no stale warning", tokens("6.1.1-3ubuntu5", "8.1.2"), acceptedVersions{"6.1.1-3ubuntu5", "8.1.2"}, false,
+			[]string{below("ffprobe", "8.1.2") + " (video.accept_tool_version vouches only for a build the bot cannot judge, never for a release below its branch's floor)"},
+			[]string{vouched("ffmpeg", "6.1.1-3ubuntu5", ubuntu)}},
+		{"mismatched libraries named by the token alone beside an accepted build: off, warned", func(tool string) (string, error) {
+			if tool == "ffmpeg" {
+				return versionOutput(tool, "6.1.1-3ubuntu5"), nil
+			}
+			return versionOutput(tool, "8.1.3", otherLib), nil
+		}, acceptedVersions{"6.1.1-3ubuntu5", "8.1.3"}, false,
+			[]string{unjudgedOff("ffprobe", "8.1.3", mismatch, "8.1.3@libavformat=61.7.100")},
+			[]string{vouched("ffmpeg", "6.1.1-3ubuntu5", ubuntu), stale("8.1.3")}},
 		{"the key set, both at the floor: on, warned", tokens("8.1.3", "8.1.3"), acceptedVersions{"6.1.1-3ubuntu5"}, true, nil, []string{needless}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

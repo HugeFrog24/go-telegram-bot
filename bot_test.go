@@ -441,9 +441,10 @@ func TestNewBot_VideoGate(t *testing.T) { //NOSONAR go:S100 -- underscore separa
 	for _, tc := range []struct{ name, ffmpeg, logs string }{
 		{"a distribution's version: off", "echo 'ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023 the FFmpeg developers'",
 			`[video_gate_bot] video: ffmpeg "6.1.1-3ubuntu5", an Ubuntu package, whose version does not show the fixes it carries, ` +
-				`cannot be judged against 8.1.3; video watching is off (to vouch for this exact build, set video.accept_tool_version to "6.1.1-3ubuntu5")`},
+				`cannot be judged against the floor (8.1.3 or later of 8.1, 9.0.2 or later of 9.0, or 9.1 or later); video watching is off ` +
+				`(only if this exact build carries the fixes the floor's releases carry`},
 		{"a git build: off", "echo 'ffmpeg version N-118000-gabcdef0123 Copyright'",
-			`[video_gate_bot] video: ffmpeg "N-118000-gabcdef0123", no upstream version number, cannot be judged against 8.1.3; video watching is off`},
+			`[video_gate_bot] video: ffmpeg "N-118000-gabcdef0123", no upstream version number, cannot be judged against the floor (`},
 		{"-version fails: off", "exit 1", "[video_gate_bot] video: could not read the ffmpeg version (ffmpeg: exit status 1); video watching is off"},
 		{"8.1.3: on", "echo 'ffmpeg version 8.1.3 Copyright (c) 2000-2026 the FFmpeg developers'",
 			`[video_gate_bot] video: "ffmpeg version 8.1.3`},
