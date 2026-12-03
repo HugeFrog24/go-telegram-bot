@@ -174,6 +174,16 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 				b.config.ID, k, len(history))
 			return "", errHistoryNotUserLast
 		}
+		if !holdsThinking(resumed) {
+			// The frames of an earlier step's lookups whose video died since
+			// come out before the request (HC2-5); the newest step's were
+			// checked as it ended (runClientTools). Once resumed holds a
+			// thinking block, nothing ahead of the newest user message may
+			// change (holdsThinking): such a frame then stays in the call's
+			// later requests, to its end (maxToolSteps round trips at most),
+			// and nothing of it is stored.
+			b.dropDeadFrames(k, budget, 0, sent, toolResultBlocks(resumed)...)
+		}
 		params.Messages = append(slices.Clip(history), resumed...)
 		carried := len(budget.seen)
 		InfoLogger.Printf("Sending %d messages to Anthropic", len(params.Messages))
@@ -268,6 +278,34 @@ func resumePaused(params *anthropic.BetaMessageNewParams, resumed []anthropic.Be
 		params.Container = anthropic.BetaMessageNewParamsContainerUnion{OfString: param.NewOpt(msg.Container.ID)}
 	}
 	return append(resumed, msg.ToParam())
+}
+
+// holdsThinking reports whether resumed holds a thinking or redacted
+// thinking block: the one test of the rule for thinking blocks (H-C2 batch
+// B1). The API refuses a request in which anything before a thinking block
+// it replays was changed, inserted, moved or deleted, so once resumed holds
+// one, nothing in the call's history or in resumed changes but the newest
+// user message, the tool results of the step being answered: an edit the
+// call can go on without is skipped (dropDeadFrames' of an earlier step's
+// frames).
+func holdsThinking(resumed []anthropic.BetaMessageParam) bool {
+	return slices.ContainsFunc(resumed, func(m anthropic.BetaMessageParam) bool {
+		return m.OfAssistant != nil && slices.ContainsFunc(m.OfAssistant.Content, func(c anthropic.BetaContentBlockParamUnion) bool {
+			return c.OfThinking != nil || c.OfRedactedThinking != nil
+		})
+	})
+}
+
+// toolResultBlocks is the content of each user message of resumed: the
+// tool results of each step (withToolResults).
+func toolResultBlocks(resumed []anthropic.BetaMessageParam) [][]anthropic.BetaContentBlockParamUnion {
+	var blocks [][]anthropic.BetaContentBlockParamUnion
+	for _, m := range resumed {
+		if m.OfUser != nil {
+			blocks = append(blocks, m.OfUser.Content)
+		}
+	}
+	return blocks
 }
 
 // selfHealBound is how many times the request of history may be healed

@@ -168,13 +168,26 @@ func viewFramesDescription(maxFrames int) string {
 // whether it succeeds or fails, those in one response too; and the probes
 // of the videos it looked at (probes, by video ID), so a video is probed
 // once a call (R7-11); and its successful lookups, as its record names them
-// (seen, record). A redo or a restart calls the model again, with a budget
-// of its own (Q14, accepted).
+// and as dropDeadFrames checks them again (seen, record). A redo or a
+// restart of the turn calls the model again, with a budget of its own (Q14,
+// accepted).
 type lookupBudget struct {
 	max, used int
 	frames    int // max_frames_per_lookup
 	probes    map[uint]mediaProbe
-	seen      []string
+	seen      []seenLookup
+}
+
+// seenLookup is a successful lookup of the call: its entry in the call's
+// record (lookupRecordSheet, lookupRecordFrame), the tool call whose
+// result holds its frames ("" for a lookup run outside a response's
+// calls), and the video they are of. dropped: its frames were taken out of
+// the request (dropDeadFrames); unsent: before any request the API accepted
+// carried them, so the record leaves it out.
+type seenLookup struct {
+	entry, call     string
+	video           Video
+	dropped, unsent bool
 }
 
 // newLookupBudget is a call's lookup budget: the bot's max_lookups, none
@@ -197,29 +210,38 @@ func (l *lookupBudget) take() bool {
 	return true
 }
 
-// saw notes a successful lookup of the call, as its record names it
-// (lookupRecordSheet, lookupRecordFrame): the first maxLookupRecord only.
-func (l *lookupBudget) saw(entry string) {
-	if len(l.seen) < maxLookupRecord {
-		l.seen = append(l.seen, entry)
-	}
+// saw notes a successful lookup of the call, of video v, its frames in the
+// result of tool call call, as its record names it (lookupRecordSheet,
+// lookupRecordFrame).
+func (l *lookupBudget) saw(call string, v Video, entry string) {
+	l.seen = append(l.seen, seenLookup{entry: entry, call: call, video: v})
 }
 
 // record is the record of the call's first sent successful lookups, those
-// whose frames a request the API accepted carried to the model: their
-// entries, joined, as the reply's row holds them, "" for none.
+// whose frames a request the API accepted carried to the model: the
+// entries of the first maxLookupRecord of them, joined, as the reply's row
+// holds them, "" for none. A lookup whose frames were taken out before any
+// such request carried them (unsent) is not among them.
 func (l *lookupBudget) record(sent int) string {
-	return strings.Join(l.seen[:sent], "; ")
+	var entries []string
+	for _, s := range l.seen[:sent] {
+		if !s.unsent && len(entries) < maxLookupRecord {
+			entries = append(entries, s.entry)
+		}
+	}
+	return strings.Join(entries, "; ")
 }
 
 // viewFramesInput is a view_frames call's input. malformed marks one that
 // is not the four fields (decodeViewFrames): strict tool use rules that
-// out, but a lookup checks for itself.
+// out, but a lookup checks for itself. call is the tool call's ID, whose
+// result holds the frames (runClientTools sets it).
 type viewFramesInput struct {
 	Video      string
 	Start, End float64
 	Count      int
 	malformed  bool
+	call       string
 }
 
 // decodeViewFrames reads a view_frames call's input: all four fields, the
@@ -328,10 +350,11 @@ func (b *Bot) viewFrames(ctx context.Context, k convKey, in viewFramesInput, bud
 // lookup is viewFrames' work: the budget, the input's checks (R7-2), the
 // video (findVideo, then lookupLive), the frames asked of it, the render
 // (renderLookup), and lookupLive again: a video whose message was deleted,
-// cleared or set aside while the lookup waited for its slot or rendered is
-// no longer available, and its frames are dropped (nothing is deleted). A
-// success is noted for the call's record, with the times its text gives
-// (saw).
+// cleared or set aside, or whose record expired, was deleted or lost its
+// file, while the lookup waited for its slot or rendered is no longer
+// available, and its frames are dropped (nothing is deleted). A success is
+// noted for the call's record, with the times its text gives, and for
+// dropDeadFrames (saw).
 func (b *Bot) lookup(ctx context.Context, k convKey, in viewFramesInput, budget *lookupBudget) lookupResult {
 	if !budget.take() {
 		return lookupResult{text: fmt.Sprintf(lookupBudgetUsed, budget.max), outcome: outcomeBudget}
@@ -369,14 +392,14 @@ func (b *Bot) lookup(ctx context.Context, k convKey, in viewFramesInput, budget 
 	}
 	left := budget.max - budget.used
 	if len(times) > 1 {
-		budget.saw(fmt.Sprintf(lookupRecordSheet, ref, lookupTime(times[0]), lookupTime(times[len(times)-1]), len(times)))
+		budget.saw(in.call, v, fmt.Sprintf(lookupRecordSheet, ref, lookupTime(times[0]), lookupTime(times[len(times)-1]), len(times)))
 		return lookupResult{text: fmt.Sprintf(lookupFrames, lookupTime(times[0]), lookupTime(times[len(times)-1]), left), jpeg: shot, outcome: outcomeOK}
 	}
 	at := spec.Start
 	if len(times) == 1 {
 		at = times[0]
 	}
-	budget.saw(fmt.Sprintf(lookupRecordFrame, ref, lookupTime(at)))
+	budget.saw(in.call, v, fmt.Sprintf(lookupRecordFrame, ref, lookupTime(at)))
 	return lookupResult{text: fmt.Sprintf(lookupFrame, lookupTime(at), left), jpeg: shot, outcome: outcomeOK}
 }
 
@@ -465,15 +488,31 @@ func lookupTime(seconds float64) string {
 
 // lookupLive reports whether video v, which findVideo found in conversation
 // k, may still be looked at (R7-10, C7): its connection not stopped, its
-// item's message not deleted (a tombstone, or a deletion owed: itemDeleted),
-// and its row in the database, not set aside, not cleared (a /clear's mark
-// in memory not yet written, or one that covers it as its sibling) and its
-// deletion not owed (rowWanted, mediaRowKept's checks). It writes nothing
-// and deletes nothing: a row a clear covers as its sibling is the intake's
-// to delete (mediaRowKept), never a lookup's. A failed read is an error,
-// which the lookup counts as no longer available.
+// item's message not deleted (a tombstone, or a deletion owed: itemDeleted);
+// its record, read again, still there and still v's (HC2-5): not deleted
+// for good (its tombstone gone with it), not a tombstone (unlinked from its
+// row: message_id 0), not deleted (deleted_at), its file kept (a path: an
+// eviction or the expiry sweep clears it), and not expired by the later of
+// the bot's clock and Telegram's (findVideo's clock); and its row in the
+// database, not set aside, not cleared (a /clear's mark in memory not yet
+// written, or one that covers it as its sibling) and its deletion not owed
+// (rowWanted, mediaRowKept's checks). It writes nothing and deletes
+// nothing: a row a clear covers as its sibling is the intake's to delete
+// (mediaRowKept), never a lookup's. A failed read is an error, which the
+// lookup counts as no longer available.
 func (b *Bot) lookupLive(k convKey, v Video) (bool, error) {
 	if b.connectionStopped(k.businessConnectionID) || b.itemDeleted(k, v.TelegramMessageID) {
+		return false, nil
+	}
+	var records []Video
+	if err := b.db.Unscoped().Where("id = ?", v.ID).Limit(1).Find(&records).Error; err != nil {
+		return false, fmt.Errorf("reading the record of video %s: %w", v.Ref, err)
+	}
+	if len(records) == 0 {
+		return false, nil
+	}
+	now, _ := b.laterNow()
+	if r := records[0]; r.MessageID != v.MessageID || r.DeletedAt.Valid || r.Path == "" || !now.Before(r.ExpiresAt) {
 		return false, nil
 	}
 	var rows []Message
@@ -494,9 +533,13 @@ func (b *Bot) lookupLive(k convKey, v Video) (bool, error) {
 // other tool is is_error "unknown tool <name>", counted against no budget.
 // The calls run one after another; once ctx has ended (a restart, a Stop,
 // a Business stand-down) none runs: each left is is_error, and the loop
-// sends nothing more (getAnthropicResponse).
+// sends nothing more (getAnthropicResponse). Once the last has run, each
+// of the response's successful lookups is checked again (dropDeadFrames):
+// one whose video died while a later call of it waited or rendered loses
+// its frames, before any request carries them.
 func (b *Bot) runClientTools(ctx context.Context, k convKey, msg anthropic.BetaMessage, budget *lookupBudget) []anthropic.BetaContentBlockParamUnion {
 	var results []anthropic.BetaContentBlockParamUnion
+	step := len(budget.seen)
 	for _, block := range msg.Content {
 		if block.Type != "tool_use" {
 			continue
@@ -507,6 +550,7 @@ func (b *Bot) runClientTools(ctx context.Context, k convKey, msg anthropic.BetaM
 			continue
 		}
 		in := decodeViewFrames(block.Input)
+		in.call = block.ID
 		if ctx.Err() != nil {
 			results = append(results, toolResult(block.ID, notRun(in), nil, true))
 			continue
@@ -514,7 +558,61 @@ func (b *Bot) runClientTools(ctx context.Context, k convKey, msg anthropic.BetaM
 		text, jpeg, isErr := b.viewFrames(ctx, k, in, budget)
 		results = append(results, toolResult(block.ID, text, jpeg, isErr))
 	}
+	b.dropDeadFrames(k, budget, step, step, results) // no request has carried this step's yet
 	return results
+}
+
+// dropDeadFrames checks again the video of each successful lookup of
+// budget from index from on (lookupLive) whose frames are still in, and
+// takes a dead one's frames out of its result among blocks (dropFrame,
+// lookupGone's text in the image's place), a metadata line logged. A
+// failed check counts as dead, as a lookup's does. sent is how many of the
+// lookups a request the API accepted carried: a lookup at or past it loses
+// its place in the call's record too (unsent). It edits the tool results
+// it is given, in place: the newest user message's always
+// (runClientTools); earlier ones only while no thinking block is held
+// (getAnthropicResponse, holdsThinking).
+func (b *Bot) dropDeadFrames(k convKey, budget *lookupBudget, from, sent int, blocks ...[]anthropic.BetaContentBlockParamUnion) {
+	for i := from; i < len(budget.seen); i++ {
+		s := &budget.seen[i]
+		if s.dropped || s.call == "" {
+			continue // dropped already, or run outside a response's calls
+		}
+		live, err := b.lookupLive(k, s.video)
+		if err != nil {
+			ErrorLogger.Printf("[%s] checking video %s again in chat %v: %v", b.config.ID, s.video.Ref, k, err)
+		}
+		if live && err == nil {
+			continue
+		}
+		for _, bl := range blocks {
+			dropFrame(bl, s.call, fmt.Sprintf(lookupGone, s.video.Ref))
+		}
+		s.dropped, s.unsent = true, i >= sent
+		InfoLogger.Printf("[%s] [video] the frames of a lookup of video %s in chat %v taken out of the call: no longer available (sent: %t)",
+			b.config.ID, s.video.Ref, k, !s.unsent)
+	}
+}
+
+// dropFrame swaps each base64 image in the tool_result of call among blocks
+// for text: the image a lookup's success holds (toolResult), which
+// replaceDeadImage, for Files API images in user content, never reaches.
+// The request's cache breakpoints stay where they were: the moving one is
+// on a tool_result itself (withToolResults), never on its image.
+func dropFrame(blocks []anthropic.BetaContentBlockParamUnion, call, text string) {
+	for _, block := range blocks {
+		result := block.OfToolResult
+		if result == nil || result.ToolUseID != call {
+			continue
+		}
+		for i, part := range result.Content {
+			if part.OfImage == nil || part.OfImage.Source.OfBase64 == nil {
+				continue
+			}
+			result.Content[i] = anthropic.BetaToolResultBlockParamContentUnion{
+				OfText: &anthropic.BetaTextBlockParam{Text: text}}
+		}
+	}
 }
 
 // clipName is a tool name as a log line shows it: 64 bytes at most.

@@ -1776,7 +1776,7 @@ func TestLookupRecord_The1243TurnsRecord(t *testing.T) { //NOSONAR go:S100 -- un
 	b, _ := setupBotForTest(t, 123)
 	k := chatKey(ownerChat)
 	budget := &lookupBudget{}
-	budget.saw(fmt.Sprintf(lookupRecordSheet, "v3", lookupTime(8), lookupTime(14.125), 8))
+	budget.saw("", Video{}, fmt.Sprintf(lookupRecordSheet, "v3", lookupTime(8), lookupTime(14.125), 8))
 	stored := budget.record(1)
 	assert.Equal(t, "v3 0:08.0–0:14.1 (8 frames)", stored)
 	question := func(at string) Message {
