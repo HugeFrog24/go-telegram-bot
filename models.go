@@ -17,9 +17,16 @@ type BotModel struct {
 	// bot run by none it knows of and with no config (user decision D9,
 	// orphanSweep). NULL until either did.
 	LastSeenAt *time.Time
-	Configs    []ConfigModel `gorm:"foreignKey:BotID;constraint:OnDelete:CASCADE"`
-	Users      []User        `gorm:"foreignKey:BotID;constraint:OnDelete:CASCADE"`
-	Messages   []Message     `gorm:"foreignKey:BotID;constraint:OnDelete:CASCADE"`
+	// ChosenModel is the model a /set_model chose for the bot (switchModel),
+	// which overrides its config's model, at startup and after (loadModel):
+	// NULL for none, the config's model then. A /set_model of the config's
+	// own model sets it NULL again, so an edit of the config's model takes
+	// effect at the next start. Added by AutoMigrate (initDB), NULL in the
+	// rows it finds.
+	ChosenModel *string
+	Configs     []ConfigModel `gorm:"foreignKey:BotID;constraint:OnDelete:CASCADE"`
+	Users       []User        `gorm:"foreignKey:BotID;constraint:OnDelete:CASCADE"`
+	Messages    []Message     `gorm:"foreignKey:BotID;constraint:OnDelete:CASCADE"`
 }
 
 type ConfigModel struct {

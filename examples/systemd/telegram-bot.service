@@ -73,22 +73,13 @@ LimitCORE=0
 UMask=0077
 # The whole file system is read-only for the service, but for the data
 # directory below and the private /tmp and /var/tmp above. The config files
-# are read-only too, as Docker's :ro mount makes them: a /set_model cannot
-# save the new model (the bot's reply says the save failed), and a restart
-# runs the model the file names.
+# are read-only too, as Docker's :ro mount makes them; the bot never writes
+# them: a /set_model keeps its choice in the database, in the data directory,
+# across restarts.
 # A TMPDIR of the bot's (outside its own directories), or a data/videos
 # that links outside data/, is read-only as well: add it to ReadWritePaths.
 ProtectSystem=strict
 ReadWritePaths=/opt/go-telegram-bot/data
-# Opt-in, for a /set_model that saves across restarts: use the commented
-# ReadWritePaths line below in place of the one above, and make the bot's
-# file writable by the service's group, with a find that follows no link:
-#   sudo find /opt/go-telegram-bot/config -maxdepth 1 -type f -links 1 -name mybot.json -exec chmod 0660 {} +
-# The file stays root's, and config/ itself needs no write: /set_model
-# rewrites the file in place. The trade-off: a compromised bot could then
-# make lasting changes to its own config, video.allow_unsandboxed among
-# them.
-#ReadWritePaths=/opt/go-telegram-bot/data /opt/go-telegram-bot/config
 # /run read-only, /run/lock (mode 1777, shared by every service) with it:
 # neither the bot nor ffmpeg writes there. ProtectSystem=strict alone
 # should do this, but with this unit's other options systemd 255 left /run

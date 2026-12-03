@@ -52,7 +52,7 @@ A scalable, multi-bot solution for Telegram using Go, GORM, and the Anthropic AP
 
    `docker compose up -d` runs the image of that name already on this host. If there is none, it pulls the published `bogerserge/go-telegram-bot:latest`, and builds from this checkout only if that pull fails. To build from your checkout, see [Updating](#updating) below.
 
-   The compose file mounts `config/` read-only, so `/set_model` cannot save a new model: the bot's reply says the save failed, and a restart runs the model the file names. To let it save, mount `config/` read-write (drop the `:ro`) and make the bot's file writable by the group too: `sudo chmod 0660 config/mybot.json`.
+   The compose file mounts `config/` read-only, and the bot never writes it: `/set_model` keeps its choice in the database (under `data/`), so it lasts across restarts, and a `/set_model` to the model the config file names clears that choice, so the file's `model` applies again (an edit of it, from the next start).
 
 #### Updating
 
@@ -436,7 +436,7 @@ To enable the bot to start automatically on system boot and run in the backgroun
 
    Each `install` names the file it makes, with `-T`, so it never writes through a link in its place. Install each bot's file this way; the template, `config/default.json`, isn't needed. Then delete the clone's copy, or make it yours alone: `rm config/mybot.json`, or `chmod 0600 config/mybot.json`.
 
-   The binary, `/opt/go-telegram-bot`, `config/` and the config files stay root's, and the unit keeps the configs read-only, as Docker's `:ro` mount does: the bot can neither replace what it runs nor change its own config. So `/set_model` cannot save a new model: the bot's reply says the save failed, and a restart runs the model the file names. To let it save, follow the opt-in in the unit file: `config/` goes into `ReadWritePaths`, and the bot's file becomes writable by the service's group, with a `find` that follows no link (`sudo find /opt/go-telegram-bot/config -maxdepth 1 -type f -links 1 -name mybot.json -exec chmod 0660 {} +`). The trade-off: a compromised bot could then make lasting changes to its own config, `video.allow_unsandboxed` among them.
+   The binary, `/opt/go-telegram-bot`, `config/` and the config files stay root's, and the unit keeps the configs read-only, as Docker's `:ro` mount does: the bot can neither replace what it runs nor change its own config. `/set_model` needs no write to them: it keeps its choice in the database, under `data/`, across restarts (see [Commands](#commands)).
 
 3. Copy the systemd unit template and edit it:
 
@@ -484,7 +484,7 @@ For more details on the systemd setup, refer to the [demo service file](examples
 
 These steps are for an install you trust. If the old bot may have been compromised, or you can't tell, don't upgrade it in place: reinstall it (see [Reinstalling a systemd install after a suspected compromise](#reinstalling-a-systemd-install-after-a-suspected-compromise)).
 
-An install set up with the earlier steps gave the service user `/opt/go-telegram-bot` as its home, and `config/` and the config files (`chown -R telegram-bot:telegram-bot`), and its database's files may be readable by all. These steps bring it to the new layout: the user has no home, the directory, the binary, `config/` and the configs are root's (the configs readable by the service's group), and the data is the user's alone. Under the new unit the configs are read-only for the bot whoever owns them, so `/set_model` no longer saves (setup step 2 has the opt-in). Run them from the clone you built the new version in. Past `/opt/go-telegram-bot` itself, each command changes a file or directory only if it is a real one, never through a link (`install -T` replaces one): that costs nothing, and keeps a stray link from making root change another file.
+An install set up with the earlier steps gave the service user `/opt/go-telegram-bot` as its home, and `config/` and the config files (`chown -R telegram-bot:telegram-bot`), and its database's files may be readable by all. These steps bring it to the new layout: the user has no home, the directory, the binary, `config/` and the configs are root's (the configs readable by the service's group), and the data is the user's alone. Under the new unit the configs are read-only for the bot whoever owns them, which `/set_model` doesn't need: it keeps its choice in the database. Run them from the clone you built the new version in. Past `/opt/go-telegram-bot` itself, each command changes a file or directory only if it is a real one, never through a link (`install -T` replaces one): that costs nothing, and keeps a stray link from making root change another file.
 
 1. Stop the bot, and take its user's home away:
 
@@ -529,7 +529,7 @@ An install set up with the earlier steps gave the service user `/opt/go-telegram
    sudo systemctl cat telegram-bot
    ```
 
-   `systemctl cat` prints the unit and each drop-in merged into it. A drop-in in `/etc/systemd/system/telegram-bot.service.d/` (one you wrote for the old unit, say) can undo the new unit's lines: remove any you no longer need, and run `daemon-reload` again. Then start the bot again (setup step 4). For a `/set_model` that saves, follow the unit's opt-in (setup step 2).
+   `systemctl cat` prints the unit and each drop-in merged into it. A drop-in in `/etc/systemd/system/telegram-bot.service.d/` (one you wrote for the old unit, say) can undo the new unit's lines: remove any you no longer need, and run `daemon-reload` again. Then start the bot again (setup step 4). An opt-in an earlier unit had for a `/set_model` that saves (`config/` in `ReadWritePaths`, the bot's file writable by the service's group) is no longer needed, as `/set_model` writes only the database: take it out, and make the file `0640` again.
 
 ### Reinstalling a systemd install after a suspected compromise
 
@@ -620,7 +620,7 @@ journalctl -u telegram-bot -f
 | `/clear_hard`                     | All users   | Permanently delete your own chat history                     |
 | `/clear_hard <user_id>`           | Admin/Owner | Permanently delete all messages for a user across every chat |
 | `/clear_hard <user_id> <chat_id>` | Admin/Owner | Permanently delete a user's messages in a specific chat      |
-| `/set_model <model-id>`           | Admin/Owner | Switch the AI model live without restarting                  |
+| `/set_model <model-id>`           | Admin/Owner | Switch the AI model live; the choice is stored in the database, kept across restarts, and overrides the config's `model` until a `/set_model` to that model clears it |
 
 > **Note:** In private DMs each user's `chat_id` equals their `user_id`. The scoped `<chat_id>` form is mainly useful for group chat moderation.
 

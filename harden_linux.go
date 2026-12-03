@@ -26,9 +26,9 @@ const processUmask = 0o077
 //     0700 and downloads 0600, the start-up checks' temp directories (0700)
 //     and files (0600). Nothing that exists already changes mode: an older
 //     database, and the -wal and -shm SQLite makes for it, keep the
-//     database's (the README's upgrade steps make them private). A
-//     /set_model rewrites its config file in place, its mode kept, and the
-//     logs go to stdout and stderr. The tools inherit it. The systemd
+//     database's (the README's upgrade steps make them private). The bot
+//     writes no config file (a /set_model's choice goes to the database),
+//     and the logs go to stdout and stderr. The tools inherit it. The systemd
 //     example's UMask=0077 did this already; under Docker the container's
 //     umask is 0022.
 //   - prctl(PR_SET_DUMPABLE, 0): the bot's process is not dumpable, so the

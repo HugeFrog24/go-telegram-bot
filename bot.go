@@ -53,14 +53,20 @@ type Bot struct {
 	turnSeq         uint64
 
 	// modelMu guards config.Model, which turns read (model) while a
-	// /set_model writes it (useModel). A leaf, held for no I/O.
+	// /set_model sets it (loadModel). Held across loadModel's read of the
+	// bot's row (one row, one column) and no other I/O; nothing that holds
+	// the database's connection takes it.
 	modelMu sync.RWMutex
-	// setModelMu makes a /set_model's change of the model in memory and its
-	// save to the config file one step (switchModel), one /set_model at a
-	// time, so two at once cannot leave memory with one model and the file
-	// with the other. Held across the file's rewrite; it takes modelMu
+	// setModelMu makes a /set_model's store of its choice and the read of
+	// the bot's model after it one step (switchModel), one /set_model at a
+	// time, so the model in memory is the one stored last. It takes modelMu
 	// inside, and no other lock.
 	setModelMu sync.Mutex
+	// configModel is the model the bot's config file names (BotConfig's
+	// Model as loaded): the bot's model when its row holds no /set_model
+	// choice (loadModel), and the model a /set_model clears the choice
+	// with (switchModel).
+	configModel string
 	// proofs is what is known, per model, of its taking a role:"system"
 	// message (systemProofs: proven, switched, the canary in flight): the
 	// process's own, which main shares between the bots it runs and sets
@@ -620,6 +626,7 @@ func NewBot(db *gorm.DB, config BotConfig, clock Clock, tgClient TelegramClient)
 		chatMemories:    make(map[convKey]*ChatMemory),
 		memorySize:      config.MemorySize,
 		config:          config,
+		configModel:     config.Model,
 		userLimiters:    make(map[int64]*userLimiter),
 		commandLimiters: make(map[int64]*commandLimiter),
 		allChatsCutoffs: make(map[int64]heldCutoff),
@@ -660,6 +667,17 @@ func NewBot(db *gorm.DB, config BotConfig, clock Clock, tgClient TelegramClient)
 
 		video:     resolveVideo(&config, install),
 		videoRoot: defaultVideoRoot,
+	}
+
+	// The model a /set_model chose and the bot's row holds overrides the
+	// config's (HC2-2): logged once, both named.
+	chosen, err := b.loadModel()
+	if err != nil {
+		return nil, err
+	}
+	if chosen != "" && chosen != config.Model {
+		InfoLogger.Printf("[%s] model %s, a /set_model's choice stored in the database, overrides the config's model %s (/set_model %s goes back to it)",
+			config.ID, chosen, config.Model, config.Model)
 	}
 
 	var newest uint

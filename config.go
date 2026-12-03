@@ -266,8 +266,7 @@ type BotConfig struct {
 	// RetentionDays is how many days the bot keeps a message
 	// (sweepRetention): nil for defaultRetentionDays, 0 to keep every
 	// message for good.
-	RetentionDays  *int   `json:"retention_days,omitempty"`
-	ConfigFilePath string `json:"-"`
+	RetentionDays *int `json:"retention_days,omitempty"`
 }
 
 // defaultRetentionDays is how many days a bot keeps a message when its
@@ -400,7 +399,6 @@ func loadConfigDir(dir string) ([]BotConfig, configsNotRun, error) {
 
 			logConfigAdvisories(&config)
 
-			config.ConfigFilePath = validPath
 			configs = append(configs, config)
 		}
 	}
@@ -621,119 +619,5 @@ func (c *BotConfig) Reload(configDir, filename string) error {
 		return fmt.Errorf("failed to decode JSON from %s: %w", validPath, err)
 	}
 
-	return nil
-}
-
-// PersistModel saves newModel as the model in c's config file, leaving the
-// file's other keys as they are, rewriting the file in place
-// (rewriteInPlace), or writing nothing when the file's model is newModel
-// already. It reads the file's first JSON value, as loadConfig does, so a
-// file that a crash between rewriteInPlace's write and its cut left (the
-// new content, then the old one's tail), which the bot starts from, is
-// healed by the next save rather than failing every save after it (blind
-// Task 6 r4 #3, scoped F1). A file whose first value is no JSON object is
-// refused, the file left as it is: an array or any other non-object fails
-// to decode, and null decodes to no map at all (blind Task 6 r5 #4: it
-// panicked). It changes no model in memory: a /set_model makes the bot's
-// model newModel whether or not the save succeeds, and lasts until the next
-// restart either way; its caller makes the two one step, one at a time
-// (Bot.switchModel).
-func (c *BotConfig) PersistModel(newModel string) error {
-	if c.ConfigFilePath == "" {
-		return fmt.Errorf("config file path not set; cannot persist model")
-	}
-
-	data, err := os.ReadFile(c.ConfigFilePath)
-	if err != nil {
-		return fmt.Errorf("failed to read config for update: %w", err)
-	}
-
-	var raw map[string]any
-	if err := json.NewDecoder(bytes.NewReader(data)).Decode(&raw); err != nil {
-		return fmt.Errorf("failed to parse config for update: %w", err)
-	}
-	if raw == nil {
-		return errors.New("failed to parse config for update: its first JSON value is null, not an object")
-	}
-	if raw["model"] == newModel {
-		return nil // the file holds it already: nothing to write
-	}
-
-	raw["model"] = newModel
-
-	updated, err := json.MarshalIndent(raw, "", "\t")
-	if err != nil {
-		return fmt.Errorf("failed to re-encode config: %w", err)
-	}
-
-	return rewriteInPlace(c.ConfigFilePath, data, updated)
-}
-
-// rewriteInPlace makes the file at path, which holds old, hold content, in
-// place: the same file, its mode and owner kept, no temp file renamed over
-// it, as config/ is root's in both documented layouts (Task 8b). It opens
-// the file without O_TRUNC, writes content over its start, cuts what is
-// left of the old past content's end (Truncate) and syncs it (blind Task 6
-// r3 #3), so the file is never empty on the way, where truncating first
-// left an empty file the bot could not start from. A write that fails (a
-// full disk's ENOSPC) puts old back, as far as it can (restoreConfig).
-//
-// What holds after a crash or a kill, and what does not: one between the
-// write and the cut leaves the new content followed by the old one's tail,
-// which the loader reads and the next save heals, both decoding the first
-// JSON value (loadConfig, PersistModel). A SIGKILL can also cut the write
-// itself short, and a power loss before the sync can leave a mix of both
-// versions' blocks: either can leave a new prefix with an old suffix. That
-// is mostly no JSON at all, which the bot does not start from; but a cut
-// inside a value can leave valid JSON with that value mixed, half new and
-// half old (a hybrid model name: the scoped Task 6 r5 review's SF5), which
-// the bot starts on and keeps until the next /set_model rewrites it. The
-// first-value decode heals only the whole new content followed by the old
-// tail. Real atomicity would need a file the bot owns, renamed over (H-C2).
-func rewriteInPlace(path string, old, content []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY, 0) // #nosec G304 -- the config file the bot was started with
-	if err != nil {
-		return fmt.Errorf("failed to open config for update: %w", err)
-	}
-	if _, err := configWriteAt(f, content, 0); err != nil {
-		err = errors.Join(err, restoreConfig(f, old))
-		_ = f.Close()
-		return fmt.Errorf("failed to write config: %w", err)
-	}
-	if err := f.Truncate(int64(len(content))); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("failed to truncate config: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("failed to sync config: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("failed to close config: %w", err)
-	}
-	return nil
-}
-
-// configWriteAt is rewriteInPlace's write: (*os.File).WriteAt, a variable
-// so a test can make it fail part way. A test that swaps it must not run in
-// parallel (t.Parallel): every save in the package reads it.
-var configWriteAt = (*os.File).WriteAt
-
-// restoreConfig puts old, what config file f held before a write that
-// failed part way, back: written over its start, cut to its length, and
-// synced. Its blocks are the file's already, so a full disk does not stop
-// it (but a copy-on-write file system may). An error is returned with the
-// write's.
-func restoreConfig(f *os.File, old []byte) error {
-	_, err := f.WriteAt(old, 0)
-	if err == nil {
-		err = f.Truncate(int64(len(old)))
-	}
-	if err == nil {
-		err = f.Sync()
-	}
-	if err != nil {
-		return fmt.Errorf("failed to restore config: %w", err)
-	}
 	return nil
 }

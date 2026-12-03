@@ -71,11 +71,10 @@ services:
       # stopped (the README's Updating section), by a find that follows no
       # link and leaves default.json out:
       #   sudo find config -maxdepth 1 -type f -links 1 -name '*.json' ! -name default.json -exec chown root:1001 {} + -exec chmod 0640 {} +
-      # Mounted read-only, as here, a /set_model cannot save the new model
-      # (the bot's reply says the save failed), and a restart runs the model
-      # the file names. Mounted read-write (no :ro), the bot's file must be
-      # writable by the group too, as /set_model rewrites it in place:
-      #   sudo chmod 0660 config/mybot.json
+      # Read-only, as here, is all the bot needs: it never writes its config.
+      # A /set_model keeps its choice in the database (./data), across
+      # restarts; a /set_model to the file's own model clears that choice,
+      # so the file's model applies again.
       - ./config:/app/config:ro
       # Bind mount for persistent database storage. The bot runs as uid and
       # gid 1001, which must own ./data, private to it (mode 0700: before
@@ -134,7 +133,7 @@ services:
     # user: "1002:1002"
 
     # The root file system is read-only: the bot writes only ./data, its
-    # config file on a /set_model (when ./config is mounted read-write) and
+    # database (where a /set_model's choice is kept) and videos, and
     # the two tmpfs below. Nothing in the container, the bot included, can
     # change the image's files.
     read_only: true

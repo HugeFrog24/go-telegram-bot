@@ -1582,40 +1582,82 @@ func (b *Bot) runCommand(ctx context.Context, to replyTarget, command string, me
 	}
 }
 
-// model is the bot's Anthropic model: its config's, or the one a
-// /set_model set since (useModel), saved or not. Turns read it while a
-// /set_model may write it, so under modelMu.
+// model is the bot's Anthropic model: the one a /set_model chose and the
+// bot's row holds, or its config's when none (loadModel). Turns read it
+// while a /set_model may set it, so under modelMu.
 func (b *Bot) model() string {
 	b.modelMu.RLock()
 	defer b.modelMu.RUnlock()
 	return b.config.Model
 }
 
-// useModel makes model the bot's Anthropic model, in memory, until the next
-// restart or /set_model (model).
+// useModel makes model the bot's Anthropic model in memory alone, stored
+// nowhere, until the next restart or /set_model: the tests' way to pick
+// one.
 func (b *Bot) useModel(model string) {
 	b.modelMu.Lock()
 	defer b.modelMu.Unlock()
 	b.config.Model = model
 }
 
-// switchModel makes model the bot's model in memory, then saves it to its
-// config file (PersistModel), as one step under setModelMu: concurrent
-// /set_models each take it in turn, so the model memory holds and the
-// model the file holds end the same (blind Task 6 r2 #4). In memory first,
-// whether or not the save succeeds: a /set_model lasts until the next
-// restart (the user's decision), so a failed save's reply, "updated in
-// memory", is true (Task 8b r2). The save rewrites the file in place
-// (rewriteInPlace): config/ is root's in both documented layouts, so there
-// is no temp file to rename over it.
-func (b *Bot) switchModel(model string) error {
-	b.setModelMu.Lock()
-	defer b.setModelMu.Unlock()
-	b.useModel(model)
-	return b.config.PersistModel(model)
+// loadModel makes the bot's model the one its row holds (BotModel's
+// ChosenModel, a /set_model's choice), or its config's when the row holds
+// none, and returns the model the row holds, "" for none. modelMu is held
+// across the read of the row, so the model a turn reads is the row's or
+// the one before it, never a model of no row's (HC2-2: read under the
+// model's lock). Nothing takes modelMu while it holds the database's
+// connection (no transaction reads the model), so holding modelMu across
+// the read cannot deadlock. On an error the model in memory is left as it
+// was.
+func (b *Bot) loadModel() (string, error) {
+	b.modelMu.Lock()
+	defer b.modelMu.Unlock()
+	var row BotModel
+	if err := b.db.Select("chosen_model").Where("id = ?", b.botID).Take(&row).Error; err != nil {
+		return "", fmt.Errorf("reading the bot's model: %w", err)
+	}
+	if row.ChosenModel == nil || *row.ChosenModel == "" {
+		b.config.Model = b.configModel
+		return "", nil
+	}
+	b.config.Model = *row.ChosenModel
+	return *row.ChosenModel, nil
 }
 
-// setModel handles /set_model, answering through reply.
+// errModelNotStored is a /set_model whose choice the database did not take:
+// nothing changed.
+var errModelNotStored = errors.New("the database did not store the model")
+
+// switchModel stores model as the bot's choice in its row (ChosenModel), or
+// clears the choice when model is its config's own (cleared), then makes
+// the bot's model the row's (loadModel). One step under setModelMu: a
+// /set_model at a time, so the model in memory is the last one stored. It
+// never writes the config file. A store that fails is errModelNotStored,
+// and nothing changed; one that succeeds whose read-back fails returns
+// that error: the row holds the choice, which the bot runs from its next
+// start, while memory keeps the model it had.
+func (b *Bot) switchModel(model string) (cleared bool, err error) {
+	b.setModelMu.Lock()
+	defer b.setModelMu.Unlock()
+	cleared = model == b.configModel
+	var chosen any // NULL: the choice cleared
+	if !cleared {
+		chosen = model
+	}
+	stored := b.db.Model(&BotModel{}).Where("id = ?", b.botID).UpdateColumn("chosen_model", chosen)
+	if stored.Error != nil {
+		return cleared, fmt.Errorf("%w: %w", errModelNotStored, stored.Error)
+	}
+	if stored.RowsAffected != 1 {
+		return cleared, fmt.Errorf("%w: the bot's row %d is not there", errModelNotStored, b.botID)
+	}
+	_, err = b.loadModel()
+	return cleared, err
+}
+
+// setModel handles /set_model, answering through reply with what happened:
+// the model stored, the choice cleared back to the config's model, or,
+// when the database did not take it, nothing changed.
 func (b *Bot) setModel(text string, userID int64, reply func(string)) {
 	if !b.hasScope(userID, ScopeModelSet) {
 		reply("Permission denied. Only admins and owners can change the model.")
@@ -1627,13 +1669,21 @@ func (b *Bot) setModel(text string, userID int64, reply func(string)) {
 		return
 	}
 	newModel := strings.TrimSpace(parts[1])
-	if err := b.switchModel(newModel); err != nil {
-		ErrorLogger.Printf("Failed to persist model change: %v", err)
-		reply(fmt.Sprintf("Model updated in memory to `%s`, but failed to save to config file: %v", newModel, err))
-		return
+	cleared, err := b.switchModel(newModel)
+	switch {
+	case errors.Is(err, errModelNotStored):
+		ErrorLogger.Printf("[%s] /set_model by user %d: %v", b.config.ID, userID, err)
+		reply(fmt.Sprintf("❌ Nothing changed: the model could not be stored. The bot still uses `%s`.", b.model()))
+	case err != nil:
+		ErrorLogger.Printf("[%s] /set_model by user %d: stored, but %v", b.config.ID, userID, err)
+		reply(fmt.Sprintf("⚠️ `%s` is stored for this bot, but reading it back failed: the bot uses `%s` until it restarts.", newModel, b.model()))
+	case cleared:
+		InfoLogger.Printf("[%s] model %s, the config's, by user %d: the stored choice is cleared", b.config.ID, newModel, userID)
+		reply(fmt.Sprintf("✅ Model set to `%s`, the config file's own: the stored choice is cleared, so the config file's model applies from now on.", newModel))
+	default:
+		InfoLogger.Printf("[%s] model %s stored by user %d (the config's is %s)", b.config.ID, newModel, userID, b.configModel)
+		reply(fmt.Sprintf("✅ Model set to `%s` and stored for this bot: it stays after a restart. `/set_model %s` goes back to the config file's model.", newModel, b.configModel))
 	}
-	InfoLogger.Printf("Model changed to %s by user %d", newModel, userID)
-	reply(fmt.Sprintf("✅ Model updated to `%s` and saved to config.", newModel))
 }
 
 func (b *Bot) sendRateLimitExceededMessage(ctx context.Context, to replyTarget) {
