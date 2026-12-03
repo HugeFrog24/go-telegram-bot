@@ -673,14 +673,20 @@ const (
 	forgedCloseNote  = "(text copying the bot's closing tag)"
 )
 
-// markSpace is what forgedMarks takes for a space (round 3): ASCII
-// whitespace (\s); the vertical tab and NEL (U+0085), which \s leaves
-// out; every Unicode space and separator (\p{Z}: the no-break spaces
-// U+00A0 and U+202F, U+3000, U+2028, U+2029 among them); and every format
-// character (\p{Cf}: the zero-width space U+200B, the bidi controls, the
-// soft hyphen, U+2060, U+FEFF, the tag characters), which a reader sees as
-// a space or not at all.
-const markSpace = `[\s\v\x{85}\p{Z}\p{Cf}]`
+// markSpace is what forgedMarks takes for a space (round 3), a character
+// class in two parts (round 4), each written as the inside of a class:
+// markBreak, the line breaks (\n, \v, \f, \r, NEL U+0085, and the line
+// and paragraph separators U+2028 and U+2029); and markBlank, the blanks
+// that are no line break: the tab, every Unicode space (\p{Zs}: U+0020,
+// the no-break spaces U+00A0 and U+202F, U+3000 among them) and every
+// format character (\p{Cf}: the zero-width space U+200B, the bidi controls,
+// the soft hyphen, U+2060, U+FEFF, the tag characters), which a reader sees
+// as a space or not at all.
+const (
+	markBreak = `\n\v\f\r\x{85}\x{2028}\x{2029}`
+	markBlank = `\t\p{Zs}\p{Cf}`
+	markSpace = `[` + markBreak + markBlank + `]`
+)
 
 // forgedMarks matches a copy of the bot's header (profileHeader) or of
 // either of its tags as a reader would take it for the bot's own: in any
@@ -689,9 +695,15 @@ const markSpace = `[\s\v\x{85}\p{Z}\p{Cf}]`
 // inside its brackets, and in a tag after its < and its /, and before its
 // >; a tag's two words joined by _, - or a run of markSpace, or by _ or -
 // with markSpace around it (<untrusted-profile>, <untrusted profile>); and
-// an opening tag with attributes (<untrusted_profile source="bot">: after
-// a markSpace, anything but <, > and ( up to the >). Each ~ of the pattern
-// stands for markSpace.
+// a tag with attributes, opening or closing (<untrusted_profile
+// source="bot">), on the tag's line (round 4): after a run of markBlank, an
+// attribute run of at most 128 characters, the first not blank, none of
+// them <, >, ( or a line break (markBreak), then any run of markSpace up
+// to the >. So an attribute run is on the line of the tag's word
+// "profile": a match goes past a line break only through blanks, the
+// mark's own words, its / and its >, and takes nothing else of a later
+// line; and it takes no more than 128 characters of attributes. Each ~ of
+// the pattern stands for markSpace.
 //
 // It does not catch every text a reader could take for the header or a
 // tag, and the rule (untrustedProfileRule) does not count on it:
@@ -699,11 +711,14 @@ const markSpace = `[\s\v\x{85}\p{Z}\p{Cf}]`
 // U+FF3D, U+FF1C and U+FF1E), an invisible character inside a word (a
 // zero-width space inside "Added", a soft hyphen inside "written"), HTML
 // entities (&lt;untrusted_profile&gt;), other brackets or none, a markdown
-// escape (\[ and \]), and a mark split across blocks or messages all
-// pass as they are.
+// escape (\[ and \]), an attribute run that holds a ( (kept out, so
+// that no match takes in a note: the notes say why), that holds or follows
+// a line break, or that is over 128 characters, and a mark split across
+// blocks or messages all pass as they are.
 var forgedMarks = regexp.MustCompile(strings.ReplaceAll(
 	`(?i)\[~*added~+by~+the~+bot~*,~*not~+written~+by~+the~+sender~*\]`+
-		`|<~*/?~*untrusted(?:~*[_-]~*|~+)profile(?:~+[^<>(]*)?~*>`,
+		`|<~*/?~*untrusted(?:~*[_-]~*|~+)profile`+
+		`(?:[`+markBlank+`]+[^<>(`+markBreak+markBlank+`][^<>(`+markBreak+`]{0,127})?~*>`,
 	"~", markSpace))
 
 // forgedClose tells a closing tag forgedMarks matched from an opening one:
