@@ -844,6 +844,11 @@ func sheetFilter(p sheetPlan, font string) string {
 	case p.frames > 1:
 		// Unknown duration: the first frame, repeated, every copy at t=0.
 		f = append(f, "trim=end_frame=1", "loop=loop="+strconv.Itoa(p.frames-1)+":size=1", "setpts=0")
+	default:
+		// Unknown duration, one frame: the first, at t=0, so its burned-in
+		// time is the 0:00.0 the lookup's text gives, whatever the file's
+		// own clock says (U-2).
+		f = append(f, "setpts=0")
 	}
 	if p.frames > 1 {
 		// Exactly the planned frames reach tile, which pads the rest of the grid black at EOF.

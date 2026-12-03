@@ -1767,6 +1767,28 @@ func TestRenderSheet_StartTimeOffset(t *testing.T) { //NOSONAR go:S100 -- unders
 	}
 }
 
+// U-2: a video of no known duration gets one frame at 0, and its burned-in
+// time is 0 too, as the lookup's text says ("frame at 0:00.0"), whatever
+// the file's own clock: the first frame of a file whose timestamps start 5 s
+// in renders to the very image of the same frame in a file starting at 0,
+// label and all (it read 00:00:05.000 before).
+func TestRenderSheet_UnknownDurationOneFrameIsAt0(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	requireFFmpeg(t)
+	plain := segmentsFixture(t, 10, "25")
+	render := func(path string) []byte {
+		t.Helper()
+		probe, err := probeMedia(context.Background(), path, "video")
+		require.NoError(t, err)
+		probe.Duration = 0 // as a stored record of no known duration has it
+		data, times, err := renderSheet(context.Background(), path, probe, sheetSpec{Frames: 1, MaxEdge: maxImageEdge})
+		require.NoError(t, err)
+		assert.Equal(t, []float64{0}, times)
+		return data
+	}
+	atZero, moved := render(offsetFixture(t, plain, "matroska", "0")), render(offsetFixture(t, plain, "matroska", "5"))
+	assert.True(t, bytes.Equal(atZero, moved), "the same frame with the same time burned in: 0:00:00.000")
+}
+
 // A request at or past the end shows the last frame, and says when it is.
 func TestRenderSheet_EndOfClip(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	requireFFmpeg(t)
@@ -2268,6 +2290,22 @@ func TestPlanSheet(t *testing.T) {
 		assert.Equal(t, 0.0, p.seek)
 		assert.Equal(t, singleFrameWindow+lookback, p.window)
 		assert.Zero(t, p.rate)
+	})
+
+	t.Run("unknown duration, one frame: at 0, its burned-in time too", func(t *testing.T) {
+		// U-2: a lookup of a video of no known duration asks one frame at 0
+		// (viewFramesInput.sheet) and says "frame at 0:00.0"; the frame's
+		// own time on the file's clock (here 20 s) is set to 0 before
+		// drawtext prints it.
+		unknown := probe
+		unknown.Duration, unknown.StartTime, unknown.ContainerStart = 0, 20, 19.5
+		p, err := planSheet(unknown, sheetSpec{Frames: 1, MaxEdge: maxImageEdge})
+		require.NoError(t, err)
+		assert.Equal(t, []float64{0}, p.times)
+		assert.Zero(t, p.rate)
+		filter := sheetFilter(p, "")
+		assert.True(t, strings.HasPrefix(filter, "setpts=0,scale="), filter)
+		assert.Equal(t, 1, strings.Count(filter, "setpts"), filter)
 	})
 
 	t.Run("alpha sticker", func(t *testing.T) {
