@@ -677,14 +677,23 @@ const (
 // class in two parts (round 4), each written as the inside of a class:
 // markBreak, the line breaks (\n, \v, \f, \r, NEL U+0085, and the line
 // and paragraph separators U+2028 and U+2029); and markBlank, the blanks
-// that are no line break: the tab, every Unicode space (\p{Zs}: U+0020,
-// the no-break spaces U+00A0 and U+202F, U+3000 among them) and every
-// format character (\p{Cf}: the zero-width space U+200B, the bidi controls,
-// the soft hyphen, U+2060, U+FEFF, the tag characters), which a reader sees
-// as a space or not at all.
+// that are no line break: the tab; every Unicode space (\p{Zs}: U+0020,
+// the no-break spaces U+00A0 and U+202F, U+3000 among them); every format
+// character (\p{Cf}: the zero-width space U+200B, the bidi controls, the
+// soft hyphen, U+2060, U+FEFF, the tag characters); every variation
+// selector (unicode.Variation_Selector: U+180B to U+180D, U+180F, U+FE00
+// to U+FE0F, U+E0100 to U+E01EF) and every other default-ignorable code
+// point (unicode.Other_Default_Ignorable_Code_Point: the combining
+// grapheme joiner U+034F, the Hangul fillers U+115F, U+1160, U+3164 and
+// U+FFA0, U+17B4, U+17B5, U+2065, U+FFF0 to U+FFF8, and the rest of
+// U+E0000 to U+E0FFF), written as ranges, which a test checks against
+// Go's tables (TestProfile_MarkSpaceTakesEveryIgnorableCodePoint); and the
+// Braille blank U+2800 (round 4). A reader sees each as a space or not at
+// all.
 const (
 	markBreak = `\n\v\f\r\x{85}\x{2028}\x{2029}`
-	markBlank = `\t\p{Zs}\p{Cf}`
+	markBlank = `\t\p{Zs}\p{Cf}\x{34F}\x{115F}-\x{1160}\x{17B4}-\x{17B5}\x{180B}-\x{180D}\x{180F}\x{2065}` +
+		`\x{2800}\x{3164}\x{FE00}-\x{FE0F}\x{FFA0}\x{FFF0}-\x{FFF8}\x{E0000}-\x{E0FFF}`
 	markSpace = `[` + markBreak + markBlank + `]`
 )
 
@@ -693,37 +702,44 @@ const (
 // case (Unicode's case folding, so the long s, U+017F, is an s); with any
 // run of markSpace where the header has a space, around its comma and
 // inside its brackets, and in a tag after its < and its /, and before its
-// >; a tag's two words joined by _, - or a run of markSpace, or by _ or -
-// with markSpace around it (<untrusted-profile>, <untrusted profile>); and
-// a tag with attributes, opening or closing (<untrusted_profile
-// source="bot">), on the tag's line (round 4): after a run of markBlank, an
-// attribute run of at most 128 characters, the first not blank, none of
-// them <, >, ( or a line break (markBreak), then any run of markSpace up
-// to the >. So an attribute run is on the line of the tag's word
-// "profile": a match goes past a line break only through blanks, the
-// mark's own words, its / and its >, and takes nothing else of a later
-// line; and it takes no more than 128 characters of attributes. Each ~ of
-// the pattern stands for markSpace.
+// >; a tag's two words joined by any run of markSpace, _ and -, or by
+// nothing (<untrusted-profile>, <untrusted profile>, <untrusted - profile>,
+// <untrusted__profile>, <untrustedprofile>: round 4); a / before a tag's >
+// (<untrusted_profile/>, round 4); and a tag with attributes, opening or
+// closing (<untrusted_profile source="bot">), on the tag's line (round 4):
+// after a run of markBlank, an attribute run of at most 128 characters,
+// the first not blank, none of them <, >, ( or a line break (markBreak),
+// then any run of markSpace up to the >. So an attribute run is on the
+// line of the tag's word "profile": a match goes past a line break only
+// through blanks, the mark's own words and punctuation, its / and its >,
+// and takes nothing else of a later line; and it takes no more than 128
+// characters of attributes. Each ~ of the pattern stands for markSpace.
 //
 // It does not catch every text a reader could take for the header or a
 // tag, and the rule (untrustedProfileRule) does not count on it:
-// look-alike letters (a Cyrillic a or e), full-width brackets (U+FF3B and
-// U+FF3D, U+FF1C and U+FF1E), an invisible character inside a word (a
-// zero-width space inside "Added", a soft hyphen inside "written"), HTML
+// look-alike letters (a Cyrillic a or e) or hyphens (U+2010), full-width
+// brackets (U+FF3B and U+FF3D, U+FF1C and U+FF1E), an invisible character
+// inside a word in message text (a zero-width space inside "Added", a soft
+// hyphen inside "written": a profile field loses them, profileField), HTML
 // entities (&lt;untrusted_profile&gt;), other brackets or none, a markdown
-// escape (\[ and \]), an attribute run that holds a ( (kept out, so
-// that no match takes in a note: the notes say why), that holds or follows
-// a line break, or that is over 128 characters, and a mark split across
-// blocks or messages all pass as they are.
+// escape (\[ and \]), the header's comma replaced by other punctuation (a
+// period, a dash), an attribute run that holds a ( (kept out, so that no
+// match takes in a note: the notes say why), that holds or follows a line
+// break, or that is over 128 characters, and a mark split across blocks or
+// messages all pass as they are.
 var forgedMarks = regexp.MustCompile(strings.ReplaceAll(
 	`(?i)\[~*added~+by~+the~+bot~*,~*not~+written~+by~+the~+sender~*\]`+
-		`|<~*/?~*untrusted(?:~*[_-]~*|~+)profile`+
-		`(?:[`+markBlank+`]+[^<>(`+markBreak+markBlank+`][^<>(`+markBreak+`]{0,127})?~*>`,
+		`|<~*/?~*untrusted(?:~|[_-])*profile`+
+		`(?:[`+markBlank+`]+[^<>(`+markBreak+markBlank+`][^<>(`+markBreak+`]{0,127})?~*/?~*>`,
 	"~", markSpace))
 
 // forgedClose tells a closing tag forgedMarks matched from an opening one:
 // a / after its < and any run of markSpace (an opening tag's attribute may
-// hold a / too).
+// hold a / too, and so may its end). A tag with a / before its > alone
+// (<untrusted_profile/>) is an opening one: it stands where the bot's
+// opening tag would, with no / after its <, and HTML reads a / there on an
+// element that is not void as an opening tag (only XML reads it as an
+// empty element, opened and closed).
 var forgedClose = regexp.MustCompile(`^<` + markSpace + `*/`)
 
 // neutralise is text with each copy of the bot's header or tags that
@@ -798,21 +814,35 @@ func neutralisedBlocks(blocks []anthropic.BetaContentBlockParamUnion) ([]anthrop
 // profileField is s, a field of a sender's profile, with each line or
 // space control (\t, \n, \v, \f, \r and NEL, U+0085) made a space, so
 // that "John\nSmith" reads "John Smith"; without its other C0 and C1
-// control characters (unicode.IsControl) and its format characters
-// (unicode.Cf: the bidi controls, the zero-width space U+200B, U+2060,
-// U+FEFF, the soft hyphen U+00AD, and the tag characters, U+E0000 to
-// U+E007F, the unassigned among them too), which json.Marshal leaves as
-// they are in part (NEL, U+202E and U+200B among them); and then
-// neutralised (round 3). So no field turns a line, reorders what a reader
-// sees, hides a character inside a word, or holds a copy of the bot's
-// header or tags that forgedMarks catches; json.Marshal then escapes the
-// <, > and & of any copy it misses, which stays inside the bot's block.
+// control characters (unicode.IsControl), its format characters
+// (unicode.Cf: the bidi controls, the zero-width space U+200B, the
+// zero-width joiner and non-joiner, U+2060, U+FEFF, the soft hyphen U+00AD,
+// the tag characters), its variation selectors
+// (unicode.Variation_Selector) and its other default-ignorable code points
+// (unicode.Other_Default_Ignorable_Code_Point: the combining grapheme
+// joiner U+034F, the Hangul fillers U+115F, U+1160, U+3164 and U+FFA0,
+// the unassigned tag characters among them; round 4), which json.Marshal
+// leaves as they are (NEL, U+202E, U+200B and U+FE0F among them); and then
+// neutralised (round 3). So no field turns a line, holds a bidi control
+// that reorders what a reader sees, or holds a default-ignorable code
+// point, a character a reader does not see, inside a word or anywhere
+// (Unicode derives them from those three kinds); nor a copy of the bot's
+// header or tags that forgedMarks catches. A field can still hold what
+// forgedMarks does not catch (it names it), look-alike letters (a Cyrillic
+// a) among them, and a blank a reader sees inside a word (the Braille
+// blank U+2800); json.Marshal then escapes the <, > and & of any such
+// copy, which stays inside the bot's block. What goes with those
+// characters is accepted: an emoji's variation selector (U+2764 U+FE0F,
+// the red heart emoji, reads U+2764, a text heart), and the joiners, so an
+// emoji sequence joined by a zero-width joiner reads as its parts, and
+// Persian or Indic letters join otherwise than written.
 func profileField(s string) string {
 	return neutralise(strings.Map(func(r rune) rune {
 		switch {
 		case r == '\t', r == '\n', r == '\v', r == '\f', r == '\r', r == '\u0085':
 			return ' '
-		case unicode.IsControl(r), unicode.Is(unicode.Cf, r), r >= '\U000e0000' && r <= '\U000e007f':
+		case unicode.IsControl(r), unicode.Is(unicode.Cf, r),
+			unicode.Is(unicode.Variation_Selector, r), unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r):
 			return -1
 		}
 		return r
