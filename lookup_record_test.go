@@ -978,10 +978,13 @@ type srStub struct {
 	refuseSystem srRefusal
 	canary       srRefusal
 	canaryHold   chan struct{}
-	bot          *Bot
-	mu           sync.Mutex
-	bodies       [][]byte
-	canaries     [][]byte
+	// canaryEmpty: a canary not refused is answered 200 with a stream that
+	// ends before it began, no event in it.
+	canaryEmpty bool
+	bot         *Bot
+	mu          sync.Mutex
+	bodies      [][]byte
+	canaries    [][]byte
 	// fallingBack: a request that held a system message was refused with a
 	// 400, and none that holds one has come since: the requests since are
 	// the fallback's retry and the rest of its call (the self-heal's
@@ -1070,7 +1073,7 @@ func (s *srStub) serve(t *testing.T) string {
 func (s *srStub) serveCanary(t *testing.T, w http.ResponseWriter, r *http.Request, body []byte) {
 	s.mu.Lock()
 	s.canaries = append(s.canaries, body)
-	refusal, hold := s.canary, s.canaryHold
+	refusal, hold, empty := s.canary, s.canaryHold, s.canaryEmpty
 	if refusal.status == 0 {
 		refusal = s.refuseSystem
 	}
@@ -1095,6 +1098,10 @@ func (s *srStub) serveCanary(t *testing.T, w http.ResponseWriter, r *http.Reques
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
+	if empty {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	_, _ = io.WriteString(w, sseFrames(evStream(evMessageEnd("max_tokens"))))
 }
 

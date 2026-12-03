@@ -10,6 +10,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -571,4 +572,70 @@ func TestSystemProof_APanickingCanarySettlesAsFailed(t *testing.T) { //NOSONAR g
 	require.Error(t, r.err)
 	assert.Equal(t, 1, s.canaryCount(), "the next 400 sends a new canary")
 	assert.True(t, b.proofs.isProven(anthropic.ModelClaudeSonnet5_5), "which the model accepts")
+}
+
+// Scoped F3, m1: a canary refused while another request to the model was
+// accepted (prove, as a call's own request is) does not make the waiting
+// call fall back: the model takes a system message, so the refusal was the
+// request's own. Nor is the model switched.
+func TestSystemProof_ACanaryRefusedAfterTheModelWasProvenFallsBackNever(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	k := chatKey(ownerChat)
+	s := &srStub{hold: -1, canaryHold: make(chan struct{}), canary: systemRoleRefused, streams: [][]string{nil}}
+	b, _ := srBot(t, k, s)
+	model := anthropic.ModelClaudeSonnet5_5
+	errs := captureErrorsLocked(t)
+
+	done := make(chan bool, 1)
+	go func() { done <- b.fallBack(t.Context(), k, model, errors.New("refused on its own")) }()
+	require.Eventually(t, func() bool { return s.canaryCount() == 1 }, 5*time.Second, 10*time.Millisecond)
+	b.proofs.prove(model) // a request to the model accepted while the canary is in flight
+	close(s.canaryHold)
+
+	select {
+	case fell := <-done:
+		assert.False(t, fell, "no fallback")
+	case <-time.After(5 * time.Second):
+		t.Fatal("fallBack did not return")
+	}
+	assert.Contains(t, errs.String(), "the canary to claude-sonnet-5-5 was refused, but claude-sonnet-5-5 took one since: no fallback")
+	assert.NotContains(t, errs.String(), "retrying once")
+	assert.False(t, b.proofs.isSwitched(model))
+}
+
+// Scoped F3, m2: a canary answered 200 whose stream ends before it began
+// (no message_start) failed, as the state diagram says: nothing learned,
+// so no call falls back, the model is not proven, and the next 400 sends a
+// new canary.
+func TestSystemProof_ACanaryStreamThatEndsBeforeItBeganFailed(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	k := chatKey(ownerChat)
+	refused := refusalOf("refused on its own")
+	s := &srStub{hold: -1, canaryEmpty: true, refuse: map[int]srRefusal{0: refused, 1: refused}, streams: [][]string{nil}}
+	b, _ := srBot(t, k, s)
+	b.useModel(anthropic.ModelClaudeSonnet5_5)
+	errs := captureErrorsLocked(t)
+
+	for i, question := range []string{"and?", "and then?"} {
+		r := awaitCall(t, canaryCall(t.Context(), b, k, recordHistory(b, k, question)), 5*time.Second, question)
+		require.Error(t, r.err, question)
+		assert.Contains(t, r.err.Error(), "refused on its own", "%s: its own error", question)
+		assert.Equal(t, i+1, s.canaryCount(), "%s: a canary each, the first having taught nothing", question)
+	}
+	assert.Equal(t, 2, strings.Count(errs.String(), "the canary to claude-sonnet-5-5 failed (the stream ended before it began): no fallback"))
+	assert.NotContains(t, errs.String(), "took one")
+	assert.False(t, b.proofs.isProven(anthropic.ModelClaudeSonnet5_5))
+	assert.Equal(t, 2, s.requests(), "no retry")
+}
+
+// Scoped F3, m3: toReplies never switches a proven model, whatever a
+// fallback's retry says (a call that raced the proof); an unproven one it
+// switches once.
+func TestSystemProof_AProvenModelIsNeverSwitched(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	p := newSystemProofs()
+	p.prove(anthropic.ModelClaudeSonnet5_5)
+	assert.False(t, p.toReplies(anthropic.ModelClaudeSonnet5_5), "proven: not switched")
+	assert.False(t, p.isSwitched(anthropic.ModelClaudeSonnet5_5))
+
+	assert.True(t, p.toReplies(anthropic.ModelClaudeOpus5_5), "unproven: switched")
+	assert.False(t, p.toReplies(anthropic.ModelClaudeOpus5_5), "once")
+	assert.True(t, p.isSwitched(anthropic.ModelClaudeOpus5_5))
 }
