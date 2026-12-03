@@ -31,8 +31,11 @@ import (
 //     backport fixes without changing the upstream number, so the number
 //     says nothing about them. It runs only when the operator names its
 //     exact version in video.accept_tool_version, vouching that it carries
-//     the fixes the floor's releases carry (floorFixes). A package's suffix
-//     in another form is judged by its number, as a builder's is.
+//     the fixes the floor's releases carry (floorFixes). A token in one of
+//     those forms is taken for a distribution's package whoever built it,
+//     whatever its number ("8.1.2-20260101" has Debian's bare "-N" form).
+//     A package's suffix in another form is judged by its number, as a
+//     builder's is.
 //   - No upstream number ("N-119000-g…", a master build), or a token the
 //     gate cannot read, is not judged either, and runs on the same terms;
 //     nor is a pre-release or snapshot marker ("~", "-dev", "-rc1"…), or a
@@ -40,8 +43,10 @@ import (
 //     that would pass. After a number below its branch's floor, neither
 //     changes anything: that is below, as the release is ("8.1.2~rc1",
 //     "8.1.2.4", "8.1.2x"). So is a token the strict pattern refuses whose
-//     number a loose read finds below its branch's floor ("v8.1.2",
-//     "N7.1.1", "7:8.1.2"; looseVersion).
+//     number a loose read, after an epoch and any prefix without a digit,
+//     finds below its branch's floor ("v8.1.2", "N7.1.1", "7:8.1.2",
+//     "release-8.1.2", "FFmpeg-n8.1.2"; looseVersion). A prefix that holds a
+//     digit ("x264-8.1.2") leaves the token unread.
 //   - A build with the LCEVC decoder (lcevcEnable on its configuration
 //     line, not disabled after it: builtWithLCEVC) is always off, whatever
 //     its version: no opt-in accepts it.
@@ -196,14 +201,20 @@ type libraryVersion struct {
 // token: "n"? MAJOR.MINOR(.PATCH)?, no leading zero, and what follows it.
 var upstreamVersion = regexp.MustCompile(`^n?(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})(?:\.(0|[1-9][0-9]{0,3}))?(.*)$`)
 
-// looseVersion reads, more loosely, a number at the start of a token that
-// upstreamVersion refuses: after an epoch ("7:"), a "v", "V", "n" or "N",
-// and leading zeros ("v8.1.2", "N7.1.1", "7:8.1.2", "08.1.2"). The gate
-// never lets a build run on it: it only finds a release below its branch's
-// floor, which is then below, as the plain release is (blind r3 #1).
-var looseVersion = regexp.MustCompile(`^(?:\d+:)?[vVnN]?0*(\d+)\.0*(\d+)(?:\.0*(\d+))?`)
+// looseVersion reads, more loosely, the number in a token that
+// upstreamVersion refuses: after an epoch ("7:"), if any, and a prefix that
+// holds no digit, if any ("v", "N", "release-", "ffmpeg-", "FFmpeg-n",
+// "x"), MAJOR.MINOR(.PATCH) with leading zeros ("v8.1.2", "N7.1.1",
+// "7:8.1.2", "08.1.2", "release-8.1.2"). A token whose first digit does not
+// begin MAJOR.MINOR gives none: one whose prefix holds a digit, in any
+// script ("x264-8.1.2", "８.1.3"), since a number after it need not be the
+// release's, and a master build's "N-119000-g…". The gate never lets a
+// build run on it: it only finds a release below its branch's floor, which
+// is then below, as the plain release is (blind r3 #1, blind t9 #2); a
+// number that would pass leaves the token unread.
+var looseVersion = regexp.MustCompile(`^(?:\d+:)?\P{Nd}*0*(\d+)\.0*(\d+)(?:\.0*(\d+))?`)
 
-// looseRelease is the release looseVersion reads at the start of token, and
+// looseRelease is the release looseVersion reads in token, and
 // whether it reads one (each part a number an int holds).
 func looseRelease(token string) (toolRelease, bool) {
 	var r toolRelease

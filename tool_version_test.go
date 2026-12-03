@@ -254,13 +254,36 @@ func TestJudgeToolVersion(t *testing.T) {
 		{"n08.1.2", below, ""},
 		{"007.1.1-static", below, ""},
 		{"7:6.1.1-3ubuntu5", below, ""},
+		{"08.1.2", below, ""},
+		// Any prefix that holds no digit (blind t9 #2): the blind's five, and
+		// more. Below, moved from unread.
+		{"release-8.1.2", below, ""},
+		{"ffmpeg-8.1.2", below, ""},
+		{"FFmpeg-n8.1.2", below, ""},
+		{"x8.1.2", below, ""},
+		{"nv8.1.2", below, ""},
+		{"-8.1.2", below, ""},
+		{"_v8.1.2-static", below, ""},
+		{"7:release-8.1.2", below, ""},
+		{"ffmpeg-n9.0.1-12-gabcdef0", below, ""},
+		{"é8.1.2", below, ""},
 		// No upstream number, or a token the gate cannot read, whose number
 		// a loose read finds none of, or none below.
 		{"N-119000-g0123456789-20250501", unread, "no upstream version number"},
 		{"N-121000-gabcdef0123-20261120", unread, "no upstream version number"},
 		{"git-2026-11-01-abcdef", unread, "no upstream version number"},
-		{"release-8.1.2", unread, "no upstream version number"},
 		{"v8.1.3", unread, "no upstream version number"},
+		{"release-8.1.3", unread, "no upstream version number"},
+		{"FFmpeg-n9.1", unread, "no upstream version number"},
+		{"x8.1.3", unread, "no upstream version number"},
+		{"ffmpeg-9.0.2-static", unread, "no upstream version number"},
+		// A prefix that holds a digit, in any script, hides the number: the
+		// loose read gives none, and the token stays unread (R2-2).
+		{"x264-8.1.2", unread, "no upstream version number"},
+		{"h265-7.1", unread, "no upstream version number"},
+		{"2026-8.1.2", unread, "no upstream version number"},
+		{"N-119000-g8.1.2", unread, "no upstream version number"},
+		{"٨.1.2", unread, "no upstream version number"},
 		{"N8.1.3", unread, "no upstream version number"},
 		{"7:8.1.3-1ubuntu1", unread, "no upstream version number"},
 		{"８.1.3", unread, "no upstream version number"},
@@ -774,6 +797,26 @@ func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- unders
 			[]string{unjudgedOff("ffprobe", "8.1.3", mismatch, "8.1.3@libavformat=61.7.100")},
 			[]string{vouched("ffmpeg", "6.1.1-3ubuntu5", ubuntu), stale("8.1.3")}},
 		{"the key set, both at the floor: on, warned", tokens("8.1.3", "8.1.3"), acceptedVersions{"6.1.1-3ubuntu5"}, true, nil, []string{needless}},
+		// A below number behind any prefix without a digit (blind t9 #2): off,
+		// and no key accepts it; one behind a prefix that holds a digit is
+		// not judged, and a key accepts it, as any unread token.
+		{"blind t9 #2, release-8.1.2 named: off", tokens("release-8.1.2", "8.1.3"), acceptedVersions{"release-8.1.2"}, false,
+			[]string{below("ffmpeg", "release-8.1.2") + " (video.accept_tool_version vouches only for a build the bot cannot judge, never for a release below its branch's floor)"}, nil},
+		{"blind t9 #2, ffmpeg-8.1.2 named: off", tokens("8.1.3", "ffmpeg-8.1.2"), acceptedVersions{"ffmpeg-8.1.2"}, false,
+			[]string{below("ffprobe", "ffmpeg-8.1.2") + " (video.accept_tool_version vouches only for a build the bot cannot judge, never for a release below its branch's floor)"}, nil},
+		{"blind t9 #2, FFmpeg-n8.1.2 named: off", tokens("FFmpeg-n8.1.2", "FFmpeg-n8.1.2"), acceptedVersions{"FFmpeg-n8.1.2"}, false, []string{
+			below("ffmpeg", "FFmpeg-n8.1.2") + " (video.accept_tool_version vouches only for a build the bot cannot judge, never for a release below its branch's floor)",
+			below("ffprobe", "FFmpeg-n8.1.2") + " (video.accept_tool_version vouches only for a build the bot cannot judge, never for a release below its branch's floor)"}, nil},
+		{"blind t9 #2, x8.1.2 named: off", tokens("x8.1.2", "8.1.3"), acceptedVersions{"x8.1.2"}, false,
+			[]string{below("ffmpeg", "x8.1.2") + " (video.accept_tool_version vouches only for a build the bot cannot judge, never for a release below its branch's floor)"}, nil},
+		{"blind t9 #2, nv8.1.2 named: off", tokens("nv8.1.2", "8.1.3"), acceptedVersions{"nv8.1.2"}, false,
+			[]string{below("ffmpeg", "nv8.1.2") + " (video.accept_tool_version vouches only for a build the bot cannot judge, never for a release below its branch's floor)"}, nil},
+		{"release-8.1.3, not judged: off, the key offered", tokens("release-8.1.3", "8.1.3"), nil, false,
+			[]string{unjudgedOff("ffmpeg", "release-8.1.3", "no upstream version number", "release-8.1.3")}, nil},
+		{"release-8.1.3 named: on", tokens("release-8.1.3", "8.1.3"), acceptedVersions{"release-8.1.3"}, true, nil,
+			[]string{vouched("ffmpeg", "release-8.1.3", "no upstream version number")}},
+		{"x264-8.1.2, its prefix holding a digit, named: on", tokens("x264-8.1.2", "8.1.3"), acceptedVersions{"x264-8.1.2"}, true, nil,
+			[]string{vouched("ffmpeg", "x264-8.1.2", "no upstream version number")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			onPath(t)
