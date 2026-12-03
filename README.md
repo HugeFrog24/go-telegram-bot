@@ -197,6 +197,8 @@ Each bot is one JSON file in `config/` (see `config/default.json` for the templa
 | `web_search`       | object | *(omitted)* | Enables Anthropic's server-side web search (and, optionally, web fetch), sandboxed to a domain allowlist. Omit the key entirely to leave both tools off — an absent block sends byte-identical requests to before. See [Web search / fetch](#web-search--fetch) below. |
 | `video`            | object | *(omitted)* | Watches the videos, GIFs and video stickers users send: the model sees each as a sheet of timestamped frames, and can look closer at a moment. Omit the key to leave video off. Needs ffmpeg, and Linux for its sandbox. See [Video watching](#video-watching) below. |
 
+The model sees each sender's Telegram profile (name, @username, language, account type) as data the sender writes, so `system_prompts.custom_instructions` should grant no trust or permission by name or @username: anyone can take any name, and an @username another account gave up.
+
 Every reply logs one accounting line — `[usage] model=... in=... out=... thinking=... cache_read=... cache_write=... stop=...` — so thinking spend (billed even when its text is omitted) stays visible in `journalctl`/`docker compose logs`. A `stop=max_tokens` line is accompanied by an error-level warning that the reply was truncated.
 
 > [!TIP]
