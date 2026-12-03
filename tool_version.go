@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // The gate's version check (Ruling 12 item 6; Task 8 and its rounds 2 and
@@ -41,8 +42,9 @@ import (
 //     "8.1.2.4", "8.1.2x"). So is a token the strict pattern refuses whose
 //     number a loose read finds below its branch's floor ("v8.1.2",
 //     "N7.1.1", "7:8.1.2"; looseVersion).
-//   - A build with the LCEVC decoder (lcevcOption on its configuration
-//     line) is always off, whatever its version: no opt-in accepts it.
+//   - A build with the LCEVC decoder (lcevcEnable on its configuration
+//     line, not disabled after it: builtWithLCEVC) is always off, whatever
+//     its version: no opt-in accepts it.
 //   - A number that would pass but whose libraries are other than those the
 //     tool was built with (a shared-library mismatch, as -version prints
 //     them) is not judged either: the number then says nothing of the code
@@ -111,7 +113,7 @@ var versionTimeout = 5 * time.Second
 //     allowlists keep VVC, APAC and the rest from the tools); the floor
 //     keeps 9.0 at 9.0.2 so that it carries what 8.1.3 does.
 //   - 9.1 and later carry the memory-safety fixes above.
-//   - A build with the LCEVC decoder is off on any branch (lcevcOption).
+//   - A build with the LCEVC decoder is off on any branch (lcevcEnable).
 //   - 8.0, 7.x and older: NVD gives CVE-2026-40962 as "FFmpeg before 8.1",
 //     and the gate does not track which of their later point releases carry
 //     a backport of its fix, or of the others, so it judges them all below.
@@ -132,17 +134,29 @@ const (
 	floorFixes = "CVE-2026-40962, CVE-2026-52297, CVE-2026-96611 and others"
 )
 
-// lcevcOption is the configure option that builds the LCEVC decoder in
-// (liblcevc_dec). Its enhancement is applied inside the h264 and hevc
-// decoders the allowlist lets run, so no allowlist keeps a video's
-// enhancement data from it, and CVE-2026-125262, a heap overflow in
-// libavcodec/lcevcdec.c that 8.1.3 does not fix (upstream fixed it in
-// 8.1.4: cve-ffmpeg-8.1.3-r0.md), reaches it. A build whose -version
-// configuration line names it is off, and no opt-in accepts it: the opt-in
-// vouches for the floor's fixes, which do not cover it (the controller's
-// ruling for Task 9; revisit when the floor moves to 8.1.4). The Docker
-// image's Alpine build has no LCEVC decoder.
-const lcevcOption = "--enable-liblcevc-dec"
+// lcevcEnable is the configure option that builds the LCEVC decoder in
+// (liblcevc_dec), as a -version configuration line may print it.
+// Configure reads "-" and "_" alike in an option's name (its option loop
+// turns every "-" after the action into "_"), so "--enable-liblcevc-dec"
+// and "--enable-liblcevc_dec" both build it. Its enhancement is applied
+// inside the h264 and hevc decoders the allowlist lets run, so no
+// allowlist keeps a video's enhancement data from it, and CVE-2026-125262,
+// a heap overflow in libavcodec/lcevcdec.c that 8.1.3 does not fix
+// (upstream fixed it in 8.1.4: cve-ffmpeg-8.1.3-r0.md), reaches it. A
+// build whose configuration line enables it (builtWithLCEVC) is off, and no
+// opt-in accepts it: the opt-in vouches for the floor's fixes, which do not
+// cover it (the controller's ruling for Task 9; revisit when the floor
+// moves to 8.1.4). The Docker image's Alpine build has no LCEVC decoder.
+//
+// The check reads the tool's own configuration line: a shared libavcodec
+// built with the decoder, under a tool built without it, shows nothing
+// there, and the library check (withLibraries) sees it only when its
+// version differs from the one the tool was built with.
+var lcevcEnable = regexp.MustCompile(`--enable-liblcevc[-_]dec`)
+
+// lcevcDisable is the configure option that leaves the LCEVC decoder out,
+// in either spelling, as a whole field (builtWithLCEVC).
+var lcevcDisable = regexp.MustCompile(`^--disable-liblcevc[-_]dec$`)
 
 // The ways a tool's version can stand (judgeToolVersion).
 type versionVerdict int
@@ -152,7 +166,7 @@ const (
 	versionBelow                        // a release below its branch's floor: always off
 	versionDistro                       // a distribution's package: not judged
 	versionUnread                       // no upstream number, a pre-release, an unreadable token, or mismatched libraries: not judged
-	versionLCEVC                        // a build with the LCEVC decoder (lcevcOption): always off, whatever its version
+	versionLCEVC                        // a build with the LCEVC decoder (builtWithLCEVC): always off, whatever its version
 )
 
 // toolRelease is what a tool's -version output says (judgeToolVersion).
@@ -162,7 +176,8 @@ type toolRelease struct {
 	token   string // its version as printed, whole ("6.1.1-3ubuntu5"); "" when there is none
 	verdict versionVerdict
 	// why: for versionDistro, the distribution; for versionUnread, the
-	// cause, for the log.
+	// cause; for versionLCEVC, the option that builds the decoder in, as
+	// its configuration line spells it: for the log.
 	why string
 	// libs are its libraries that run at another version than it was built
 	// with, in the order -version prints them, when its number is not
@@ -267,8 +282,8 @@ func judgeToolVersion(tool, out string) toolRelease {
 		return r
 	}
 	r.token = fields[0]
-	if builtWithLCEVC(rest) {
-		r.verdict = versionLCEVC
+	if option, ok := builtWithLCEVC(rest); ok {
+		r.verdict, r.why = versionLCEVC, option
 		return r
 	}
 	m := upstreamVersion.FindStringSubmatch(r.token)
@@ -321,13 +336,87 @@ func (r toolRelease) unnumbered(lines string) toolRelease {
 }
 
 // builtWithLCEVC reports whether one of the -version output's lines after
-// the first, lines, is its configuration line and names lcevcOption. An
-// output with no configuration line says nothing of it.
-func builtWithLCEVC(lines string) bool {
+// the first, lines, is a configuration line that builds the LCEVC decoder
+// in, and the option that does, as the line spells it. As configure reads
+// its options, the last of an enable and a disable wins. An enable
+// (lcevcEnable) counts wherever it appears on the line, even inside
+// another option's quoted value: the check fails closed. A disable
+// (lcevcDisable) counts only as a bare field, as configure prints the
+// options it was given (bareFields): never inside a quoted value, and
+// never with anything after "dec". An output with no configuration line
+// says nothing of it.
+func builtWithLCEVC(lines string) (string, bool) {
 	for line := range strings.SplitSeq(lines, "\n") {
-		if conf, ok := strings.CutPrefix(strings.TrimSpace(line), "configuration:"); ok && strings.Contains(conf, lcevcOption) {
-			return true
+		conf, ok := strings.CutPrefix(strings.TrimSpace(line), "configuration:")
+		if !ok {
+			continue
 		}
+		enables := lcevcEnable.FindAllStringIndex(conf, -1)
+		if len(enables) == 0 {
+			continue
+		}
+		disabled := -1 // where the last disable starts
+		for _, f := range bareFields(conf) {
+			if lcevcDisable.MatchString(conf[f[0]:f[1]]) {
+				disabled = f[0]
+			}
+		}
+		if last := enables[len(enables)-1]; last[0] > disabled {
+			return conf[last[0]:last[1]], true
+		}
+	}
+	return "", false
+}
+
+// bareFields are the [start, end) offsets in s of the fields a shell would
+// split it into (at whitespace outside quotes; a backslash escapes the next
+// character outside single quotes) that hold no quote and no backslash: the
+// options configure prints as given, unquoted. A field with a quoted part,
+// such as a value configure quoted ("--extra-cflags='-O2 -g'"), or one an
+// unclosed quote runs on to the end of s, is never bare.
+func bareFields(s string) [][2]int {
+	var fields [][2]int
+	var quote rune
+	start, bare, escaped := -1, true, false
+	end := func(i int) {
+		if start >= 0 && bare {
+			fields = append(fields, [2]int{start, i})
+		}
+		start, bare = -1, true
+	}
+	for i, c := range s {
+		if shellSplits(&quote, &escaped, c) {
+			end(i)
+			continue
+		}
+		if start < 0 {
+			start = i
+		}
+		bare = bare && !strings.ContainsRune(`'"\`, c)
+	}
+	end(len(s))
+	return fields
+}
+
+// shellSplits moves a shell's quoting state, the quote it is inside (0 for
+// none) and whether the last character escapes this one, past c, and
+// reports whether c is whitespace that ends a field.
+func shellSplits(quote *rune, escaped *bool, c rune) bool {
+	switch {
+	case *escaped:
+		*escaped = false
+	case *quote != 0:
+		if c == *quote {
+			*quote = 0
+		} else {
+			*escaped = c == '\\' && *quote == '"'
+		}
+	case c == '\'' || c == '"':
+		*quote = c
+	case c == '\\':
+		*escaped = true
+	default:
+		return unicode.IsSpace(c)
 	}
 	return false
 }
@@ -437,7 +526,7 @@ func checkToolVersions(botID string, accepted []string) bool {
 		case versionLCEVC:
 			InfoLogger.Printf("[%s] video: %s %s is built with the LCEVC decoder (%s): CVE-2026-125262, a heap overflow in it that 8.1.3 "+
 				"does not fix, is reachable through H.264 and HEVC videos, past the decoder allowlist; video watching is off: use a build "+
-				"without liblcevc-dec%s", botID, tool, logToken(r.token), lcevcOption, neverNote(r, accepted, seen, "a build with the LCEVC decoder"))
+				"without liblcevc-dec%s", botID, tool, logToken(r.token), r.why, neverNote(r, accepted, seen, "a build with the LCEVC decoder"))
 			on = false
 		default:
 			// Matched whole, never as a prefix or a pattern.

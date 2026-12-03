@@ -361,6 +361,88 @@ func TestJudgeToolVersion(t *testing.T) {
 		assert.Equal(t, versionUnread, r.verdict, "no version line: no key either way")
 		assert.Empty(t, r.token)
 	})
+
+	// The configuration line read as configure reads its options (blind t9
+	// #1, scoped t9 F1): "-" and "_" alike in the option's name; the last of
+	// an enable and a disable wins; an enable counts anywhere, a disable
+	// only as a bare field.
+	t.Run("the LCEVC decoder's spellings", func(t *testing.T) {
+		for _, tc := range []struct {
+			conf, option string // option: the enable the line is off by; "" for on
+		}{
+			{"configuration: --enable-liblcevc-dec", "--enable-liblcevc-dec"},
+			{"configuration: --enable-liblcevc_dec", "--enable-liblcevc_dec"},
+			{"configuration: --enable-gpl --enable-liblcevc_dec --enable-libdav1d", "--enable-liblcevc_dec"},
+			{"configuration: --enable-liblcevc-dec --enable-liblcevc_dec", "--enable-liblcevc_dec"},
+			// The last wins.
+			{"configuration: --enable-liblcevc-dec --disable-liblcevc-dec", ""},
+			{"configuration: --enable-liblcevc_dec --disable-liblcevc-dec", ""},
+			{"configuration: --enable-liblcevc-dec --disable-liblcevc_dec", ""},
+			{"configuration: --enable-liblcevc-dec --enable-gpl --disable-liblcevc_dec --enable-libdav1d", ""},
+			{"configuration: --disable-liblcevc-dec --enable-liblcevc-dec", "--enable-liblcevc-dec"},
+			{"configuration: --disable-liblcevc_dec --enable-liblcevc_dec", "--enable-liblcevc_dec"},
+			{"configuration: --enable-liblcevc-dec --disable-liblcevc-dec --enable-liblcevc_dec", "--enable-liblcevc_dec"},
+			// A disable inside a quoted value, or with anything after "dec",
+			// is not one.
+			{"configuration: --enable-liblcevc-dec --extra-cflags='-O2 --disable-liblcevc-dec'", "--enable-liblcevc-dec"},
+			{"configuration: --enable-liblcevc-dec --extra-cflags='-O2 --disable-liblcevc-dec -g'", "--enable-liblcevc-dec"},
+			{`configuration: --enable-liblcevc-dec --extra-cflags="-O2 --disable-liblcevc-dec -g"`, "--enable-liblcevc-dec"},
+			{`configuration: --enable-liblcevc-dec --extra-cflags='-O2 '\'' --disable-liblcevc-dec -g'`, "--enable-liblcevc-dec"},
+			{`configuration: --enable-liblcevc-dec --extra-cflags=-O2\ --disable-liblcevc-dec`, "--enable-liblcevc-dec"},
+			{"configuration: --enable-liblcevc-dec --extra-cflags='-O2 --disable-liblcevc-dec", "--enable-liblcevc-dec"},
+			{"configuration: --enable-liblcevc-dec --disable-liblcevc-decx", "--enable-liblcevc-dec"},
+			{"configuration: --enable-liblcevc-dec --disable-liblcevc-dec=1", "--enable-liblcevc-dec"},
+			{"configuration: --enable-liblcevc-dec x--disable-liblcevc-dec", "--enable-liblcevc-dec"},
+			{"configuration: --enable-liblcevc-dec '--disable-liblcevc-dec'", "--enable-liblcevc-dec"},
+			// An enable counts anywhere, quoted or inside another option's
+			// value, after a disable too.
+			{"configuration: '--enable-liblcevc-dec'", "--enable-liblcevc-dec"},
+			{"configuration: --extra-cflags='-O2 --enable-liblcevc_dec'", "--enable-liblcevc_dec"},
+			{"configuration: --disable-liblcevc-dec --extra-cflags='--enable-liblcevc-dec'", "--enable-liblcevc-dec"},
+			{"configuration: --enable-liblcevc-decx", "--enable-liblcevc-dec"},
+			// Indented, tab-separated, CRLF.
+			{"  configuration: --enable-liblcevc_dec\r", "--enable-liblcevc_dec"},
+			{"configuration:\t--enable-liblcevc-dec\t--disable-liblcevc_dec", ""},
+			{"configuration:\t--disable-liblcevc_dec\t--enable-liblcevc-dec\r", "--enable-liblcevc-dec"},
+			{"\tconfiguration: --enable-liblcevc-dec --disable-liblcevc-dec\r", ""},
+			// Not the option: on.
+			{"configuration: --enable-liblcevc", ""},
+			{"configuration: --enable-liblcevcdec", ""},
+			{"configuration: --enable_liblcevc_dec", ""},
+			{"configuration: --enable-LIBLCEVC-DEC", ""},
+			{"configuration: --disable-liblcevc_dec", ""},
+		} {
+			for _, token := range []string{"8.1.3", "9.1"} {
+				r := judgeToolVersion("ffmpeg", versionOutput("ffmpeg", token, tc.conf, "libavutil      60.  8.100 / 60.  8.100"))
+				if tc.option == "" {
+					assert.Equal(t, versionPasses, r.verdict, "%s %q", token, tc.conf)
+					continue
+				}
+				assert.Equal(t, versionLCEVC, r.verdict, "%s %q", token, tc.conf)
+				assert.Equal(t, tc.option, r.why, "%q", tc.conf)
+			}
+		}
+	})
+}
+
+// bareFields splits a line as a shell would and keeps the fields that hold
+// no quote and no backslash: the options configure printed unquoted.
+func TestBareFields(t *testing.T) {
+	fields := func(s string) []string {
+		var out []string
+		for _, f := range bareFields(s) {
+			out = append(out, s[f[0]:f[1]])
+		}
+		return out
+	}
+	assert.Equal(t, []string{"--a", "--b"}, fields(" --a\t--b  "))
+	assert.Equal(t, []string{"--a", "--d"}, fields(`--a --b='x y' --c="p q" --d`))
+	assert.Equal(t, []string{"--a", "--c"}, fields(`--a --b='it'\''s z' --c`))
+	assert.Equal(t, []string{"--c"}, fields(`--a\ --b --c`))
+	assert.Equal(t, []string{"--a", "--c"}, fields(`--a --b="x \" y" --c`))
+	assert.Equal(t, []string{"--a"}, fields(`--a --b='x --c`), "an unclosed quote runs to the end")
+	assert.Empty(t, fields(""))
+	assert.Empty(t, fields(" \t "))
 }
 
 // The floor by branch (branchFloors, the controller's round 3 ruling): 8.1
@@ -497,11 +579,12 @@ func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- unders
 	lcevc := func(tool, token string) string {
 		return versionOutput(tool, token, withLCEVC, "libavutil      60.  8.100 / 60.  8.100")
 	}
-	lcevcLine := func(tool, token string) string {
-		return "[video_gate_bot] video: " + tool + " " + token + " is built with the LCEVC decoder (--enable-liblcevc-dec): CVE-2026-125262, " +
+	lcevcLineOf := func(tool, token, option string) string {
+		return "[video_gate_bot] video: " + tool + " " + token + " is built with the LCEVC decoder (" + option + "): CVE-2026-125262, " +
 			"a heap overflow in it that 8.1.3 does not fix, is reachable through H.264 and HEVC videos, past the decoder allowlist; " +
 			"video watching is off: use a build without liblcevc-dec"
 	}
+	lcevcLine := func(tool, token string) string { return lcevcLineOf(tool, token, "--enable-liblcevc-dec") }
 	const neverLCEVC = " (video.accept_tool_version vouches only for a build the bot cannot judge, never for a build with the LCEVC decoder)"
 	built := func(lcevcTool, token, other string) func(string) (string, error) {
 		return func(tool string) (string, error) {
@@ -609,6 +692,17 @@ func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- unders
 		{"ffmpeg with the LCEVC decoder: off", built("ffmpeg", "8.1.3", "8.1.3"), nil, false, []string{lcevcLine("ffmpeg", "8.1.3")}, nil},
 		{"ffprobe with the LCEVC decoder: off", built("ffprobe", "9.1", "9.1"), nil, false, []string{lcevcLine("ffprobe", "9.1")}, nil},
 		{"the LCEVC decoder disabled: on", libs("8.1.3", "configuration: --prefix=/usr --disable-liblcevc-dec"), nil, true, nil, nil},
+		// Configure's spellings, and the last of an enable and a disable
+		// (blind t9 #1, scoped t9 F1).
+		{"the LCEVC decoder spelled with an underscore, named exactly: off", libs("8.1.3", "configuration: --enable-liblcevc_dec"),
+			acceptedVersions{"8.1.3"}, false, []string{lcevcLineOf("ffmpeg", "8.1.3", "--enable-liblcevc_dec") + neverLCEVC,
+				lcevcLineOf("ffprobe", "8.1.3", "--enable-liblcevc_dec") + neverLCEVC}, nil},
+		{"the LCEVC decoder enabled, then disabled: on", libs("8.1.3", "configuration: --enable-liblcevc-dec --disable-liblcevc_dec"), nil, true, nil, nil},
+		{"the LCEVC decoder disabled, then enabled: off", libs("9.1", "configuration: --disable-liblcevc-dec --enable-liblcevc_dec"), nil, false,
+			[]string{lcevcLineOf("ffmpeg", "9.1", "--enable-liblcevc_dec"), lcevcLineOf("ffprobe", "9.1", "--enable-liblcevc_dec")}, nil},
+		{"a disable inside a quoted value after the LCEVC decoder: off",
+			libs("8.1.3", "configuration: --enable-liblcevc-dec --extra-cflags='-O2 --disable-liblcevc-dec -g'"), nil, false,
+			[]string{lcevcLine("ffmpeg", "8.1.3"), lcevcLine("ffprobe", "8.1.3")}, nil},
 		{"a distribution's package with the LCEVC decoder, named exactly: off", built("ffmpeg", "6.1.1-3ubuntu5", "8.1.3"),
 			acceptedVersions{"6.1.1-3ubuntu5"}, false, []string{lcevcLine("ffmpeg", "6.1.1-3ubuntu5") + neverLCEVC}, nil},
 		{"a build with the LCEVC decoder named beside an accepted one: off, no stale warning", func(tool string) (string, error) {
