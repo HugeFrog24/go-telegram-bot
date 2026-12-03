@@ -16,6 +16,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -255,4 +256,26 @@ func TestLogs_ContentOnlyWithDebugScreening(t *testing.T) { //NOSONAR go:S100 --
 			}
 		})
 	}
+}
+
+// /stats user with an argument that is no user ID logs the argument's
+// length alone, never the argument, which is the sender's text (HC2-3
+// round 2), and answers with its usage.
+func TestLogs_AStatsArgumentIsLoggedByItsLengthAlone(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	infos := captureInfoLocked(t)
+	errs := captureErrorsLocked(t)
+	b, tg := setupBotForTest(t, ownerChat)
+	var sent []string
+	tg.SendMessageFunc = func(_ context.Context, params *bot.SendMessageParams) (*models.Message, error) {
+		sent = append(sent, params.Text)
+		return &models.Message{ID: 900 + len(sent)}, nil
+	}
+	b.handleUpdate(context.Background(), nil, &models.Update{Message: &models.Message{
+		ID: 41, Chat: models.Chat{ID: ownerChat, Type: models.ChatTypePrivate}, From: &models.User{ID: ownerChat, Username: "owner"},
+		Text: "/stats user NOT-AN-ID-MARKER", Entities: []models.MessageEntity{{Type: "bot_command", Offset: 0, Length: 6}},
+	}})
+
+	assert.Equal(t, []string{"Invalid user ID format. Usage: /stats user [user_id]"}, sent)
+	assert.Contains(t, infos.String(), fmt.Sprintf("User %d provided invalid user ID format (16 bytes)", ownerChat))
+	assert.NotContains(t, infos.String()+errs.String(), "MARKER")
 }

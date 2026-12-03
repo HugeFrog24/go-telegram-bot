@@ -87,7 +87,7 @@ func (b *Bot) generateSpeech(ctx context.Context, text string) ([]byte, error) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("elevenlabs TTS error: status %d: %s", resp.StatusCode, errorBody(resp, b.media.errorBytes))
+		return nil, fmt.Errorf("elevenlabs TTS error: status %d: %s", resp.StatusCode, b.errorBodyShown(resp))
 	}
 	audio, err := readCapped(resp, b.media.ttsBytes)
 	if err != nil {
@@ -143,7 +143,7 @@ func (b *Bot) transcribeVoice(ctx context.Context, fileID string, duration time.
 	defer func() { _ = sttResp.Body.Close() }()
 
 	if sttResp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("elevenlabs STT error: status %d: %s", sttResp.StatusCode, errorBody(sttResp, b.media.errorBytes))
+		return "", fmt.Errorf("elevenlabs STT error: status %d: %s", sttResp.StatusCode, b.errorBodyShown(sttResp))
 	}
 	data, err := readCapped(sttResp, b.media.sttBytes)
 	if err != nil {

@@ -1581,7 +1581,7 @@ func (b *Bot) runCommand(ctx context.Context, to replyTarget, command string, me
 			if len(parts) >= 3 {
 				var parseErr error
 				if targetUserID, parseErr = strconv.ParseInt(parts[2], 10, 64); parseErr != nil {
-					InfoLogger.Printf("User %d provided invalid user ID format: %s", userID, parts[2])
+					InfoLogger.Printf("User %d provided invalid user ID format (%d bytes)", userID, len(parts[2])) // its length alone: the argument is the sender's text
 					reply("Invalid user ID format. Usage: /stats user [user_id]")
 					return
 				}

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -189,19 +190,34 @@ func TestMedia_AnOversizedBodyIsRefused(t *testing.T) { //NOSONAR go:S100 -- und
 
 // An error body is capped too: the error says what the server said, up to
 // a kilobyte of it.
+//
+// The error goes to the log, and a provider's error can quote what it was
+// sent, the text to speak or the words it heard: so it holds the body only
+// with debug_screening, and its size, of what errorBody kept, otherwise
+// (errorBodyShown, HC2-3 round 2).
 func TestMedia_AnErrorBodyIsCapped(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	body := `{"detail":[{"msg":"` + strings.Repeat("bad ", 10000) + `"}]}`
+	kept := strings.TrimSpace(body[:defaultMediaBudgets.errorBytes])
 	for _, call := range mediaCalls[1:] { // ElevenLabs
-		t.Run(call.name, func(t *testing.T) {
-			b, tg := mediaBot(t)
-			srv, _ := servingServer(t, http.StatusUnprocessableEntity, `{"detail":[{"msg":"`+strings.Repeat("bad ", 10000)+`"}]}`, true)
+		for _, debug := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, debug_screening=%v", call.name, debug), func(t *testing.T) {
+				b, tg := mediaBot(t)
+				b.config.DebugScreening = debug
+				srv, _ := servingServer(t, http.StatusUnprocessableEntity, body, true)
 
-			err := call.run(t, b, tg, srv.URL)
+				err := call.run(t, b, tg, srv.URL)
 
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), "status 422")
-			assert.Contains(t, err.Error(), `{"detail":[{"msg":"bad bad`)
-			assert.Less(t, len(err.Error()), int(defaultMediaBudgets.errorBytes)+200)
-		})
+				require.Error(t, err)
+				if !debug {
+					assert.Contains(t, err.Error(), fmt.Sprintf("status 422: (%d bytes, shown with debug_screening)", len(kept)))
+					assert.NotContains(t, err.Error(), "detail")
+					assert.NotContains(t, err.Error(), "bad")
+					return
+				}
+				assert.Contains(t, err.Error(), "status 422: "+kept)
+				assert.Less(t, len(err.Error()), int(defaultMediaBudgets.errorBytes)+200)
+			})
+		}
 	}
 }
 

@@ -129,6 +129,15 @@ func errorBody(resp *http.Response, limit int64) string {
 	return strings.TrimSpace(string(data))
 }
 
+// errorBodyShown is what the error of a failed ElevenLabs call (speech or
+// transcription) says of its body, errorBody's media.errorBytes of it: the
+// body only with debug_screening, its size otherwise (shown), since a
+// provider's error can quote what it was sent, the text to speak or the
+// words it heard, and the error goes to the log (HC2-3, round 2).
+func (b *Bot) errorBodyShown(resp *http.Response) string {
+	return shown(b.config.DebugScreening, errorBody(resp, b.media.errorBytes), 0)
+}
+
 // sttTimeoutFor is how long the transcription of a voice note of duration
 // may take: a quarter of the note's length, at least sttTimeout and at most
 // sttMaxTimeout, so a long note is not cut off at the two minutes a short
