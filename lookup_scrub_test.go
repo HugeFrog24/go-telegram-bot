@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -481,16 +482,20 @@ func TestRunClientTools_AVideoGoneInALaterCallsRenderLosesItsFrames(t *testing.T
 	}
 }
 
-// HC2-5 (blind T7 #2, blind r1 #3 (b)) and the rule for thinking blocks:
-// v1, looked at in step 1, dies while step 2's lookup (of v2) renders,
-// after request 1 carried its frame. With no thinking block held, request
-// 2 carries v1's result without its image, the fixed "no longer available"
-// text in its place, and the messages' cache breakpoints stay where they
-// were: the history's last block's and the newest result's, none on the
-// text. With a thinking block held (each response thinks first), nothing
-// before the newest user message changes: v1's result goes again as it
-// went, the request goes out, and the API (thinkingAPI, its check) takes
-// it. Either way the record names both: request 1 carried v1's frame.
+// HC2-5 (blind T7 #2, blind r1 #3 (b)) and the rule for thinking blocks,
+// revised (R2-1, blind hc2b1 #1): v1, looked at in step 1, dies while step
+// 2's lookup (of v2) renders, after request 1 carried its frame. With no
+// thinking block held, request 2 carries v1's result without its image,
+// the fixed "no longer available" text in its place, and the messages'
+// cache breakpoints stay where they were: the history's last block's and
+// the newest result's, none on the text; the record names both, as
+// request 1 carried v1's frame. With a thinking block held (each response
+// thinks first), v1's result sits before step 2's block, which an edit
+// there would void: the call restarts instead, so request 2 carries the
+// history alone, no frame of v1 and no thinking block, the API
+// (thinkingAPI, which binds step 2's block to request 1's messages) takes
+// it, and the turn answers. The record names v1 alone: no accepted request
+// carried v2's frame. (Before R2-1, v1's frame went again, as it went.)
 func TestGetAnthropicResponse_AFrameWhoseVideoDiedSinceComesOutOfTheNextRequest(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	for name, thinking := range map[string]bool{"no thinking block": false, "a thinking block held": true} {
 		t.Run(name, func(t *testing.T) {
@@ -527,8 +532,19 @@ func TestGetAnthropicResponse_AFrameWhoseVideoDiedSinceComesOutOfTheNextRequest(
 			assert.Equal(t, "Seen.", reply)
 			require.Equal(t, 3, api.count())
 			assert.Empty(t, api.refusals(), "the API took every request")
-			first, firstRaw := api.result(t, 1, "toolu_a_1")
+			first, _ := api.result(t, 1, "toolu_a_1")
 			require.NotNil(t, first.jpeg(t), "request 1 carried v1's frame")
+			if thinking {
+				restarted := string(api.body(t, 2))
+				assert.NotContains(t, restarted, "toolu_a_1", "no frame of v1: the call restarted")
+				assert.NotContains(t, restarted, "toolu_b_1")
+				assert.NotContains(t, restarted, `"type":"thinking"`)
+				assert.Equal(t, "v1 0:01.0 (1 frame)", record)
+				assert.Contains(t, logged.String(), "video v1 in chat")
+				assert.Contains(t, logged.String(), "the call restarts from its history, 2 tool step(s) and 2 lookup(s) used kept")
+				assert.NotContains(t, logged.String(), "taken out of the call")
+				return
+			}
 			again, againRaw := api.result(t, 2, "toolu_a_1")
 			newest, _ := api.result(t, 2, "toolu_b_1")
 			assert.NotNil(t, newest.jpeg(t), "v2's frame, live")
@@ -538,12 +554,6 @@ func TestGetAnthropicResponse_AFrameWhoseVideoDiedSinceComesOutOfTheNextRequest(
 			assert.Equal(t, cacheBreakpoints(t, api.body(t, 1)), cacheBreakpoints(t, api.body(t, 2)), "as many breakpoints as before")
 			checkToolExchange(t, api.body(t, 2))
 			assert.Equal(t, "v1 0:01.0 (1 frame); v2 0:01.0 (1 frame)", record)
-			if thinking {
-				assert.Equal(t, canonical(t, uncached(t, json.RawMessage(firstRaw))), canonical(t, uncached(t, json.RawMessage(againRaw))),
-					"v1's result goes again as it went, its frame in it")
-				assert.NotContains(t, logged.String(), "taken out of the call")
-				return
-			}
 			assert.Nil(t, again.jpeg(t), "v1's frame taken out")
 			require.Len(t, again.Content, 2)
 			assert.Equal(t, "frame at 0:01.0, lookups left: 5", again.Content[0].Text)
@@ -554,12 +564,13 @@ func TestGetAnthropicResponse_AFrameWhoseVideoDiedSinceComesOutOfTheNextRequest(
 }
 
 // The rule for thinking blocks holds a redacted_thinking block as it holds
-// a thinking block (holdsThinking; scoped hc2b1 P1b, adopted in R2-3): v1,
+// a thinking block (lastThinking; scoped hc2b1 P1b, adopted in R2-3): v1,
 // looked at in step 1, dies while step 2's lookup (of v2) renders, each
-// response holding a redacted_thinking block alone. Nothing before the
-// newest user message changes: v1's result goes again as it went, and the
-// API (thinkingAPI) takes the request.
-func TestGetAnthropicResponse_ARedactedThinkingBlockKeepsAnEarlierFrame(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+// response holding a redacted_thinking block alone. v1's result sits
+// before step 2's block, so the call restarts (R2-1; before it, v1's
+// result went again as it went): request 2 carries the history alone, the
+// API (thinkingAPI) takes it, and nothing is taken out in place.
+func TestGetAnthropicResponse_ADeadFrameAheadOfARedactedThinkingBlockRestartsTheCall(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	api := &thinkingAPI{streams: [][]string{
 		redactedStep("toolu_a_1", frameAt("v1", 1, 1, 1)),
 		redactedStep("toolu_b_1", frameAt("v2", 1, 1, 1)),
@@ -581,15 +592,17 @@ func TestGetAnthropicResponse_ARedactedThinkingBlockKeepsAnEarlierFrame(t *testi
 		return nil
 	})
 
-	reply, _, err := askWithHistory(t, b, k, "look")
+	reply, record, err := askWithHistory(t, b, k, "look")
 
 	require.NoError(t, err)
 	assert.Equal(t, "Seen.", reply)
 	require.Equal(t, 3, api.count())
 	assert.Empty(t, api.refusals())
-	_, firstRaw := api.result(t, 1, "toolu_a_1")
-	_, againRaw := api.result(t, 2, "toolu_a_1")
-	assert.Equal(t, canonical(t, uncached(t, json.RawMessage(firstRaw))), canonical(t, uncached(t, json.RawMessage(againRaw))))
+	restarted := string(api.body(t, 2))
+	assert.NotContains(t, restarted, "toolu_a_1", "no frame of v1: the call restarted")
+	assert.NotContains(t, restarted, `"type":"redacted_thinking"`)
+	assert.Equal(t, "v1 0:01.0 (1 frame)", record)
+	assert.Contains(t, logged.String(), "the call restarts")
 	assert.NotContains(t, logged.String(), "taken out of the call")
 }
 
@@ -624,4 +637,232 @@ func TestGetAnthropicResponse_AFrameTakenOutBeforeItsFirstCarryLeavesTheRecord(t
 	again, _ := api.result(t, 2, "toolu_a_1")
 	assert.Nil(t, again.jpeg(t), "the frame taken out before the retry")
 	assert.Empty(t, record, "its frame never reached the model")
+}
+
+// R2-1 (blind hc2b1 #1) and the rule for thinking blocks, revised
+// (lastThinking): a dead frame after resumed's last thinking block comes
+// out in place, thinking or not. Step 1's response thinks first and looks
+// at v1; steps 2 and 3 do not think, and look at v2 and v3. A video of an
+// earlier step dies while step 3's lookup renders: v2 (a step after the
+// thinking one) or v1 (the thinking step's own result, which comes after
+// its block too). Request 3 carries its result without its image, the
+// fixed "no longer available" text in its place, and the thinking block
+// as it went: the API (thinkingAPI, binding the block to request 0's
+// messages) takes it, and the call does not restart. The record names all
+// three: request 2 carried both frames.
+func TestGetAnthropicResponse_ADeadFrameAfterTheLastThinkingBlockComesOutInPlace(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, dies := range []string{"v1", "v2"} {
+		t.Run(dies+" dies", func(t *testing.T) {
+			api := &thinkingAPI{streams: [][]string{
+				thinkingStep("look at v1 first", "toolu_a_1", frameAt("v1", 1, 1, 1)),
+				thinkingStep("", "toolu_b_1", frameAt("v2", 1, 1, 1)),
+				thinkingStep("", "toolu_c_1", frameAt("v3", 1, 1, 1)),
+				answer("Seen."),
+			}}
+			b := lookupBot(t, nil)
+			b.anthropicClient = api.client(t)
+			logged := captureInfoLocked(t)
+			_ = captureErrors(t)
+			tools := standInLookupTools(t)
+			k := shopChat
+			b.getOrCreateChatMemory(k)
+			videos := map[string]Video{}
+			for i, ref := range []string{"v1", "v2", "v3"} {
+				videos[ref], _ = standInVideo(t, b, k, 10+i)
+			}
+			tools.set(nil, nil, func(_ context.Context, path string, _ sheetSpec) error {
+				if path == videos["v3"].Path {
+					b.buryMessages(k, []int{videos[dies].TelegramMessageID})
+				}
+				return nil
+			})
+
+			reply, record, err := askWithHistory(t, b, k, "look")
+
+			require.NoError(t, err)
+			assert.Equal(t, "Seen.", reply)
+			require.Equal(t, 4, api.count())
+			assert.Empty(t, api.refusals(), "the API took every request: the edit came after the thinking block")
+			call := map[string]string{"v1": "toolu_a_1", "v2": "toolu_b_1"}[dies]
+			before, _ := api.result(t, 2, call)
+			require.NotNil(t, before.jpeg(t), "request 2 carried its frame")
+			again, _ := api.result(t, 3, call)
+			assert.Nil(t, again.jpeg(t), "its frame taken out in place")
+			require.Len(t, again.Content, 2)
+			assert.Equal(t, "video "+dies+" is no longer available", again.Content[1].Text)
+			assert.Contains(t, string(api.body(t, 3)), `"type":"thinking"`, "the thinking block replayed as it went")
+			for _, live := range []string{"toolu_a_1", "toolu_b_1", "toolu_c_1"} {
+				if live != call {
+					r, _ := api.result(t, 3, live)
+					assert.NotNil(t, r.jpeg(t), "%s keeps its frame", live)
+				}
+			}
+			assert.Equal(t, "v1 0:01.0 (1 frame); v2 0:01.0 (1 frame); v3 0:01.0 (1 frame)", record)
+			assert.Contains(t, logged.String(), "the frames of a lookup of video "+dies+" in chat")
+			assert.NotContains(t, logged.String(), "the call restarts")
+		})
+	}
+}
+
+// R2-1: a restart for a dead frame keeps the call's lookup budget spent and
+// its step count, as HC2-12's does, and its record names only the lookups
+// an accepted request carried. Each response thinks first. v1, looked at in
+// step 1 and carried by request 1, dies while step 2's lookup (of v2)
+// renders: the call restarts before request 2, which carries history
+// alone.
+//   - budget: with max_lookups 3, step 3's lookup is the third ("lookups
+//     left: 0") and the next request has the tools off; the record names
+//     v1 (request 1 carried it) and step 3's lookup (request 3), not step
+//     2's, which no request carried.
+//   - steps: then a model that never stops asking; step 9 is answered "no
+//     more lookups this turn" and the next request, the last, has
+//     tool_choice none: maxToolSteps+2 requests in all, as a call that
+//     never restarts makes, the restart sending none of its own.
+func TestGetAnthropicResponse_ARestartForADeadFrameKeepsTheBudgetAndTheSteps(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	setup := func(t *testing.T, maxLookups int, streams [][]string) (*thinkingAPI, *Bot, *lookupTools, *lockedBuffer) {
+		api := &thinkingAPI{streams: streams}
+		b := lookupBot(t, nil)
+		b.anthropicClient = api.client(t)
+		b.video.MaxLookups = maxLookups
+		logged := captureInfoLocked(t)
+		_ = captureErrors(t)
+		tools := standInLookupTools(t)
+		b.getOrCreateChatMemory(shopChat)
+		v1, _ := standInVideo(t, b, shopChat, 10)
+		v2, _ := standInVideo(t, b, shopChat, 11)
+		tools.set(nil, nil, func(_ context.Context, path string, _ sheetSpec) error {
+			if path == v2.Path {
+				b.buryMessages(shopChat, []int{v1.TelegramMessageID})
+			}
+			return nil
+		})
+		return api, b, tools, logged
+	}
+	t.Run("budget", func(t *testing.T) {
+		api, b, tools, logged := setup(t, 3, [][]string{
+			thinkingStep("look at v1", "toolu_a_1", frameAt("v1", 1, 1, 1)),
+			thinkingStep("now v2", "toolu_b_1", frameAt("v2", 1, 1, 1)),
+			thinkingStep("v2 again", "toolu_c_1", frameAt("v2", 2, 2, 1)),
+			answer("Seen."),
+		})
+
+		reply, record, err := askWithHistory(t, b, shopChat, "look")
+
+		require.NoError(t, err)
+		assert.Equal(t, "Seen.", reply)
+		require.Equal(t, 4, api.count())
+		assert.Empty(t, api.refusals())
+		restarted := string(api.body(t, 2))
+		assert.NotContains(t, restarted, "toolu_a_1", "the call restarted: no frame of v1")
+		assert.NotContains(t, restarted, "toolu_b_1")
+		assert.NotContains(t, restarted, `"type":"thinking"`)
+		result, _ := api.result(t, 3, "toolu_c_1")
+		assert.Equal(t, "frame at 0:02.0, lookups left: 0", result.text(), "the lookups before the restart still count")
+		var last requestView
+		require.NoError(t, json.Unmarshal(api.body(t, 3), &last))
+		assert.JSONEq(t, `{"type":"none"}`, string(last.ToolChoice), "the budget used up: tools off")
+		assert.Equal(t, int32(3), tools.renders.Load())
+		assert.Equal(t, "v1 0:01.0 (1 frame); v2 0:02.0 (1 frame)", record, "the lookups accepted requests carried")
+		assert.Contains(t, logged.String(), "video v1 in chat")
+		assert.Equal(t, 1, strings.Count(logged.String(), "the call restarts"))
+		assert.NotContains(t, logged.String(), "taken out of the call", "nothing was taken out in place")
+	})
+	t.Run("steps", func(t *testing.T) {
+		streams := [][]string{
+			thinkingStep("look at v1", "toolu_1_1", frameAt("v1", 1, 1, 1)),
+			thinkingStep("now v2", "toolu_2_1", frameAt("v2", 1, 1, 1)),
+		}
+		for i := 3; i <= 12; i++ {
+			streams = append(streams, thinkingStep(fmt.Sprintf("step %d", i), fmt.Sprintf("toolu_%d_1", i), frameAt("v2", 2, 2, 1)))
+		}
+		api, b, _, logged := setup(t, 20, streams)
+
+		_, _, _ = askWithHistory(t, b, shopChat, "look")
+
+		require.Equal(t, maxToolSteps+2, api.count(), "the steps before the restart count; the restart sends no request of its own")
+		assert.Empty(t, api.refusals())
+		assert.Equal(t, 1, strings.Count(logged.String(), "the call restarts"))
+		var last requestView
+		require.NoError(t, json.Unmarshal(api.body(t, maxToolSteps+1), &last))
+		assert.JSONEq(t, `{"type":"none"}`, string(last.ToolChoice), "the step cap's last request")
+		capped := 0
+		for _, m := range last.Messages {
+			for _, raw := range m.Content {
+				if strings.Contains(string(raw), lookupNoMore) {
+					capped++
+				}
+			}
+		}
+		assert.Equal(t, 1, capped, "step 9 answered with no more lookups")
+	})
+}
+
+// R2-1: the bound on restarts. Every response thinks first and looks at a
+// video of its own (step i at v<i>), and each lookup's render kills the
+// video before it (v<i-1>'s message deleted): a video dies at every step.
+// A dead frame ahead of a thinking block restarts the call; the restarted
+// call holds no frame, and a dead video is never looked at again, so it
+// restarts at most once per successful lookup. It never sends more requests
+// than a call that never restarts (maxToolSteps+2 here: no self-heal, no
+// pause, no records retry), the API refuses none, and no request after a
+// video died carries its frame.
+func TestGetAnthropicResponse_ADeadFrameRestartsTheCallAtMostOncePerLookup(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	var streams [][]string
+	for i := 1; i <= maxToolSteps+1; i++ {
+		streams = append(streams, thinkingStep(fmt.Sprintf("step %d", i), fmt.Sprintf("toolu_%d_1", i), frameAt(fmt.Sprintf("v%d", i), 1, 1, 1)))
+	}
+	api := &thinkingAPI{streams: append(streams, answer("Seen."))}
+	b := lookupBot(t, nil)
+	b.anthropicClient = api.client(t)
+	b.video.MaxLookups = 20
+	logged := captureInfoLocked(t)
+	_ = captureErrors(t)
+	tools := standInLookupTools(t)
+	k := shopChat
+	b.getOrCreateChatMemory(k)
+	var videos []Video
+	for i := 0; i <= maxToolSteps; i++ {
+		v, _ := standInVideo(t, b, k, 10+i)
+		videos = append(videos, v)
+	}
+	diedBefore := map[int]int{} // step i's video: the first request sent after it died
+	tools.set(nil, nil, func(_ context.Context, path string, _ sheetSpec) error {
+		for i := 1; i < len(videos); i++ {
+			if path == videos[i].Path {
+				b.buryMessages(k, []int{videos[i-1].TelegramMessageID})
+				diedBefore[i] = api.count()
+			}
+		}
+		return nil
+	})
+
+	reply, _, err := askWithHistory(t, b, k, "look")
+
+	require.NoError(t, err)
+	assert.Equal(t, "Seen.", reply)
+	assert.Empty(t, api.refusals())
+	assert.LessOrEqual(t, api.count(), maxToolSteps+2, "no more requests than a call that never restarts")
+	restarts := strings.Count(logged.String(), "the call restarts")
+	assert.Positive(t, restarts)
+	assert.LessOrEqual(t, restarts, int(tools.renders.Load()), "at most once per successful lookup")
+	frameIn := func(r int, call string) bool {
+		var req requestView
+		require.NoError(t, json.Unmarshal(api.body(t, r), &req))
+		for _, m := range req.Messages {
+			for _, raw := range m.Content {
+				var v toolResultView
+				if json.Unmarshal(raw, &v) == nil && v.Type == "tool_result" && v.ToolUseID == call {
+					return v.jpeg(t) != nil
+				}
+			}
+		}
+		return false
+	}
+	require.NotEmpty(t, diedBefore)
+	for i, from := range diedBefore {
+		for r := from; r < api.count(); r++ {
+			assert.False(t, frameIn(r, fmt.Sprintf("toolu_%d_1", i)), "request %d carries no frame of v%d, dead since request %d", r, i, from)
+		}
+	}
+	t.Logf("requests %d, restarts %d, successful lookups %d", api.count(), restarts, tools.renders.Load())
 }

@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"math"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -174,8 +175,8 @@ func viewFramesDescription(maxFrames int) string {
 // once a call (R7-11); and its successful lookups, as its record names them
 // and as dropDeadFrames checks them again (seen, record). A redo or a
 // restart of the turn calls the model again, with a budget of its own (Q14,
-// accepted); a call that restarts itself after a self-heal ahead of a
-// thinking block keeps its own (HC2-12).
+// accepted); a call that restarts itself, after a self-heal or a dead frame
+// ahead of a thinking block (lastThinking), keeps its own (HC2-12, R2-1).
 type lookupBudget struct {
 	max, used int
 	frames    int // max_frames_per_lookup
@@ -188,7 +189,8 @@ type lookupBudget struct {
 // result holds its frames ("" for a lookup run outside a response's
 // calls), and the video they are of. dropped: its frames were taken out of
 // the request (dropDeadFrames); unsent: before any request the API accepted
-// carried them, so the record leaves it out.
+// carried them (taken out, or left behind by a restart: forget), so the
+// record leaves it out.
 type seenLookup struct {
 	entry, call     string
 	video           Video
@@ -594,10 +596,12 @@ func (b *Bot) lookupLive(k convKey, v Video) (bool, error) {
 // sends nothing more (getAnthropicResponse). Once the last has run, each
 // of the response's successful lookups is checked again (dropDeadFrames):
 // one whose video died while a later call of it waited or rendered loses
-// its frames, before any request carries them.
+// its frames, before any request carries them. Its results become the
+// newest user message, after every thinking block, so they are edited in
+// place, thinking or not (lastThinking).
 func (b *Bot) runClientTools(ctx context.Context, k convKey, msg anthropic.BetaMessage, budget *lookupBudget) []anthropic.BetaContentBlockParamUnion {
 	var results []anthropic.BetaContentBlockParamUnion
-	step := len(budget.seen)
+	step := len(budget.seen) // the step's lookups are those from here on
 	for _, block := range msg.Content {
 		if block.Type != "tool_use" {
 			continue
@@ -616,25 +620,34 @@ func (b *Bot) runClientTools(ctx context.Context, k convKey, msg anthropic.BetaM
 		text, jpeg, isErr := b.viewFrames(ctx, k, in, budget)
 		results = append(results, toolResult(block.ID, text, jpeg, isErr))
 	}
-	b.dropDeadFrames(k, budget, step, step, results) // no request has carried this step's yet
+	b.dropDeadFrames(k, budget, step, 0, results) // no request has carried this step's yet, and none is fixed
 	return results
 }
 
 // dropDeadFrames checks again the video of each successful lookup of
-// budget from index from on (lookupLive) whose frames are still in, and
-// takes a dead one's frames out of its result among blocks (dropFrame,
-// lookupGone's text in the image's place), a metadata line logged. A
-// failed check counts as dead, as a lookup's does. sent is how many of the
-// lookups a request the API accepted carried: a lookup at or past it loses
-// its place in the call's record too (unsent). It edits the tool results
-// it is given, in place: the newest user message's always
-// (runClientTools); earlier ones only while no thinking block is held
-// (getAnthropicResponse, holdsThinking).
-func (b *Bot) dropDeadFrames(k convKey, budget *lookupBudget, from, sent int, blocks ...[]anthropic.BetaContentBlockParamUnion) {
-	for i := from; i < len(budget.seen); i++ {
+// budget whose frames a tool result among steps still holds (lookupLive):
+// steps are the tool results of the call's steps, in order, the first
+// fixed of them before the last thinking block the request replays
+// (toolResultBlocks, lastThinking). A dead one's frames come out of its
+// result in place (dropFrame, lookupGone's text in the image's place), a
+// metadata line logged; but one among the first fixed is left as it is,
+// and its video's ref returned at once, for the call to restart without
+// resumed (getAnthropicResponse): an edit there would void the thinking
+// blocks after it. "" when none is. A failed check counts as dead, as a
+// lookup's does. sent is how many of the lookups a request the API
+// accepted carried: a lookup at or past it whose frames come out loses its
+// place in the call's record too (unsent). A lookup whose result no step
+// holds (one a restart left behind, or of another step than the steps
+// given) is not checked, and nothing is logged of it.
+func (b *Bot) dropDeadFrames(k convKey, budget *lookupBudget, sent, fixed int, steps ...[]anthropic.BetaContentBlockParamUnion) (restartFor string) {
+	for i := range budget.seen {
 		s := &budget.seen[i]
 		if s.dropped || s.unsent || s.call == "" {
-			continue // dropped already, left behind by a restart (forget), or run outside a response's calls
+			continue // dropped already, left behind unsent by a restart (forget), or run outside a response's calls
+		}
+		at := slices.IndexFunc(steps, func(blocks []anthropic.BetaContentBlockParamUnion) bool { return holdsFrame(blocks, s.call) })
+		if at < 0 {
+			continue // its frames are in no request: left behind by a restart, or of another step
 		}
 		live, err := b.lookupLive(k, s.video)
 		if err != nil {
@@ -643,13 +656,30 @@ func (b *Bot) dropDeadFrames(k convKey, budget *lookupBudget, from, sent int, bl
 		if live && err == nil {
 			continue
 		}
-		for _, bl := range blocks {
-			dropFrame(bl, s.call, fmt.Sprintf(lookupGone, s.video.Ref))
+		if at < fixed {
+			return s.video.Ref // ahead of a thinking block: the call restarts
 		}
+		dropFrame(steps[at], s.call, fmt.Sprintf(lookupGone, s.video.Ref))
 		s.dropped, s.unsent = true, i >= sent
 		InfoLogger.Printf("[%s] [video] the frames of a lookup of video %s in chat %v taken out of the call: no longer available (sent: %t)",
 			b.config.ID, s.video.Ref, k, !s.unsent)
 	}
+	return ""
+}
+
+// holdsFrame reports whether the tool_result of call among blocks holds a
+// frame: a base64 image, as a lookup's success holds one (toolResult), not
+// yet taken out (dropFrame).
+func holdsFrame(blocks []anthropic.BetaContentBlockParamUnion, call string) bool {
+	return slices.ContainsFunc(blocks, func(block anthropic.BetaContentBlockParamUnion) bool {
+		result := block.OfToolResult
+		return result != nil && result.ToolUseID == call && slices.ContainsFunc(result.Content, isFrame)
+	})
+}
+
+// isFrame reports whether part of a tool_result is a base64 image.
+func isFrame(part anthropic.BetaToolResultBlockParamContentUnion) bool {
+	return part.OfImage != nil && part.OfImage.Source.OfBase64 != nil
 }
 
 // dropFrame swaps each base64 image in the tool_result of call among blocks
@@ -664,7 +694,7 @@ func dropFrame(blocks []anthropic.BetaContentBlockParamUnion, call, text string)
 			continue
 		}
 		for i, part := range result.Content {
-			if part.OfImage == nil || part.OfImage.Source.OfBase64 == nil {
+			if !isFrame(part) {
 				continue
 			}
 			result.Content[i] = anthropic.BetaToolResultBlockParamContentUnion{

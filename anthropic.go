@@ -132,8 +132,9 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 	// with any self-heal edits made in place, followed by the paused turns the
 	// API asked to have sent back as they were (pause_turn) and the client
 	// tool round trips, each response that called a tool and its results
-	// (view_frames), all in resumed alone, which a self-heal ahead of a
-	// thinking block of its drops (HC2-12). It is never rebuilt from live
+	// (view_frames), all in resumed alone, which a restart of the call drops
+	// (lastThinking: a self-heal ahead of a thinking block of its, HC2-12,
+	// or a dead frame ahead of one, R2-1). It is never rebuilt from live
 	// memory, so a message that lands during the turn is never read by it.
 	// The fallback below swaps it for whole with every record in its reply;
 	// both share the user messages, so a self-heal's edits, made before or
@@ -175,15 +176,32 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 				b.config.ID, k, len(history))
 			return "", errHistoryNotUserLast
 		}
-		if !holdsThinking(resumed) {
-			// The frames of an earlier step's lookups whose video died since
-			// come out before the request (HC2-5); the newest step's were
-			// checked as it ended (runClientTools). Once resumed holds a
-			// thinking block, nothing ahead of the newest user message may
-			// change (holdsThinking): such a frame then stays in the call's
-			// later requests, to its end (maxToolSteps round trips at most),
-			// and nothing of it is stored.
-			b.dropDeadFrames(k, budget, 0, sent, toolResultBlocks(resumed)...)
+		// The frames of an earlier step's lookups whose video died since
+		// come out before the request (HC2-5); the newest step's were
+		// checked as it ended (runClientTools). By the rule for thinking
+		// blocks (lastThinking), one after resumed's last thinking block
+		// comes out in place. One at or before it cannot (the edit would
+		// void the blocks after it), so the call restarts from history
+		// without resumed (R2-1), as a self-heal ahead of a thinking block
+		// does (HC2-12, below): its lookups stay spent and its tool steps
+		// counted, and those no accepted request carried leave its record
+		// (forget). A restart sends no request of its own, the one about to
+		// go carrying history alone, and the restarted call holds no frame,
+		// while a dead video's later lookups are refused before their
+		// render: a call restarts so at most once per successful lookup,
+		// and sends no more requests than one that never restarts. What
+		// stays: a video that dies after this check (or, for the newest
+		// step's, after runClientTools') and before the request is sent,
+		// or while the SDK retries a request it already built (its default
+		// retries, which the bot's client keeps: NewBot's
+		// anthropic.NewClient), reaches the model in that request; nothing
+		// of a frame is stored.
+		steps, fixed := toolResultBlocks(resumed)
+		if ref := b.dropDeadFrames(k, budget, sent, fixed, steps...); ref != "" {
+			InfoLogger.Printf("[%s] [video] video %s in chat %v no longer available ahead of a thinking block: the call restarts from its history, %d tool step(s) and %d lookup(s) used kept",
+				b.config.ID, ref, k, toolSteps, budget.used)
+			budget.forget(sent)
+			resumed = nil
 		}
 		params.Messages = append(slices.Clip(history), resumed...)
 		carried := len(budget.seen)
@@ -226,9 +244,9 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 				return "", err
 			}
 			if holdsThinking(resumed) {
-				// The heal edited history, which lies before the thinking
-				// blocks resumed replays, and the API refuses a request so
-				// changed (holdsThinking): the call restarts from the healed
+				// The heal edited history, which lies before every thinking
+				// block resumed replays, and the API refuses a request so
+				// changed (lastThinking): the call restarts from the healed
 				// history without resumed (HC2-12). Its lookups stay spent
 				// and its tool steps counted, so it makes no more of either
 				// than a call that never restarted; the lookups no accepted
@@ -299,33 +317,60 @@ func resumePaused(params *anthropic.BetaMessageNewParams, resumed []anthropic.Be
 	return append(resumed, msg.ToParam())
 }
 
-// holdsThinking reports whether resumed holds a thinking or redacted
-// thinking block: the one test of the rule for thinking blocks (H-C2 batch
-// B1). The API refuses a request in which anything before a thinking block
-// it replays was changed, inserted, moved or deleted, so once resumed holds
-// one, nothing in the call's history or in resumed changes but the newest
-// user message, the tool results of the step being answered: an edit the
-// call can go on without is skipped (dropDeadFrames' of an earlier step's
-// frames), and one it cannot (a self-heal's) restarts the call from the
-// healed history without resumed (HC2-12).
-func holdsThinking(resumed []anthropic.BetaMessageParam) bool {
-	return slices.ContainsFunc(resumed, func(m anthropic.BetaMessageParam) bool {
-		return m.OfAssistant != nil && slices.ContainsFunc(m.OfAssistant.Content, func(c anthropic.BetaContentBlockParamUnion) bool {
-			return c.OfThinking != nil || c.OfRedactedThinking != nil
-		})
-	})
-}
-
-// toolResultBlocks is the content of each user message of resumed: the
-// tool results of each step (withToolResults).
-func toolResultBlocks(resumed []anthropic.BetaMessageParam) [][]anthropic.BetaContentBlockParamUnion {
-	var blocks [][]anthropic.BetaContentBlockParamUnion
-	for _, m := range resumed {
-		if m.OfUser != nil {
-			blocks = append(blocks, m.OfUser.Content)
+// lastThinking is where resumed's last thinking or redacted thinking block
+// sits: the index of the assistant message that holds it, -1 for none. It
+// is the one test of the rule for thinking blocks (H-C2 batch B1 round 2).
+// The API binds a thinking block to everything before it as it was when
+// the block was produced, and refuses a request that replays one with
+// anything before it changed, inserted, moved or deleted: an edit voids
+// every thinking block after it, and none before it. So, within a call:
+//   - after the last thinking block (a user message of resumed past
+//     lastThinking: a step's tool results, the newest step's always among
+//     them), an edit is always allowed: dropDeadFrames takes a dead frame
+//     out there in place;
+//   - at or before it (the history, which lies before all of resumed, or a
+//     user message of resumed before lastThinking), an edit the call needs
+//     restarts it from history without resumed, as HC2-12 began it: a
+//     self-heal's (holdsThinking) and a dead frame's (dropDeadFrames,
+//     R2-1). The call's lookups stay spent and its tool steps counted, and
+//     those no accepted request carried leave its record (forget);
+//   - with none, any edit is allowed.
+func lastThinking(resumed []anthropic.BetaMessageParam) int {
+	for i := len(resumed) - 1; i >= 0; i-- {
+		if m := resumed[i]; m.OfAssistant != nil && slices.ContainsFunc(m.OfAssistant.Content, isThinking) {
+			return i
 		}
 	}
-	return blocks
+	return -1
+}
+
+// isThinking reports whether c is a thinking or redacted thinking block.
+func isThinking(c anthropic.BetaContentBlockParamUnion) bool {
+	return c.OfThinking != nil || c.OfRedactedThinking != nil
+}
+
+// holdsThinking reports whether resumed holds a thinking or redacted
+// thinking block (lastThinking): then an edit of the call's history, which
+// lies before all of resumed, restarts the call (a self-heal's, HC2-12).
+func holdsThinking(resumed []anthropic.BetaMessageParam) bool {
+	return lastThinking(resumed) >= 0
+}
+
+// toolResultBlocks is the content of each user message of resumed, in
+// order: the tool results of each step (withToolResults). fixed is how many
+// of them sit before resumed's last thinking block (lastThinking), where an
+// edit voids that block: dropDeadFrames edits none of those.
+func toolResultBlocks(resumed []anthropic.BetaMessageParam) (steps [][]anthropic.BetaContentBlockParamUnion, fixed int) {
+	last := lastThinking(resumed)
+	for i, m := range resumed {
+		if m.OfUser != nil {
+			steps = append(steps, m.OfUser.Content)
+			if i < last {
+				fixed++
+			}
+		}
+	}
+	return steps, fixed
 }
 
 // selfHealBound is how many times the request of history may be healed
