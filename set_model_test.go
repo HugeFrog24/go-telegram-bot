@@ -12,7 +12,8 @@ package main
 // was made over (chosen_over), and a start whose config's model is another,
 // or is not recorded, clears the choice, warned once (dropStaleChoice); an
 // override is a warning; and an argument that is not a model ID is refused,
-// with nothing stored.
+// with nothing stored. Round 3: the clear warning quotes the choice and
+// the models.
 
 import (
 	"encoding/json"
@@ -215,7 +216,7 @@ func TestSetModel_TheConfigsOwnModelClearsTheChoice(t *testing.T) { //NOSONAR go
 	assert.Equal(t, "claude-opus-5-5", third.model(), "the edit clears the choice made over the model it replaced")
 	assert.Empty(t, storedModel(t, third))
 	assert.Empty(t, storedOver(t, third))
-	assert.Equal(t, "[model_bot] the stored /set_model choice claude-x-2, made over the config's model claude-sonnet-5-5, is cleared: the config's model is now claude-opus-5-5, and applies\n",
+	assert.Equal(t, `[model_bot] the stored /set_model choice "claude-x-2", made over the config's model "claude-sonnet-5-5", is cleared: the config's model is now "claude-opus-5-5", and applies`+"\n",
 		info.String(), "one warning, and no override")
 }
 
@@ -247,7 +248,7 @@ func TestSetModel_AnEditOfTheConfigsModelClearsTheChoice(t *testing.T) { //NOSON
 	assert.Equal(t, "claude-sonnet-5-5", b.model(), "the edit applies")
 	assert.Empty(t, storedModel(t, b), "the choice is cleared")
 	assert.Empty(t, storedOver(t, b))
-	assert.Equal(t, "[model_bot] the stored /set_model choice claude-x-1, made over the config's model claude-haiku-4-5, is cleared: the config's model is now claude-sonnet-5-5, and applies\n",
+	assert.Equal(t, `[model_bot] the stored /set_model choice "claude-x-1", made over the config's model "claude-haiku-4-5", is cleared: the config's model is now "claude-sonnet-5-5", and applies`+"\n",
 		strings.TrimPrefix(warns.String(), before))
 
 	before = warns.String()
@@ -271,8 +272,39 @@ func TestSetModel_AChoiceMadeOverNoRecordedModelIsCleared(t *testing.T) { //NOSO
 	again := modelBot(t, db, dir)
 	assert.Equal(t, "claude-haiku-4-5", again.model())
 	assert.Empty(t, storedModel(t, again))
-	assert.Equal(t, "[model_bot] the stored /set_model choice claude-x-1, made over the config's model (not recorded), is cleared: the config's model is now claude-haiku-4-5, and applies\n",
+	assert.Equal(t, `[model_bot] the stored /set_model choice "claude-x-1", made over the config's model (not recorded), is cleared: the config's model is now "claude-haiku-4-5", and applies`+"\n",
 		warns.String())
+}
+
+// The clear warning quotes the choice and both models (%q, HC2-2 round
+// 3): a choice stored before modelIDPattern, holding a terminal escape and
+// a new line that starts a forged log line, and a model it was made over
+// holding the same, are written escaped, in one line, at the first start.
+func TestSetModel_AClearedChoiceIsLoggedAsOneQuotedLine(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	warns := captureWarningsLocked(t)
+	_ = captureInfoLocked(t)
+	_ = captureErrors(t)
+	dir, _ := modelConfigDir(t, "claude-haiku-4-5")
+	db := modelDB(t)
+	b := modelBot(t, db, dir)
+	legacy := "x\x1b[2J\n2026/12/03 12:00:00 [INFO] FORGED-LOG-LINE"
+	for _, c := range []struct {
+		over any
+		want string
+	}{
+		{nil, `[model_bot] the stored /set_model choice "x\x1b[2J\n2026/12/03 12:00:00 [INFO] FORGED-LOG-LINE", made over the config's model (not recorded), is cleared: the config's model is now "claude-haiku-4-5", and applies`},
+		{"old\x1b[0m\nmodel", `[model_bot] the stored /set_model choice "x\x1b[2J\n2026/12/03 12:00:00 [INFO] FORGED-LOG-LINE", made over the config's model "old\x1b[0m\nmodel", is cleared: the config's model is now "claude-haiku-4-5", and applies`},
+	} {
+		require.NoError(t, db.Exec("UPDATE bot_models SET chosen_model = ?, chosen_over = ? WHERE id = ?", legacy, c.over, b.botID).Error)
+		before := warns.String()
+		again := modelBot(t, db, dir)
+		assert.Equal(t, "claude-haiku-4-5", again.model())
+		assert.Empty(t, storedModel(t, again), "the choice is cleared")
+		logged := strings.TrimPrefix(warns.String(), before)
+		assert.Equal(t, c.want+"\n", logged)
+		assert.Equal(t, 1, strings.Count(logged, "\n"), "one line")
+		assert.NotContains(t, logged, "\x1b", "no escape character")
+	}
 }
 
 // A /set_model whose argument is not one model ID (modelIDPattern) is
@@ -574,6 +606,6 @@ func TestMigration_ARoundOneChoiceIsClearedAtTheFirstStart(t *testing.T) { //NOS
 	b := modelBot(t, db, dir)
 	assert.Equal(t, "claude-haiku-4-5", b.model())
 	assert.Empty(t, storedModel(t, b))
-	assert.Equal(t, "[model_bot] the stored /set_model choice claude-x-1, made over the config's model (not recorded), is cleared: the config's model is now claude-haiku-4-5, and applies\n",
+	assert.Equal(t, `[model_bot] the stored /set_model choice "claude-x-1", made over the config's model (not recorded), is cleared: the config's model is now "claude-haiku-4-5", and applies`+"\n",
 		warns.String())
 }

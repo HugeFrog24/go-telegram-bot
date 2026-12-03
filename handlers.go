@@ -1653,7 +1653,11 @@ func (b *Bot) loadModel() (string, error) {
 // (ChosenOver): the operator edited the config's model since, or the choice
 // was stored before the model it was made over was (NULL). The edit then
 // takes effect, and one warning names the choice, the model it was made
-// over ("(not recorded)" for NULL) and the config's now. A choice made over
+// over ("(not recorded)" for NULL) and the config's now, each quoted (%q,
+// strconv.Quote; HC2-2 round 3): a choice stored before modelIDPattern
+// (round 2) may hold any text, and a config's model is the operator's, so
+// an escape or a new line in either is written escaped, and the warning is
+// one line that drives no terminal and forges no other. A choice made over
 // the config's model as it is stays. Run at startup, before loadModel and
 // before any /set_model can run.
 func (b *Bot) dropStaleChoice() error {
@@ -1666,13 +1670,13 @@ func (b *Bot) dropStaleChoice() error {
 	}
 	over := "(not recorded)"
 	if row.ChosenOver != nil {
-		over = *row.ChosenOver
+		over = strconv.Quote(*row.ChosenOver)
 	}
 	if err := b.db.Model(&BotModel{}).Where("id = ?", b.botID).
 		UpdateColumns(map[string]any{"chosen_model": nil, "chosen_over": nil}).Error; err != nil {
 		return fmt.Errorf("clearing the bot's model choice: %w", err)
 	}
-	WarnLogger.Printf("[%s] the stored /set_model choice %s, made over the config's model %s, is cleared: the config's model is now %s, and applies",
+	WarnLogger.Printf("[%s] the stored /set_model choice %q, made over the config's model %s, is cleared: the config's model is now %q, and applies",
 		b.config.ID, *row.ChosenModel, over, b.configModel)
 	return nil
 }
