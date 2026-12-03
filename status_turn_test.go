@@ -373,11 +373,15 @@ func TestRunTurn_ErrorDeletesStatusBeforeErrorReply(t *testing.T) { //NOSONAR go
 		return "", boom
 	})
 
+	calls := rec.snapshot()
+	for i := range calls {
+		calls[i].text = refless(calls[i].text)[0] // the error reply's reference is random (HC2-3)
+	}
 	assert.Equal(t, []turnCall{
 		{kind: "send", text: "Checking the docs", id: 501, silent: true},
 		{kind: "delete", id: 501},
-		{kind: "send", text: b.anthropicErrorReplyIn(req.target(), boom, req.userID), id: 502},
-	}, rec.snapshot(), "the status message goes before the error reply")
+		{kind: "send", text: refless(b.anthropicErrorReplyIn(req.target(), boom, req.userID))[0], id: 502},
+	}, calls, "the status message goes before the error reply")
 }
 
 func TestRunTurn_RestartDeletesStatus(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names

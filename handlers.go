@@ -173,8 +173,7 @@ func (b *Bot) answerVoice(ctx context.Context, v voiceAnswer) (again bool) {
 		return false
 	}
 	if err != nil {
-		ErrorLogger.Printf("Error getting Anthropic response for voice: %v", err)
-		v.closeStatus()
+		v.closeStatus() // v.failed logs the error (anthropicErrorReplyIn)
 		err = b.sendErrorReply(ctx, v.turn, v.to, v.failed(err))
 	} else {
 		v.speaking()
@@ -840,10 +839,22 @@ func (b *Bot) runTextTurn(turn *chatTurn, turnCtx context.Context, req turnReque
 }
 
 // anthropicErrorReplyIn is the reply to a failed model call for a sender in
-// the chat to: the raw error only for one who may change the model there,
-// which in a Business chat no sender may (hasScopeIn, T8).
+// the chat to, and logs the error. The raw error goes only to a sender who
+// may change the model (hasScopeIn: in a Business chat no sender may, T8),
+// in a private chat with the bot, where no one else reads it, and outside
+// its topics (a bot with forum topic mode): never in a group, a topic or a
+// Business chat (HC2-3). Anyone else, an admin in a group included, gets
+// the plain apology and a reference, eight hex digits from crypto/rand
+// (errorRef), which the error's log line carries too, so the operator can
+// find the error a user quotes.
 func (b *Bot) anthropicErrorReplyIn(to replyTarget, err error, userID int64) string {
-	return b.anthropicErrorReply(err, b.hasScopeIn(to, userID, ScopeModelSet))
+	if !to.shared && to.threadID == 0 && to.chatID == userID && b.hasScopeIn(to, userID, ScopeModelSet) {
+		ErrorLogger.Printf("[%s] model call failed in chat %d, the error shown to its sender: %v", b.config.ID, to.chatID, err)
+		return b.anthropicErrorReply(err, true)
+	}
+	ref := errorRef()
+	ErrorLogger.Printf("[%s] model call failed in chat %d (ref %s): %v", b.config.ID, to.chatID, ref, err)
+	return b.anthropicErrorReply(err, false) + " (ref " + ref + ")"
 }
 
 // anthropicErrorReply is the reply to a failed model call: the raw error

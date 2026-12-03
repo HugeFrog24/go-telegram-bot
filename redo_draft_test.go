@@ -101,7 +101,7 @@ func TestRedo_ADraftHandedToTelegramIsNeverWrittenAgain(t *testing.T) { //NOSONA
 	assert.False(t, storedAnywhere(t, b, staleText), "nothing written from the cleared question is kept (D7)")
 	assert.NotContains(t, memoryIn(b, k), staleText, "nor in memory")
 	_, sent := sends.snapshot()
-	assert.Equal(t, []string{"Your chat history has been cleared.", b.anthropicErrorReply(nil, false)}, sent,
+	assert.Equal(t, []string{"Your chat history has been cleared.", genericReply(b)}, refless(sent...),
 		"the error reply goes out, filed nowhere")
 }
 

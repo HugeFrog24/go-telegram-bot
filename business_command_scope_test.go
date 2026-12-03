@@ -118,7 +118,7 @@ func TestBusiness_NoRawAPIErrorInABusinessChat(t *testing.T) { //NOSONAR go:S100
 	b.handleUpdate(context.Background(), nil, businessText("bc1", 50, botOwner, "OWNER AS A CUSTOMER: hi"))
 	waitAllIdle(t, b)
 	require.Len(t, tg.sent(), 1)
-	assert.Equal(t, "I'm sorry, I'm having trouble processing your request right now.", tg.sent()[0].Text)
+	assert.Equal(t, []string{"I'm sorry, I'm having trouble processing your request right now. (ref)"}, refless(tg.sent()[0].Text))
 	assert.False(t, strings.Contains(tg.sent()[0].Text, "ELEVATED-DETAIL"))
 
 	b.handleUpdate(context.Background(), nil, directText(51, botOwner, "OWNER: hi in private"))

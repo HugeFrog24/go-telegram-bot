@@ -141,6 +141,7 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 	// One assembler serves the whole turn, so across pause_turn continuations,
 	// tool round trips and self-heal retries the user watches one reply grow.
 	a := newReplyAssembler(sinks)
+	a.logNotes = b.config.DebugScreening // a note's text in the log only with debug_screening (HC2-3)
 	var lastMsg anthropic.BetaMessage
 	fileRetries, pauseContinuations, toolSteps := 0, 0, 0
 	healBound := selfHealBound(history)
@@ -762,6 +763,10 @@ func (b *Bot) streamMessages(ctx context.Context, params anthropic.BetaMessageNe
 		currentServerToolName, currentServerToolID        string
 		currentServerResult                               string
 		mcpCalls                                          = map[string]mcpCall{}
+		// The content of a tool call's input, of its result, of a search's
+		// and of a thinking block goes in the log only with
+		// debug_screening (shown, HC2-3).
+		debug = b.config.DebugScreening
 	)
 
 	for stream.Next() {
@@ -824,39 +829,28 @@ func (b *Bot) streamMessages(ctx context.Context, params anthropic.BetaMessageNe
 					input:  currentInputJSON.String(),
 				}
 				InfoLogger.Printf("[mcp] tool_use server=%q name=%q id=%q input=%s",
-					currentTUseServer, currentTUseName, currentTUseID, currentInputJSON.String())
+					currentTUseServer, currentTUseName, currentTUseID, shown(debug, currentInputJSON.String(), 0))
 			case "mcp_tool_result":
-				preview := currentTResultContent
-				if len(preview) > 500 {
-					preview = preview[:500] + "...(truncated)"
-				}
 				InfoLogger.Printf("[mcp] tool_result tool_use_id=%q server=%q is_error=%v content=%s",
-					currentTResultUseID, currentTResultServer, currentTResultIsError, preview)
+					currentTResultUseID, currentTResultServer, currentTResultIsError, shown(debug, currentTResultContent, 500))
 				if strings.Contains(currentTResultContent, mcpUnsupportedSentinel) {
 					total := mcpUnsupportedCount.Add(1)
 					call := mcpCalls[currentTResultUseID]
 					ErrorLogger.Printf("[%s][mcp][unsupported] connector could not serialize result "+
 						"(total=%d): server=%q tool=%q input=%s tool_use_id=%q",
-						b.config.ID, total, call.server, call.name, call.input, currentTResultUseID)
+						b.config.ID, total, call.server, call.name, shown(debug, call.input, 0), currentTResultUseID)
 				}
 			case "server_tool_use":
 				InfoLogger.Printf("[web] %s id=%q input=%s",
-					currentServerToolName, currentServerToolID, currentInputJSON.String())
+					currentServerToolName, currentServerToolID, shown(debug, currentInputJSON.String(), 0))
 			case "web_search_tool_result", "web_fetch_tool_result":
-				preview := currentServerResult
-				if len(preview) > 500 {
-					preview = preview[:500] + "...(truncated)"
-				}
-				InfoLogger.Printf("[web] %s content=%s", currentKind, preview)
+				InfoLogger.Printf("[web] %s content=%s", currentKind, shown(debug, currentServerResult, 500))
 			case "thinking", "redacted_thinking":
 				if currentKind == "thinking" {
 					a.thinkingDone(currentThinking.String())
 				}
 				if summary := strings.TrimSpace(currentThinking.String()); summary != "" {
-					if len(summary) > 500 {
-						summary = summary[:500] + "...(truncated)"
-					}
-					InfoLogger.Printf("[thinking] block complete: %s", summary)
+					InfoLogger.Printf("[thinking] block complete: %s", shown(debug, summary, 500))
 				} else {
 					InfoLogger.Printf("[thinking] block complete (content omitted)")
 				}

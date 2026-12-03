@@ -16,7 +16,8 @@ const (
 	// block when the response stopped before the model finished it. It says
 	// nothing the user needs, so it is never shown.
 	interruptedNotePlaceholder = "This part of the response was interrupted before it finished."
-	// maxNoteLogRunes caps how much of a note the [note] log line prints.
+	// maxNoteLogRunes caps how much of a note the [note] log line prints,
+	// with debug_screening on (emitNote).
 	maxNoteLogRunes = 500
 )
 
@@ -48,6 +49,9 @@ type replyAssembler struct {
 	sinks  replySinks
 	answer string // committed answer text, joined with joinNonEmpty
 	held   string // a short text block that may yet turn out to be a note
+	// logNotes: the [note] log line prints a note's text, the bot's
+	// debug_screening on; otherwise only its size (HC2-3).
+	logNotes bool
 }
 
 func newReplyAssembler(s replySinks) *replyAssembler {
@@ -151,12 +155,9 @@ func (a *replyAssembler) commit(text string) {
 	}
 }
 
-// emitNote logs a progress note and hands it to the note sink.
+// emitNote logs a progress note, its text only with logNotes, and hands it
+// to the note sink.
 func (a *replyAssembler) emitNote(text string) {
-	preview := clampRunes(text, maxNoteLogRunes)
-	if len(preview) < len(text) {
-		preview += "...(truncated)"
-	}
-	InfoLogger.Printf("[note] %s", preview)
+	InfoLogger.Printf("[note] %s", shown(a.logNotes, text, maxNoteLogRunes))
 	a.sinks.onNote(text)
 }

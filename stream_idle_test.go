@@ -74,8 +74,8 @@ func TestTurn_AStalledStreamEndsTheTurn(t *testing.T) { //NOSONAR go:S100 -- und
 	waitAllIdle(t, b)
 
 	_, sent := sends.snapshot()
-	errorReply := b.anthropicErrorReply(nil, false)
-	assert.Equal(t, []string{errorReply}, sent, fmt.Sprintf("the error reply, after %d request(s)", len(stub.requestBetas())))
+	assert.Equal(t, []string{genericReply(b)}, refless(sent...), fmt.Sprintf("the error reply, after %d request(s)", len(stub.requestBetas())))
+	errorReply := sentErrorReply(t, b, sent)
 	assert.Equal(t, []string{"Where is the candle farm?", errorReply}, memoryIn(b, chatKey(customer.ID)))
 	assert.NotNil(t, storedRow(t, b, customer.ID, "Where is the candle farm?").AnsweredOn)
 }

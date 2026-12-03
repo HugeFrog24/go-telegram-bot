@@ -133,6 +133,7 @@ func TestReplyAssembler_ThinkingNoteLogged(t *testing.T) { //NOSONAR go:S100 -- 
 	t.Cleanup(func() { InfoLogger = prev })
 
 	a, rec := newTestAssembler(true)
+	a.logNotes = true // debug_screening on: the note's text is logged (HC2-3)
 	a.thinkingDone("Checking the docs")
 	assert.Contains(t, logged.String(), "[note] Checking the docs")
 
@@ -142,6 +143,12 @@ func TestReplyAssembler_ThinkingNoteLogged(t *testing.T) { //NOSONAR go:S100 -- 
 	assert.Equal(t, []string{"Checking the docs", long}, rec.notes, "the sink gets the whole note")
 	assert.Contains(t, logged.String(), "[note] "+strings.Repeat("ж", 500)+"...(truncated)")
 	assert.NotContains(t, logged.String(), strings.Repeat("ж", 501))
+
+	logged.Reset()
+	a.logNotes = false // debug_screening off: its size alone
+	a.thinkingDone("Checking the docs")
+	assert.Equal(t, "[note] (17 bytes, shown with debug_screening)\n", logged.String())
+	assert.Equal(t, []string{"Checking the docs", long, "Checking the docs"}, rec.notes, "the sink gets it all the same")
 }
 
 func TestReplyAssembler_EmptyThinkingIgnored(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names

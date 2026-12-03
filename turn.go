@@ -773,8 +773,8 @@ func (b *Bot) deliverTurn(turn *chatTurn, req turnRequest, out replyOutput, join
 			b.deliverStoppedTurn(turn, req, out)
 			return false
 		}
-		ErrorLogger.Printf("Error getting Anthropic response: %v", err)
 		out.dropStatus()
+		// anthropicErrorReplyIn logs the error, with the reply's reference.
 		sendErr := b.sendErrorReply(req.ctx, turn, req.target(), b.anthropicErrorReplyIn(req.target(), err, req.userID))
 		if errors.Is(sendErr, errReplyRedo) {
 			return true

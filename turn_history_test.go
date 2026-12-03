@@ -220,7 +220,7 @@ func TestRespondToChat_HistoryEndingWithTheBotGetsTheErrorReply(t *testing.T) { 
 
 	assert.Empty(t, stub.requestBetas(), "nothing is sent")
 	require.Len(t, tg.sent(), 1)
-	assert.Equal(t, b.anthropicErrorReplyIn(replyTarget{chatID: chatID}, errHistoryNotUserLast, 555), tg.sent()[0].Text)
+	assert.Equal(t, refless(b.anthropicErrorReplyIn(replyTarget{chatID: chatID}, errHistoryNotUserLast, 555)), refless(tg.sent()[0].Text))
 }
 
 // A turn's reply is recorded right after the newest message its context
@@ -389,8 +389,8 @@ func TestRunTurn_ErrorReplyIsFiledWhereTheContextEnded(t *testing.T) { //NOSONAR
 		return "", boom
 	})
 
-	assert.Equal(t, []string{"first", b.anthropicErrorReplyIn(req.target(), boom, req.userID), "arrived during the turn"},
-		memoryTexts(b, chatID))
+	assert.Equal(t, refless("first", b.anthropicErrorReplyIn(req.target(), boom, req.userID), "arrived during the turn"),
+		refless(memoryTexts(b, chatID)...))
 	assert.Nil(t, answeredOn(t, b, late.ID))
 	b.respondToChat(req)
 	require.Len(t, stub.requestBetas(), 1)

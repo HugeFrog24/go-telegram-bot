@@ -210,8 +210,7 @@ func TestRedo_AnErrorReplyAWholeClearCaughtIsWrittenAgain(t *testing.T) { //NOSO
 	assert.Contains(t, requests[0], "4242", "the first ask read the question the clear deletes")
 	assert.NotContains(t, requests[1], "4242", "the second reads what the clear left")
 	_, sent := sends.snapshot()
-	errorReply := b.anthropicErrorReply(nil, false)
-	assert.Equal(t, 1, strings.Count(strings.Join(sent, "\n"), errorReply), "the error reply goes out once")
+	errorReply := sentErrorReply(t, b, sent) // the error reply goes out once
 	assert.False(t, rowByText(t, b, errorReply).Aside, "filed as any reply")
 	assert.True(t, answeredRow(t, b, "Q12: and tomorrow?"))
 }
@@ -313,8 +312,8 @@ func TestRedo_AnErrorReplyAfterSegmentsThatAllFailedIsWrittenAgain(t *testing.T)
 	require.Len(t, stub.requestBetas(), 2, "the model is asked again")
 	assert.False(t, requestHas(t, stub, 1, "4242"), "from what the clear left")
 	_, sent := sends.snapshot()
-	errorReply := b.anthropicErrorReply(nil, false)
-	assert.Equal(t, []string{"Your chat history has been cleared.", errorReply}, sent, "the error reply goes out once, after the clear")
+	errorReply := sentErrorReply(t, b, sent)
+	assert.Equal(t, []string{"Your chat history has been cleared.", genericReply(b)}, refless(sent...), "the error reply goes out once, after the clear")
 	assert.False(t, rowByText(t, b, errorReply).Aside, "filed as any reply")
 	assert.True(t, answeredRow(t, b, "Q12: and tomorrow?"))
 }

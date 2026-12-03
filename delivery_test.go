@@ -538,16 +538,17 @@ func TestDelivery_AnErrorReplyGoesOutAfterALostPart(t *testing.T) { //NOSONAR go
 			b.handleUpdate(context.Background(), nil, directText(10, customer, "How do I keep my item?"))
 			waitAllIdle(t, b)
 
-			errorReply := b.anthropicErrorReply(nil, false)
+			errorReply := genericReply(b) // its reference random (HC2-3): compared refless
 			want := []string{errorReply}
 			if before != "" {
 				want = []string{before, errorReply}
 			}
 			_, sent := sends.snapshot()
-			assert.Equal(t, want, sent, "the user is told that something went wrong")
+			assert.Equal(t, want, refless(sent...), "the user is told that something went wrong")
 			rows := replyRows(t, b, customer.ID)
 			require.Len(t, rows, 1)
-			assert.Equal(t, strings.Join(want, "\n\n"), rows[0].Text, "what went out is filed")
+			assert.Equal(t, []string{strings.Join(want, "\n\n")}, refless(rows[0].Text), "what went out is filed")
+			assert.Equal(t, strings.Join(sent, "\n\n"), rows[0].Text, "with the reference that went out")
 			assert.True(t, answeredRow(t, b, "How do I keep my item?"))
 		})
 	}
