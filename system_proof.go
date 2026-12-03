@@ -73,7 +73,7 @@ const (
 	// canaryRefused: a 400.
 	canaryRefused
 	// canaryFailed: anything else (a timeout, a 429, a 5xx, no
-	// connection, the call ended): nothing learned.
+	// connection, a panic): nothing learned.
 	canaryFailed
 )
 
