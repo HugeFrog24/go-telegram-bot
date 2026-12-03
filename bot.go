@@ -61,12 +61,11 @@ type Bot struct {
 	// with the other. Held across the file's rewrite; it takes modelMu
 	// inside, and no other lock.
 	setModelMu sync.Mutex
-	// recordsInReply is set once a request of this bot's with a
-	// role:"system" message was refused with a 400 and its retry with the
-	// records in their replies accepted (recordsToReplies): from then on,
-	// until the process ends, every request shows the records of frame
-	// lookups in their replies (recordsInReplies), whatever the model.
-	recordsInReply atomic.Bool
+	// proofs is what is known, per model, of its taking a role:"system"
+	// message (systemProofs: proven, switched, the canary in flight): the
+	// process's own, which main shares between the bots it runs and sets
+	// before Start, or this bot's alone (NewBot).
+	proofs *systemProofs
 
 	// albumsInFlight holds every album whose row is stored, or being stored,
 	// from its first item until it is answered or dropped (its release):
@@ -644,6 +643,7 @@ func NewBot(db *gorm.DB, config BotConfig, clock Clock, tgClient TelegramClient)
 		businessConns:      make(map[string]businessConn),
 		businessRefused:    make(map[string]bool),
 		peers:              newPeerRegistry(),
+		proofs:             newSystemProofs(),
 
 		sttURL: elevenLabsSTTURL,
 		ttsURL: elevenLabsTTSURL,

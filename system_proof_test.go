@@ -1,0 +1,451 @@
+package main
+
+// HC2-1: the system-message proof per model. A 400 to a request holding a
+// role:"system" message falls back to the records in their replies only
+// when the model is not proven (no request to it holding one was accepted
+// since the process started, the call's own included) and a canary to it
+// is refused with a 400 too; the switch that follows a retry accepted is
+// the model's alone. Every test runs against the stand-in model (srStub),
+// never the API.
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/anthropics/anthropic-sdk-go/v2"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// The 400s of the reviews' probes: a request just past the context window
+// (blind t7r4 B1, B2), an image the API takes too big (scoped t7r4 P1),
+// and the preserved-thinking check's refusal of an edited prefix (P1).
+var (
+	promptTooLong = srRefusal{status: http.StatusBadRequest,
+		body: `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 200017 tokens > 200000 maximum"}}`}
+	imageTooBig = srRefusal{status: http.StatusBadRequest,
+		body: `{"type":"error","error":{"type":"invalid_request_error","message":"messages.5.content.0.content.0.image.source.base64: image exceeds 5 MB maximum: 5300000 bytes > 5242880 bytes"}}`}
+	thinkingCheck = srRefusal{status: http.StatusBadRequest,
+		body: `{"type":"error","error":{"type":"invalid_request_error","message":"messages.3.content.0: Invalid ` + "`signature`" + ` in ` + "`thinking`" + ` block. The block is bound to a different conversation."}}`}
+)
+
+// proofTurns sends b each of questions in the owner's private chat, one
+// turn after the other.
+func proofTurns(t *testing.T, b *Bot, first int, questions ...string) {
+	t.Helper()
+	for i, q := range questions {
+		b.handleUpdate(context.Background(), nil, directText(first+i, owner, q))
+		waitAllIdle(t, b)
+	}
+}
+
+// lastSent is the last message the bot sent.
+func lastSent(t *testing.T, sends *sendStub) string {
+	t.Helper()
+	_, sent := sends.snapshot()
+	require.NotEmpty(t, sent)
+	return sent[len(sent)-1]
+}
+
+// The scoped t7r4 review's P1, adopted (F1): a 400 later in a call, after a
+// tool round trip whose response holds a thinking block, on a request that
+// holds a system message the API took earlier in the same call. The model
+// is proven by then, so there is no canary and no fallback, which would
+// have rewritten the history ahead of the thinking block: the turn fails
+// with its own 400, the owner in his private chat sees that one, and
+// nothing switches. Whether a fallback retry would have been refused (a)
+// or accepted (b) no longer matters: none is sent. (b) goes on: the next
+// turn's request holds the record as a system message again.
+func TestSystemProof_P1_AMidCallRefusalAfterAnAcceptedRequestFailsTheTurn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, c := range []struct {
+		name  string
+		retry srRefusal // what a fallback retry, request 4, would get
+	}{
+		{"a: a retry would be refused by the thinking check", thinkingCheck},
+		{"b: a retry would be accepted", srRefusal{}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			k := chatKey(ownerChat)
+			refuse := map[int]srRefusal{3: imageTooBig}
+			if c.retry.status != 0 {
+				refuse[4] = c.retry
+			}
+			s := &srStub{hold: -1, refuse: refuse, streams: [][]string{
+				// turn 1: a lookup, then the answer: a reply with a record
+				callsOf("a", viewFramesToolName, frameAt("v1", 1, 1, 1)), answer("A cat."),
+				// turn 2: request 2 (the record a system message) accepted,
+				// thinking then a lookup; request 3 (the same history and
+				// the exchange) refused, unrelated
+				evStream(evThinkingBlock(0, "look again at 2 s"), evToolUseBlock(1, "b_1", viewFramesToolName, frameAt("v1", 2, 2, 1)), evMessageEnd("tool_use")),
+				nil,
+				// turn 3
+				answer("Again."),
+			}}
+			b, _ := srBot(t, k, s)
+			b.useModel(anthropic.ModelClaudeSonnet5_5)
+			errs := captureErrorsLocked(t)
+			sends := installSends(b.tgBot.(*MockTelegramClient), nil)
+			proofTurns(t, b, 57, "what is in v1?", "and at 2 s?")
+
+			require.Equal(t, 4, s.requests(), "turn 2: the accepted request and the refused one, no fallback retry")
+			assert.Zero(t, s.canaryCount(), "the call proved the model: no canary")
+			assert.Contains(t, s.body(2), `"role":"system"`, "the call's first request held the record as a system message, and was accepted")
+			assert.Contains(t, s.body(3), `"role":"system"`)
+			assert.True(t, b.proofs.isProven(anthropic.ModelClaudeSonnet5_5))
+			assert.False(t, b.proofs.isSwitched(anthropic.ModelClaudeSonnet5_5))
+			assert.Zero(t, fallbackLogged(errs.String()))
+			assert.Zero(t, switchLogged(errs.String()))
+			assert.Contains(t, errs.String(), "claude-sonnet-5-5 took one since the process started, so the refusal is the request's own: no fallback")
+			_, sent := sends.snapshot()
+			require.Len(t, sent, 2)
+			assert.Contains(t, sent[1], "image exceeds", "the error reply reports the 400 that failed the call")
+			assert.NotContains(t, sent[1], "bound to a different conversation")
+			if c.retry.status != 0 {
+				return
+			}
+			proofTurns(t, b, 59, "again")
+			require.Equal(t, 5, s.requests())
+			assert.Contains(t, s.body(4), systemJSON(shownBefore("v1 0:01.0 (1 frame)")), "not switched: the record is a system message")
+			assert.NotContains(t, s.body(4), "[frames you looked at this turn")
+			assert.Equal(t, "Again.", lastSent(t, sends))
+		})
+	}
+}
+
+// Blind t7r4 B1: a 400 that has nothing to do with the system role (the
+// window), on a later request of a call whose first request, holding the
+// same system message, the API accepted: no canary, no fallback, no
+// switch; the turn fails with its own error.
+func TestSystemProof_B1_AMidCall400NeverFallsBack(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	k := chatKey(ownerChat)
+	s := &srStub{hold: -1, refuse: map[int]srRefusal{3: promptTooLong}, streams: [][]string{
+		callsOf("a", viewFramesToolName, frameAt("v1", 1, 1, 1)), answer("A cat."),
+		callsOf("b", viewFramesToolName, frameAt("v1", 2, 2, 1)), nil, answer("A dog."),
+	}}
+	b, _ := srBot(t, k, s)
+	b.useModel(anthropic.ModelClaudeSonnet5_5)
+	errs := captureErrorsLocked(t)
+	sends := installSends(b.tgBot.(*MockTelegramClient), nil)
+	proofTurns(t, b, 57, "what is in v1?", "and at 2 s?")
+
+	require.Equal(t, 4, s.requests(), "no fallback retry")
+	assert.Zero(t, s.canaryCount())
+	assert.Contains(t, s.body(2), `"role":"system"`, "turn 2's first request held the record as a system message")
+	assert.Contains(t, s.body(3), `"role":"system"`, "the refused tool round trip held it too")
+	assert.False(t, b.proofs.isSwitched(anthropic.ModelClaudeSonnet5_5))
+	assert.Zero(t, fallbackLogged(errs.String()))
+	assert.Contains(t, lastSent(t, sends), "prompt is too long")
+}
+
+// Blind t7r4 B2: a request just past the context window in the system form
+// (which the in-reply form, a few bytes shorter, would pass), on a model no
+// request has proven yet: the canary, which holds nothing of the chat's, is
+// accepted, so the model is proven and the turn fails with its own 400:
+// no fallback, no switch, and every model, this one included, still places
+// records as system messages, in this chat and another.
+func TestSystemProof_B2_AWindowMarginRefusalSwitchesNothing(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	k := chatKey(ownerChat)
+	s := &srStub{hold: -1, refuse: map[int]srRefusal{2: promptTooLong}, streams: [][]string{
+		callsOf("a", viewFramesToolName, frameAt("v1", 1, 1, 1)), answer("A cat."), nil, answer("Again."),
+	}}
+	b, _ := srBot(t, k, s)
+	b.useModel(anthropic.ModelClaudeSonnet5_5)
+	errs := captureErrorsLocked(t)
+	sends := installSends(b.tgBot.(*MockTelegramClient), nil)
+	proofTurns(t, b, 57, "what is in v1?", strings.Repeat("x", 3000))
+
+	require.Equal(t, 3, s.requests(), "the refused request alone: no fallback retry")
+	assert.Equal(t, 1, s.canaryCount(), "one canary, accepted")
+	assert.True(t, b.proofs.isProven(anthropic.ModelClaudeSonnet5_5), "the canary proved the model")
+	assert.False(t, b.proofs.isSwitched(anthropic.ModelClaudeSonnet5_5))
+	assert.Zero(t, fallbackLogged(errs.String()))
+	assert.Contains(t, errs.String(), "the canary to claude-sonnet-5-5 took one, so the refusal is the request's own: no fallback")
+	assert.Contains(t, lastSent(t, sends), "prompt is too long")
+
+	other := b.buildContextMessages([]Message{
+		b.createMessage(chatKey(999), 999, "someone", "user", "hi", true),
+		func() Message {
+			r := b.createMessage(chatKey(999), 0, "", "assistant", "hello", false)
+			r.LookupNote = "v7 0:03.0 (1 frame)"
+			return r
+		}(),
+		b.createMessage(chatKey(999), 999, "someone", "user", "and?", true),
+	})
+	for _, model := range []string{anthropic.ModelClaudeSonnet5_5, anthropic.ModelClaudeOpus5_5} {
+		placed := b.placeRecords(model, other)
+		require.Len(t, placed, 4, model)
+		assert.NotNil(t, placed[1].OfSystem, "another chat on %s: the record still a system message", model)
+	}
+	proofTurns(t, b, 59, "again")
+	require.Equal(t, 4, s.requests())
+	assert.Contains(t, s.body(3), systemJSON(shownBefore("v1 0:01.0 (1 frame)")))
+	assert.Equal(t, 1, s.canaryCount(), "a proven model: no canary more")
+}
+
+// Blind t7r4 B4: an input the API refuses with a 400 (an image it cannot
+// process) stays in the window while a record sits as a system message:
+// the first such turn costs the refused request and one canary, which
+// proves the model; every later one the refused request alone. Before
+// HC2-1 each cost two requests, 8 for these 4 turns.
+func TestSystemProof_B4_AFailingInputCostsOneRequestATurn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	k := chatKey(ownerChat)
+	bad := refusalOf("messages.0.content.0.image.source: Could not process image")
+	refuse := map[int]srRefusal{}
+	for i := 2; i < 20; i++ {
+		refuse[i] = bad
+	}
+	s := &srStub{hold: -1, refuse: refuse, streams: [][]string{
+		callsOf("a", viewFramesToolName, frameAt("v1", 1, 1, 1)), answer("A cat."), nil,
+	}}
+	b, _ := srBot(t, k, s)
+	b.useModel(anthropic.ModelClaudeSonnet5_5)
+	_ = captureErrorsLocked(t)
+	sends := installSends(b.tgBot.(*MockTelegramClient), nil)
+	proofTurns(t, b, 57, "what is in v1?", "a", "b", "c")
+
+	assert.Equal(t, 2+3, s.requests(), "one request a failing turn")
+	assert.Equal(t, 1, s.canaryCount(), "one canary, on the first")
+	assert.False(t, b.proofs.isSwitched(anthropic.ModelClaudeSonnet5_5))
+	assert.Contains(t, lastSent(t, sends), "Could not process image")
+}
+
+// HC2-1 ruling 3: the canary's outcomes, on a model no request has proven,
+// after a 400 unrelated to the system role. Accepted: the model is proven,
+// and the turn fails with its own 400. Refused with a 400: today's path,
+// the retry with the records in their replies, which is accepted, and the
+// model switches (the log line names it and what was proven). Any other
+// failure (a 500, a 429, an overload, a timeout): no fallback, no switch,
+// nothing learned, so the next such 400 sends a canary again.
+func TestSystemProof_TheCanarysOutcomes(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	unrelated := refusalOf("an unrelated refusal")
+	failed := func(name string) []string {
+		return []string{name, "the canary to claude-sonnet-5-5 failed ("}
+	}
+	for _, c := range []struct {
+		name     string
+		canary   srRefusal
+		timeout  bool
+		proven   bool
+		switched bool
+		logs     []string
+	}{
+		{"accepted", srRefusal{}, false, true, false,
+			[]string{"the canary to claude-sonnet-5-5 took one, so the refusal is the request's own: no fallback"}},
+		{"refused with a 400", refusalOf("role 'system' is not supported on this model"), false, false, true,
+			[]string{"the canary to claude-sonnet-5-5 was refused too (", "retrying once with the records in their replies",
+				"model claude-sonnet-5-5 refused a role:\"system\" message in the canary, then took the retry with the records in their replies (chat ",
+				"claude-sonnet-5-5's frame lookup records go in their replies until the process restarts; other models are unchanged"}},
+		{"a 500", srRefusal{status: http.StatusInternalServerError,
+			body: `{"type":"error","error":{"type":"api_error","message":"Internal server error"}}`}, false, false, false, failed("500")},
+		{"a 429", srRefusal{status: http.StatusTooManyRequests, header: map[string]string{"retry-after": "1"},
+			body: `{"type":"error","error":{"type":"rate_limit_error","message":"Number of requests has exceeded your rate limit"}}`}, false, false, false, failed("429")},
+		{"an overload", srRefusal{status: 529,
+			body: `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`}, false, false, false, failed("529")},
+		{"a timeout", srRefusal{}, true, false, false, failed("deadline exceeded")},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			k := chatKey(ownerChat)
+			s := &srStub{hold: -1, canary: c.canary, refuse: map[int]srRefusal{2: unrelated}, streams: [][]string{
+				callsOf("a", viewFramesToolName, frameAt("v1", 1, 1, 1)), answer("A cat."), nil, answer("Bye."),
+			}}
+			if c.timeout {
+				s.canaryHold = make(chan struct{})
+				t.Cleanup(func() { close(s.canaryHold) })
+			}
+			b, _ := srBot(t, k, s)
+			b.useModel(anthropic.ModelClaudeSonnet5_5)
+			if c.timeout {
+				b.proofs.timeout = 300 * time.Millisecond
+			}
+			errs := captureErrorsLocked(t)
+			sends := installSends(b.tgBot.(*MockTelegramClient), nil)
+			proofTurns(t, b, 57, "what is in v1?", "bye")
+
+			require.Equal(t, 1, s.canaryCount())
+			assert.JSONEq(t, `{"max_tokens":1,"model":"claude-sonnet-5-5","stream":true,"messages":[`+
+				`{"content":[{"text":"Hello.","type":"text"}],"role":"user"},`+
+				`{"content":[{"text":`+jsonString(canarySystemText)+`,"type":"text"}],"role":"system"},`+
+				`{"content":[{"text":"Hello.","type":"text"}],"role":"assistant"},`+
+				`{"content":[{"text":"One word, please.","type":"text"}],"role":"user"}]}`, string(s.canaries[0]),
+				"[user, system, assistant, user], max_tokens 1, nothing else: no tools, no system prompt, nothing of the chat's")
+			assert.Equal(t, c.proven, b.proofs.isProven(anthropic.ModelClaudeSonnet5_5), "proven")
+			assert.Equal(t, c.switched, b.proofs.isSwitched(anthropic.ModelClaudeSonnet5_5), "switched")
+			for _, line := range c.logs {
+				assert.Contains(t, errs.String(), line)
+			}
+			if c.switched {
+				require.Equal(t, 4, s.requests(), "the refused request and the retry")
+				assert.NotContains(t, s.body(3), `"role":"system"`)
+				assert.Equal(t, 1, switchLogged(errs.String()))
+				assert.Equal(t, "Bye.", lastSent(t, sends))
+				return
+			}
+			require.Equal(t, 3, s.requests(), "the refused request alone: no fallback retry")
+			assert.Zero(t, fallbackLogged(errs.String()))
+			assert.Zero(t, switchLogged(errs.String()))
+			assert.Contains(t, lastSent(t, sends), "an unrelated refusal", "the turn fails with its own 400")
+			assert.NotContains(t, lastSent(t, sends), "Overloaded")
+
+			s.mu.Lock()
+			s.refuse[3] = unrelated
+			s.mu.Unlock()
+			proofTurns(t, b, 59, "again")
+			require.Equal(t, 4, s.requests())
+			want := 2 // a failed canary taught nothing: another one
+			if c.proven {
+				want = 1 // a proven model: none
+			}
+			assert.Equal(t, want, s.canaryCount())
+		})
+	}
+}
+
+// HC2-1 ruling 2: a model a request proved, holding a system message, is
+// never sent a canary, nor falls back, for the rest of the process: here
+// the next turn's first request, refused.
+func TestSystemProof_AProvenModelNeverSendsACanary(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	k := chatKey(ownerChat)
+	s := &srStub{hold: -1, canary: refusalOf("never sent"), refuse: map[int]srRefusal{3: refusalOf("a refusal of its own")}, streams: [][]string{
+		callsOf("a", viewFramesToolName, frameAt("v1", 1, 1, 1)), answer("A cat."), answer("Bye."), nil,
+	}}
+	b, _ := srBot(t, k, s)
+	b.useModel(anthropic.ModelClaudeSonnet5_5)
+	errs := captureErrorsLocked(t)
+	sends := installSends(b.tgBot.(*MockTelegramClient), nil)
+	proofTurns(t, b, 57, "what is in v1?", "bye")
+	require.Equal(t, 3, s.requests())
+	assert.Contains(t, s.body(2), `"role":"system"`)
+	require.True(t, b.proofs.isProven(anthropic.ModelClaudeSonnet5_5), "turn 2's request held a system message and was accepted")
+
+	proofTurns(t, b, 59, "again")
+	require.Equal(t, 4, s.requests(), "no fallback retry")
+	assert.Contains(t, s.body(3), `"role":"system"`)
+	assert.Zero(t, s.canaryCount(), "no canary")
+	assert.False(t, b.proofs.isSwitched(anthropic.ModelClaudeSonnet5_5))
+	assert.Zero(t, fallbackLogged(errs.String()))
+	assert.Contains(t, lastSent(t, sends), "a refusal of its own")
+}
+
+// HC2-1 ruling 4: the switch is the model's. Claude Sonnet 5.5's canary
+// refused and its retry accepted switch Sonnet 5.5 alone: the next turn,
+// on Claude Opus 5.5, shows the record as a system message, and the
+// switch's log line names Sonnet 5.5.
+func TestSystemProof_TheSwitchIsPerModel(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	k := chatKey(ownerChat)
+	s := &srStub{hold: -1, canary: refusalOf("refused"), refuse: map[int]srRefusal{2: refusalOf("refused")}, streams: [][]string{
+		callsOf("a", viewFramesToolName, frameAt("v1", 1, 1, 1)), answer("A cat."), nil, answer("Bye."), answer("Again."), answer("Once more."),
+	}}
+	b, _ := srBot(t, k, s)
+	b.useModel(anthropic.ModelClaudeSonnet5_5)
+	errs := captureErrorsLocked(t)
+	sends := installSends(b.tgBot.(*MockTelegramClient), nil)
+	proofTurns(t, b, 57, "what is in v1?", "bye")
+	require.Equal(t, 4, s.requests())
+	require.True(t, b.proofs.isSwitched(anthropic.ModelClaudeSonnet5_5))
+	assert.Equal(t, 1, switchLogged(errs.String()))
+	assert.Contains(t, errs.String(), "model claude-sonnet-5-5 refused")
+
+	b.useModel(anthropic.ModelClaudeOpus5_5)
+	proofTurns(t, b, 59, "again")
+	require.Equal(t, 5, s.requests())
+	assert.Contains(t, s.body(4), `"model":"claude-opus-5-5"`)
+	assert.Contains(t, s.body(4), systemJSON(shownBefore("v1 0:01.0 (1 frame)")), "Opus 5.5 is not switched")
+	assert.False(t, b.proofs.isSwitched(anthropic.ModelClaudeOpus5_5))
+	assert.True(t, b.proofs.isProven(anthropic.ModelClaudeOpus5_5))
+
+	b.useModel(anthropic.ModelClaudeSonnet5_5)
+	proofTurns(t, b, 60, "once more")
+	require.Equal(t, 6, s.requests())
+	assert.NotContains(t, s.body(5), `"role":"system"`, "Sonnet 5.5 still is")
+	assert.Equal(t, 1, s.canaryCount())
+	_, sent := sends.snapshot()
+	assert.Equal(t, []string{"A cat.", "Bye.", "Again.", "Once more."}, sent)
+}
+
+// HC2-1 ruling 3, the cap: one canary a model at a time. Two calls refused
+// at once both wait for the one canary in flight; a third call, which ends
+// while it waits (a Stop), fails its turn at once, the canary going on.
+// Once the canary is accepted, the two fail with their own errors, and
+// nothing falls back.
+func TestSystemProof_OneCanaryAModelAtATime(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	k := chatKey(ownerChat)
+	refused := refusalOf("refused on its own")
+	s := &srStub{hold: -1, canaryHold: make(chan struct{}), refuse: map[int]srRefusal{0: refused, 1: refused, 2: refused}, streams: [][]string{nil}}
+	b, _ := srBot(t, k, s)
+	b.useModel(anthropic.ModelClaudeSonnet5_5)
+	errs := captureErrorsLocked(t)
+	reply := b.createMessage(k, 0, "", "assistant", "A cat.", false)
+	reply.LookupNote = recordOf("v1 0:01.0 (1 frame)")
+	messages := b.buildContextMessages([]Message{b.createMessage(k, owner.ID, "owner", "user", "look", true), reply,
+		b.createMessage(k, owner.ID, "owner", "user", "and?", true)})
+
+	type result struct {
+		reply string
+		err   error
+	}
+	call := func(ctx context.Context) <-chan result {
+		done := make(chan result, 1)
+		go func() {
+			got, err := b.getAnthropicResponse(ctx, k, messages, false, "owner", "", "", false, "en", 0, replySinks{})
+			done <- result{got, err}
+		}()
+		return done
+	}
+	waitFor := func(requests, canaries int) {
+		require.Eventually(t, func() bool { return s.requests() == requests && s.canaryCount() == canaries },
+			5*time.Second, 10*time.Millisecond, "%d requests, %d canaries", requests, canaries)
+	}
+	first, second := call(t.Context()), call(t.Context())
+	waitFor(2, 1)
+	stopped, stop := context.WithCancel(t.Context())
+	third := call(stopped)
+	waitFor(3, 1)
+	time.Sleep(300 * time.Millisecond)
+	assert.Equal(t, 1, s.canaryCount(), "one canary in flight for the model")
+	stop()
+	select {
+	case r := <-third:
+		require.Error(t, r.err, "the call that ended while it waited fails")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stopped call still waits for the canary")
+	}
+	assert.Contains(t, errs.String(), "the call ended before the canary to claude-sonnet-5-5 came back: no fallback")
+
+	close(s.canaryHold)
+	for _, done := range []<-chan result{first, second} {
+		select {
+		case r := <-done:
+			require.Error(t, r.err)
+			assert.Contains(t, r.err.Error(), "refused on its own", "the call's own error")
+		case <-time.After(10 * time.Second):
+			t.Fatal("a call still waits for the canary")
+		}
+	}
+	assert.Equal(t, 3, s.requests(), "no fallback retry")
+	assert.Equal(t, 1, s.canaryCount())
+	assert.True(t, b.proofs.isProven(anthropic.ModelClaudeSonnet5_5))
+	assert.Equal(t, 2, strings.Count(errs.String(), "the canary to claude-sonnet-5-5 took one"))
+}
+
+// The proofs are the process's: the bots main runs (processBots.newBot)
+// share one, so a model one bot's call proved is proven for the other.
+func TestSystemProof_TheBotsMainMakesShareTheProofs(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	template, _ := setupBotForTest(t, 123)
+	shared := newProcessBots(nil, configsNotRun{})
+	var bots []*Bot
+	for _, id := range []string{"proof-a", "proof-b"} {
+		cfg := template.config
+		cfg.ID = id
+		b, err := shared.newBot(template.db, cfg, template.clock, template.tgBot)
+		require.NoError(t, err)
+		bots = append(bots, b)
+	}
+	require.Same(t, bots[0].proofs, bots[1].proofs)
+	require.NotSame(t, template.proofs, bots[0].proofs, "a bot made alone has its own")
+	bots[0].proofs.prove(anthropic.ModelClaudeOpus5_5)
+	assert.True(t, bots[1].proofs.isProven(anthropic.ModelClaudeOpus5_5))
+	assert.False(t, template.proofs.isProven(anthropic.ModelClaudeOpus5_5))
+}

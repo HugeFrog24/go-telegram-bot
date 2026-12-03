@@ -964,17 +964,24 @@ func recordsInVoice(body []byte) []string {
 // refuseSystem has a status, every request that holds a role:"system"
 // message, which gets that refusal (a model that takes none). Every
 // request's body goes through the placement checker, and, while bot (when
-// set) has not switched and the request is not of a call that fell back
-// (fallingBack), recordsInVoice.
+// set) has not switched the request's model and the request is not of a
+// call that fell back (fallingBack), recordsInVoice. The canaries
+// (canaryParams) are apart: they take no request's number and no stream;
+// each gets canary when it has a status, else refuseSystem when it has
+// one, else a stream that begins (accepted), once canaryHold (when set)
+// is closed, or nothing if the canary ends first.
 type srStub struct {
 	streams      [][]string
 	hold         int
 	split        int
 	refuse       map[int]srRefusal
 	refuseSystem srRefusal
+	canary       srRefusal
+	canaryHold   chan struct{}
 	bot          *Bot
 	mu           sync.Mutex
 	bodies       [][]byte
+	canaries     [][]byte
 	// fallingBack: a request that held a system message was refused with a
 	// 400, and none that holds one has come since: the requests since are
 	// the fallback's retry and the rest of its call (the self-heal's
@@ -1006,6 +1013,10 @@ func (s *srStub) serve(t *testing.T) string {
 			return
 		}
 		body, _ := io.ReadAll(r.Body)
+		if isCanary(body) {
+			s.serveCanary(t, w, r, body)
+			return
+		}
 		holdsSystem := strings.Contains(string(body), `"role":"system"`)
 		s.mu.Lock()
 		n := len(s.bodies)
@@ -1020,7 +1031,7 @@ func (s *srStub) serve(t *testing.T) string {
 		for _, wrong := range systemPlacement(body) {
 			t.Errorf("request %d: a system message out of its place: %s", n, wrong)
 		}
-		if s.bot != nil && !s.bot.recordsInReply.Load() && !fellBack {
+		if s.bot != nil && !s.bot.proofs.isSwitched(modelOf(body)) && !fellBack {
 			for _, wrong := range recordsInVoice(body) {
 				t.Errorf("request %d: %s", n, wrong)
 			}
@@ -1055,10 +1066,82 @@ func (s *srStub) serve(t *testing.T) string {
 	return srv.URL
 }
 
+// serveCanary answers a canary (srStub).
+func (s *srStub) serveCanary(t *testing.T, w http.ResponseWriter, r *http.Request, body []byte) {
+	s.mu.Lock()
+	s.canaries = append(s.canaries, body)
+	refusal, hold := s.canary, s.canaryHold
+	if refusal.status == 0 {
+		refusal = s.refuseSystem
+	}
+	s.mu.Unlock()
+	for _, wrong := range systemPlacement(body) {
+		t.Errorf("the canary: a system message out of its place: %s", wrong)
+	}
+	if hold != nil {
+		select {
+		case <-hold:
+		case <-r.Context().Done():
+			return
+		}
+	}
+	if refusal.status != 0 {
+		for key, value := range refusal.header {
+			w.Header().Set(key, value)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(refusal.status)
+		_, _ = io.WriteString(w, refusal.body)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	_, _ = io.WriteString(w, sseFrames(evStream(evMessageEnd("max_tokens"))))
+}
+
 func (s *srStub) requests() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.bodies)
+}
+
+// canaryCount is how many canaries the stub got.
+func (s *srStub) canaryCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.canaries)
+}
+
+// isCanary reports whether body is a canary's (canaryParams): max_tokens 1
+// and the canary's system text.
+func isCanary(body []byte) bool {
+	var req struct {
+		MaxTokens int `json:"max_tokens"`
+		Messages  []struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	if json.Unmarshal(body, &req) != nil || req.MaxTokens != 1 {
+		return false
+	}
+	for _, m := range req.Messages {
+		for _, block := range m.Content {
+			if block.Text == canarySystemText {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// modelOf is the model a request body names, "" for none.
+func modelOf(body []byte) string {
+	var req struct {
+		Model string `json:"model"`
+	}
+	_ = json.Unmarshal(body, &req)
+	return req.Model
 }
 
 func (s *srStub) body(i int) string {
@@ -1180,10 +1263,12 @@ var systemRefusals = map[string]srRefusal{
 	"an unknown role":          refusalOf(`messages: Unexpected role \"system\". The Messages API accepts a top-level ` + "`system`" + ` parameter, not \"system\" as an input message role.`),
 }
 
-// switchLogged and fallbackLogged count the log lines of the bot's switch to
-// records in their replies (recordsToReplies, once a process) and of the
-// fallback's retry (getAnthropicResponse, once a call at most).
-func switchLogged(logs string) int { return strings.Count(logs, "refused a role:\"system\" message") }
+// switchLogged and fallbackLogged count the log lines of a model's switch
+// to records in their replies (recordsToReplies, once a model a process)
+// and of the fallback's retry (fallBack, once a call at most).
+func switchLogged(logs string) int {
+	return strings.Count(logs, "refused a role:\"system\" message in the canary, then took the retry with the records in their replies")
+}
 
 func fallbackLogged(logs string) int {
 	return strings.Count(logs, "retrying once with the records in their replies")
@@ -1196,11 +1281,12 @@ const inReplyAfterTurn1 = `[{"content":[{"text":"what is in v1?","type":"text"}]
 
 // U1 (blind r3 #1, scoped r3 F1): a model the list says takes system
 // messages refuses every request that holds one, in each of the ways
-// systemRefusals reads. Whatever the wording, the turn whose request held
-// the record falls back on that same turn: the request is retried once with
-// the record in its reply, which is accepted and answers; the bot switches
-// (logged once), and the next turn's request shows the record in its reply
-// at once, refused for nothing.
+// systemRefusals reads, the canary too (HC2-1). Whatever the wording, the
+// turn whose request held the record falls back on that same turn: the
+// canary is refused, and the request is retried once with the record in
+// its reply, which is accepted and answers; the model switches (logged
+// once), and the next turn's request shows the record in its reply at
+// once, refused for nothing, and sends no canary.
 func TestLookupRecord_ASystemRefusalFallsBackOnce(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	for wording, refusal := range systemRefusals {
 		t.Run(wording, func(t *testing.T) {
@@ -1220,9 +1306,10 @@ func TestLookupRecord_ASystemRefusalFallsBackOnce(t *testing.T) { //NOSONAR go:S
 			waitAllIdle(t, b)
 
 			require.Equal(t, 4, s.requests(), "the refused request and one retry, on the same turn")
+			assert.Equal(t, 1, s.canaryCount(), "the canary, refused")
 			assert.Contains(t, s.body(2), `"role":"system"`, "the refused request held the record as a system message")
 			assert.Equal(t, inReplyAfterTurn1+lastUserJSON("bye")+"]", messagesOf(t, s.body(3)), "the retry holds it in the reply")
-			assert.True(t, b.recordsInReply.Load(), "the retry was accepted: the bot switched")
+			assert.True(t, b.proofs.isSwitched(anthropic.ModelClaudeSonnet5_5), "the retry was accepted: the model switched")
 			assert.Equal(t, 1, switchLogged(errs.String()), "logged once: %s", errs.String())
 			assert.Equal(t, 1, fallbackLogged(errs.String()))
 			_, sent := sends.snapshot()
@@ -1231,6 +1318,7 @@ func TestLookupRecord_ASystemRefusalFallsBackOnce(t *testing.T) { //NOSONAR go:S
 			b.handleUpdate(context.Background(), nil, directText(59, owner, "again"))
 			waitAllIdle(t, b)
 			require.Equal(t, 5, s.requests(), "no refusal: the records go in their replies at once")
+			assert.Equal(t, 1, s.canaryCount(), "no canary more")
 			assert.NotContains(t, s.body(4), `"role":"system"`)
 			assert.True(t, strings.HasPrefix(messagesOf(t, s.body(4)), inReplyAfterTurn1))
 			_, sent = sends.snapshot()
@@ -1241,13 +1329,13 @@ func TestLookupRecord_ASystemRefusalFallsBackOnce(t *testing.T) { //NOSONAR go:S
 	}
 }
 
-// U1: the fallback's retry is refused too. That is an ordinary failure: the
-// turn's error reply, which reports the retry's error, not the first one's;
-// nothing switches, and the next turn's request holds the record as a system
-// message again.
+// U1: the canary refused, the fallback's retry is refused too. That is an
+// ordinary failure: the turn's error reply, which reports the retry's
+// error, not the first one's nor the canary's; nothing switches, and the
+// next turn's request holds the record as a system message again.
 func TestLookupRecord_ARefusedFallbackRetrySwitchesNothing(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	k := chatKey(ownerChat)
-	s := &srStub{hold: -1, refuse: map[int]srRefusal{2: refusalOf("the first refusal"), 3: refusalOf("the second refusal")}, streams: [][]string{
+	s := &srStub{hold: -1, canary: refusalOf("the canary's refusal"), refuse: map[int]srRefusal{2: refusalOf("the first refusal"), 3: refusalOf("the second refusal")}, streams: [][]string{
 		callsOf("a", viewFramesToolName, frameAt("v1", 1, 1, 1)), answer("A cat."), nil, nil, answer("Again."),
 	}}
 	b, _ := srBot(t, k, s)
@@ -1260,9 +1348,10 @@ func TestLookupRecord_ARefusedFallbackRetrySwitchesNothing(t *testing.T) { //NOS
 		waitAllIdle(t, b)
 	}
 	require.Equal(t, 4, s.requests(), "the refused request and one retry")
+	assert.Equal(t, 1, s.canaryCount())
 	assert.Contains(t, s.body(2), `"role":"system"`)
 	assert.Equal(t, inReplyAfterTurn1+lastUserJSON("bye")+"]", messagesOf(t, s.body(3)), "the retry holds the record in the reply")
-	assert.False(t, b.recordsInReply.Load(), "the retry was refused: nothing switches")
+	assert.False(t, b.proofs.isSwitched(anthropic.ModelClaudeSonnet5_5), "the retry was refused: nothing switches")
 	assert.Zero(t, switchLogged(errs.String()))
 	assert.Equal(t, 1, fallbackLogged(errs.String()))
 	_, sent := sends.snapshot()
@@ -1270,6 +1359,7 @@ func TestLookupRecord_ARefusedFallbackRetrySwitchesNothing(t *testing.T) { //NOS
 	assert.Contains(t, sent[1], "Anthropic API error 400", "the turn's error reply, as for any failed call")
 	assert.Contains(t, sent[1], "the second refusal", "the retry's error is the call's")
 	assert.NotContains(t, sent[1], "the first refusal")
+	assert.NotContains(t, sent[1], "the canary's refusal")
 
 	b.handleUpdate(context.Background(), nil, directText(59, owner, "again"))
 	waitAllIdle(t, b)
@@ -1315,8 +1405,9 @@ func TestLookupRecord_ARefusalWithNoSystemMessageIsNotRetried(t *testing.T) { //
 				waitAllIdle(t, b)
 			}
 			require.Equal(t, refused+1, s.requests(), "the refused request alone: no retry")
+			assert.Zero(t, s.canaryCount(), "no canary")
 			assert.NotContains(t, s.body(refused), `"role":"system"`)
-			assert.False(t, b.recordsInReply.Load())
+			assert.False(t, b.proofs.isSwitched(c.model))
 			assert.Zero(t, fallbackLogged(errs.String()))
 			_, sent := sends.snapshot()
 			require.NotEmpty(t, sent)
@@ -1328,12 +1419,12 @@ func TestLookupRecord_ARefusalWithNoSystemMessageIsNotRetried(t *testing.T) { //
 // U1, the blind r3 review's P2: a 400 unrelated to the system role whose
 // body holds the words the round-3 fallback matched no longer matters: the
 // same 400 with and without them does the same. Either way the request
-// held a system message, so it falls back, and the retry, accepted,
-// switches the bot: the outcome decides.
+// held a system message, so, its canary refused, it falls back, and the
+// retry, accepted, switches the model: the outcomes decide.
 func TestLookupRecord_BlindP2_APhraseInAnUnrelatedRefusalNoLongerMatters(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	outcome := func(message string) string {
 		k := chatKey(ownerChat)
-		s := &srStub{hold: -1, refuse: map[int]srRefusal{2: refusalOf(message)},
+		s := &srStub{hold: -1, canary: refusalOf("refused"), refuse: map[int]srRefusal{2: refusalOf(message)},
 			streams: [][]string{callsOf("a", viewFramesToolName, frameAt("v1", 1, 1, 1)), answer("A cat."), nil, answer("Bye.")}}
 		b, _ := srBot(t, k, s)
 		b.useModel(anthropic.ModelClaudeSonnet5_5)
@@ -1345,7 +1436,7 @@ func TestLookupRecord_BlindP2_APhraseInAnUnrelatedRefusalNoLongerMatters(t *test
 		}
 		_, sent := sends.snapshot()
 		return fmt.Sprintf("requests %d, the retry %s, switched %v, logged %d, sent %q", s.requests(), messagesOf(t, s.body(s.requests()-1)),
-			b.recordsInReply.Load(), switchLogged(errs.String()), sent)
+			b.proofs.isSwitched(anthropic.ModelClaudeSonnet5_5), switchLogged(errs.String()), sent)
 	}
 	with := outcome("messages.2.content.0.text: echoed: role 'system' is not supported")
 	without := outcome("messages.2.content.0.text: echoed: something else")
@@ -1355,10 +1446,10 @@ func TestLookupRecord_BlindP2_APhraseInAnUnrelatedRefusalNoLongerMatters(t *test
 }
 
 // U1, the bound: one fallback retry a call, then nothing more. When every
-// request is refused, the call makes the refused request and its one retry,
-// then fails. When the retry is accepted and the call goes on (a lookup), a
-// later 400 of the call is an ordinary failure: that request holds no
-// system message.
+// request is refused, the canary too, the call makes the refused request
+// and its one retry, then fails. When the retry is accepted and the call
+// goes on (a lookup), a later 400 of the call is an ordinary failure: that
+// request holds no system message.
 func TestLookupRecord_OneFallbackRetryACall(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	refused := refusalOf("refused")
 	for _, c := range []struct {
@@ -1376,7 +1467,7 @@ func TestLookupRecord_OneFallbackRetryACall(t *testing.T) { //NOSONAR go:S100 --
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			k := chatKey(ownerChat)
-			s := &srStub{hold: -1, refuse: c.refuse, streams: c.streams}
+			s := &srStub{hold: -1, canary: refused, refuse: c.refuse, streams: c.streams}
 			b, _ := srBot(t, k, s)
 			b.useModel(anthropic.ModelClaudeSonnet5_5)
 			errs := captureErrorsLocked(t)
@@ -1389,7 +1480,8 @@ func TestLookupRecord_OneFallbackRetryACall(t *testing.T) { //NOSONAR go:S100 --
 			for i := 3; i < c.requests; i++ {
 				assert.NotContains(t, s.body(i), `"role":"system"`, "request %d", i)
 			}
-			assert.Equal(t, c.switched, b.recordsInReply.Load())
+			assert.Equal(t, c.switched, b.proofs.isSwitched(anthropic.ModelClaudeSonnet5_5))
+			assert.Equal(t, 1, s.canaryCount())
 			assert.Equal(t, 1, fallbackLogged(errs.String()))
 			_, sent := sends.snapshot()
 			require.Len(t, sent, 2)
@@ -1399,14 +1491,15 @@ func TestLookupRecord_OneFallbackRetryACall(t *testing.T) { //NOSONAR go:S100 --
 }
 
 // U1 beside the self-heal of dead files, whose failure is a 404, not a 400:
-// each has its own branch, whichever comes first, the fallback once a call,
-// the heals within their bound, neither counted against the other. A dead
-// file first: healed in place, then the system message's refusal, whose
-// retry carries the heal too (both forms share the user messages) and is
-// accepted: the bot switches. The refusal first: the retry, every record
-// in its reply, meets the dead file and is healed in turn; the healed
-// request is accepted, but it is the self-heal's retry, not the
-// fallback's, so nothing switches (the next call's own fallback would).
+// each has its own branch, whichever comes first, the fallback once a call
+// (its canary refused), the heals within their bound, neither counted
+// against the other. A dead file first: healed in place, then the system
+// message's refusal, whose retry carries the heal too (both forms share the
+// user messages) and is accepted: the model switches. The refusal first:
+// the retry, every record in its reply, meets the dead file and is healed
+// in turn; the healed request is accepted, but it is the self-heal's
+// retry, not the fallback's, so nothing switches (the next call's own
+// fallback would).
 func TestLookupRecord_TheFallbackBesideTheSelfHeal(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	notFound := srRefusal{status: http.StatusNotFound, body: `{"type":"error","error":{"type":"not_found_error","message":"File not found: file_dead"}}`}
 	for _, c := range []struct {
@@ -1419,7 +1512,7 @@ func TestLookupRecord_TheFallbackBesideTheSelfHeal(t *testing.T) { //NOSONAR go:
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			k := chatKey(ownerChat)
-			s := &srStub{hold: -1, refuse: c.refuse, streams: [][]string{nil, nil, answer("Seen.")}}
+			s := &srStub{hold: -1, canary: refusalOf("refused"), refuse: c.refuse, streams: [][]string{nil, nil, answer("Seen.")}}
 			b, _ := srBot(t, k, s)
 			b.useModel(anthropic.ModelClaudeSonnet5_5)
 			errs := captureErrorsLocked(t)
@@ -1440,7 +1533,8 @@ func TestLookupRecord_TheFallbackBesideTheSelfHeal(t *testing.T) { //NOSONAR go:
 			assert.Contains(t, last, imageGoneText)
 			assert.NotContains(t, last, `"role":"system"`)
 			assert.Contains(t, last, jsonString(shownAfter("v1 0:01.0 (1 frame)")), "every record in its reply")
-			assert.Equal(t, c.switched, b.recordsInReply.Load())
+			assert.Equal(t, c.switched, b.proofs.isSwitched(anthropic.ModelClaudeSonnet5_5))
+			assert.Equal(t, 1, s.canaryCount())
 			assert.Equal(t, 1, fallbackLogged(errs.String()))
 			assert.Equal(t, 1, strings.Count(errs.String(), "self-heal: replaced dead file_id file_dead"))
 		})
@@ -1449,22 +1543,27 @@ func TestLookupRecord_TheFallbackBesideTheSelfHeal(t *testing.T) { //NOSONAR go:
 
 // U1 and U2: in a full window on a model on the list, the request starts
 // with a reply whose question the window dropped: its record is left out,
-// the next reply's is a system message. That request refused, its retry
-// shows every record after its reply's text, the one left out included,
-// round 2's form byte for byte.
+// the next reply's is a system message. That request refused, its canary
+// too, its retry shows every record after its reply's text, the one left
+// out included, round 2's form byte for byte. The first two turns go to
+// Claude Sonnet 5, off the list, so that no request of theirs proves
+// Sonnet 5.5, which the third turn's go to.
 func TestLookupRecord_TheFallbackRetryShowsEveryRecord(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	k := chatKey(ownerChat)
-	s := &srStub{hold: -1, refuse: map[int]srRefusal{4: refusalOf("refused")}, streams: [][]string{
+	s := &srStub{hold: -1, canary: refusalOf("refused"), refuse: map[int]srRefusal{4: refusalOf("refused")}, streams: [][]string{
 		callsOf("a", viewFramesToolName, frameAt("v1", 1, 1, 1)), answer("A cat."),
 		callsOf("b", viewFramesToolName, frameAt("v1", 2, 2, 1)), answer("A dog."),
 		nil, answer("Bye."),
 	}}
 	b, _ := srBot(t, k, s)
-	b.useModel(anthropic.ModelClaudeSonnet5_5)
+	b.useModel(anthropic.ModelClaudeSonnet5)
 	b.memorySize = 2 // a window of four messages
 	_ = captureErrorsLocked(t)
 	sends := installSends(b.tgBot.(*MockTelegramClient), nil)
 	for i, q := range []string{"what is in v1?", "and at 2 s?", "bye"} {
+		if i == 2 {
+			b.useModel(anthropic.ModelClaudeSonnet5_5)
+		}
 		b.handleUpdate(context.Background(), nil, directText(57+i, owner, q))
 		waitAllIdle(t, b)
 	}
@@ -1476,7 +1575,8 @@ func TestLookupRecord_TheFallbackRetryShowsEveryRecord(t *testing.T) { //NOSONAR
 	assert.NotContains(t, s.body(4), first)
 	assert.Equal(t, "["+replyJSON("A cat.", shownAfter(first))+","+userJSON("and at 2 s?")+","+replyJSON("A dog.", shownAfter(second))+","+lastUserJSON("bye")+"]",
 		messagesOf(t, s.body(5)), "the retry shows every record, the one left out included")
-	assert.True(t, b.recordsInReply.Load())
+	assert.Equal(t, 1, s.canaryCount())
+	assert.True(t, b.proofs.isSwitched(anthropic.ModelClaudeSonnet5_5))
 	_, sent := sends.snapshot()
 	assert.Equal(t, []string{"A cat.", "A dog.", "Bye."}, sent)
 }
@@ -1484,7 +1584,8 @@ func TestLookupRecord_TheFallbackRetryShowsEveryRecord(t *testing.T) { //NOSONAR
 // S2, the list (the docs, read 2026-12-01): exactly these eleven models take
 // a mid-conversation system message, by their whole ID; Claude Sonnet 5 does
 // not, though its ID is a prefix of Sonnet 5.5's, and no older model or other
-// spelling does; and none does once the API refused one of the bot's.
+// spelling does; a model switched to the records in their replies no longer
+// does, and its switch changes nothing for the others (HC2-1).
 func TestRecordsAsSystem_TheModelList(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _ := setupBotForTest(t, 123)
 	taken := []string{"claude-opus-5", "claude-opus-5-5", "claude-opus-4-8", "claude-fable-5", "claude-fable-5-1", "claude-fable-5-2",
@@ -1498,9 +1599,12 @@ func TestRecordsAsSystem_TheModelList(t *testing.T) { //NOSONAR go:S100 -- under
 		"claude-sonnet-5-5-20261201", "claude-opus-5-", "claude-haiku-5", "CLAUDE-SONNET-5-5", " claude-sonnet-5-5", ""} {
 		assert.False(t, b.recordsAsSystem(model), model)
 	}
-	b.recordsInReply.Store(true)
+	require.True(t, b.proofs.toReplies(anthropic.ModelClaudeSonnet5_5))
+	assert.False(t, b.recordsAsSystem(anthropic.ModelClaudeSonnet5_5), "once switched, for the rest of the process")
 	for _, model := range taken {
-		assert.False(t, b.recordsAsSystem(model), "after a refusal, for the rest of the process: %s", model)
+		if model != anthropic.ModelClaudeSonnet5_5 {
+			assert.True(t, b.recordsAsSystem(model), "another model's switch changes nothing: %s", model)
+		}
 	}
 }
 

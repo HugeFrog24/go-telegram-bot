@@ -78,18 +78,21 @@ func main() {
 
 // processBots is what the bots of one process share: the sweep of the
 // bots of the database no config here runs, which one of those that run
-// takes on (scoped H-B1 M7), and the registry of the Business connections
+// takes on (scoped H-B1 M7), the registry of the Business connections
 // every one of them serves, so that no two of them answer each other's
-// businesses (L6).
+// businesses (L6), and what is known per model of its taking a
+// role:"system" message (systemProofs), so that a model is proven, sent a
+// canary or switched once for the process, whichever bot's call it was.
 type processBots struct {
 	orphans *orphanSweep
 	peers   *peerRegistry
+	proofs  *systemProofs
 }
 
 // newProcessBots is what the bots of a process running configs share, with
 // the configs it found and does not run.
 func newProcessBots(configs []BotConfig, notRun configsNotRun) processBots {
-	return processBots{orphans: newOrphanSweep(configs, notRun), peers: newPeerRegistry()}
+	return processBots{orphans: newOrphanSweep(configs, notRun), peers: newPeerRegistry(), proofs: newSystemProofs()}
 }
 
 // newBot is the bot of cfg (NewBot), sharing what the process's bots share.
@@ -101,6 +104,6 @@ func (p processBots) newBot(db *gorm.DB, cfg BotConfig, clock Clock, tgClient Te
 		p.orphans.startFailed(cfg.ID)
 		return nil, err
 	}
-	bot.orphans, bot.peers = p.orphans, p.peers
+	bot.orphans, bot.peers, bot.proofs = p.orphans, p.peers, p.proofs
 	return bot, nil
 }

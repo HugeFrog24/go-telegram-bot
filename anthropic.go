@@ -176,28 +176,33 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 		msg, streamErr := b.streamMessages(ctx, params, a)
 		if msg.ID != "" {
 			sent = carried // the API accepted the request: its stream began
+			if slices.ContainsFunc(params.Messages, isSystemMessage) {
+				b.proofs.prove(params.Model) // the model takes a system message
+			}
 			if recordsRetry {
 				b.recordsToReplies(k, params.Model) // the fallback's retry was accepted
 			}
 		}
 		recordsRetry = false
 		if streamErr != nil {
-			if recordsRefused(streamErr, params.Messages) {
+			if recordsRefused(streamErr, params.Messages) && b.fallBack(ctx, k, params.Model, streamErr) {
 				// A 400 to a request that holds a system message, whatever it
-				// says: the call retries once with every record after its
-				// reply's text, the ones left out included (recordsInReplies
-				// of whole), round 2's form, which every model takes. That
-				// history holds no system message, nor does resumed, so no
-				// later request of the call can be refused so: one such retry
-				// a call at most, never a loop. The bot switches to that form
-				// only once that retry is accepted (recordsToReplies). Any
-				// error of the retry's goes on as any request's (selfHeal,
-				// below), and nothing switches: a 404 of a dead file is
-				// healed and retried, a refusal is an ordinary failure, the
-				// retry's error the call's. Not counted against the file
-				// retries, nor they against it.
-				ErrorLogger.Printf("[%s] a request to %s with a role:\"system\" message was refused (chat %v): %v; retrying once with the records in their replies",
-					b.config.ID, params.Model, k, streamErr)
+				// says, to a model no request holding one was accepted by
+				// since the process started, this call's earlier ones
+				// included, and whose canary was refused too (fallBack): the
+				// call retries once with every record after its reply's text,
+				// the ones left out included (recordsInReplies of whole),
+				// round 2's form, which every model takes. That history holds
+				// no system message, nor does resumed, so no later request of
+				// the call can be refused so: one such retry a call at most,
+				// never a loop. The model switches to that form only once
+				// that retry is accepted (recordsToReplies). Any error of the
+				// retry's goes on as any request's (selfHeal, below), and
+				// nothing switches: a 404 of a dead file is healed and
+				// retried, a refusal is an ordinary failure, the retry's
+				// error the call's. Not counted against the file retries,
+				// nor they against it. Any other such 400 goes on as any
+				// request's error too: the call fails with it.
 				history, recordsRetry = recordsInReplies(whole), true
 				continue
 			}
@@ -352,11 +357,11 @@ var systemMessageModels = map[anthropic.Model]bool{
 }
 
 // recordsAsSystem reports whether a request to model shows the records of
-// frame lookups in role:"system" messages: model takes them, and this bot
-// has not switched to showing them in their replies since the process
-// started (recordsToReplies).
+// frame lookups in role:"system" messages: model takes them, and model has
+// not been switched to showing them in their replies since the process
+// started (recordsToReplies). Another model's switch changes nothing here.
 func (b *Bot) recordsAsSystem(model anthropic.Model) bool {
-	return systemMessageModels[model] && !b.recordsInReply.Load()
+	return systemMessageModels[model] && !b.proofs.isSwitched(model)
 }
 
 // placeRecords is messages, as buildContextMessages built them (each
@@ -365,8 +370,8 @@ func (b *Bot) recordsAsSystem(model anthropic.Model) bool {
 // takes a system message, and nowhere else, for a model that takes them
 // (recordsInSystem; the user's decision of 2026-12-01, "leave it out": the
 // record never in the reply's own voice there); every one after its
-// reply's text, round 2's form, for any other model, and for every model
-// once this bot switched (recordsInReplies). messages is left as it is.
+// reply's text, round 2's form, for any other model, and for a model once
+// it was switched (recordsInReplies). messages is left as it is.
 func (b *Bot) placeRecords(model anthropic.Model, messages []anthropic.BetaMessageParam) []anthropic.BetaMessageParam {
 	if b.recordsAsSystem(model) {
 		return recordsInSystem(messages)
@@ -378,23 +383,25 @@ func (b *Bot) placeRecords(model anthropic.Model, messages []anthropic.BetaMessa
 // messages hold a role:"system" message, whatever the error says: the
 // outcome decides (the user's decision of 2026-12-01; the wording of the
 // API's refusal of a system message is documented nowhere, and the SDK
-// gives it no code). getAnthropicResponse then retries once with the
-// records in their replies.
+// gives it no code). getAnthropicResponse then asks fallBack whether to
+// retry once with the records in their replies.
 func recordsRefused(streamErr error, messages []anthropic.BetaMessageParam) bool {
 	var apiErr *anthropic.Error
 	return errors.As(streamErr, &apiErr) && apiErr.StatusCode == http.StatusBadRequest &&
 		slices.ContainsFunc(messages, isSystemMessage)
 }
 
-// recordsToReplies switches the bot to showing the records of frame lookups
-// in their replies (recordsInReply), whatever the model, for the rest of
-// the process: a request of model with a role:"system" message was refused
-// with a 400, and its retry with the records in their replies accepted
-// (getAnthropicResponse). Logged once.
+// recordsToReplies switches model to showing the records of frame lookups
+// in their replies (systemProofs.toReplies) for the rest of the process,
+// unless a request to it holding a role:"system" message was accepted: a
+// request to model holding one was refused with a 400, its canary refused
+// with a 400 too, and the call's retry with the records in their replies
+// accepted (getAnthropicResponse, fallBack). Other models are placed as
+// before. Logged once per model.
 func (b *Bot) recordsToReplies(k convKey, model anthropic.Model) {
-	if b.recordsInReply.CompareAndSwap(false, true) {
-		ErrorLogger.Printf("[%s] model %s refused a role:\"system\" message (chat %v) and took the request with the records in their replies: frame lookup records go in their replies until the bot restarts",
-			b.config.ID, model, k)
+	if b.proofs.toReplies(model) {
+		ErrorLogger.Printf("[%s] model %s refused a role:\"system\" message in the canary, then took the retry with the records in their replies (chat %v): %s's frame lookup records go in their replies until the process restarts; other models are unchanged",
+			b.config.ID, model, k, model)
 	}
 }
 
