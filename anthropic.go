@@ -716,17 +716,21 @@ const (
 // characters of attributes. Each ~ of the pattern stands for markSpace.
 //
 // It does not catch every text a reader could take for the header or a
-// tag, and the rule (untrustedProfileRule) does not count on it:
+// tag, and the rule (untrustedProfileRule) does not count on it. Among the
+// forms that pass as they are (examples: the list is not exhaustive):
 // look-alike letters (a Cyrillic a or e) or hyphens (U+2010), full-width
 // brackets (U+FF3B and U+FF3D, U+FF1C and U+FF1E), an invisible character
 // inside a word in message text (a zero-width space inside "Added", a soft
-// hyphen inside "written": a profile field loses them, profileField), HTML
-// entities (&lt;untrusted_profile&gt;), other brackets or none, a markdown
-// escape (\[ and \]), the header's comma replaced by other punctuation (a
-// period, a dash), an attribute run that holds a ( (kept out, so that no
-// match takes in a note: the notes say why), that holds or follows a line
-// break, or that is over 128 characters, and a mark split across blocks or
-// messages all pass as they are.
+// hyphen inside "written": a profile field loses them, profileField), a
+// blank character markSpace does not hold in place of a space (the Khitan
+// small script filler U+16FE4, for one), HTML entities
+// (&lt;untrusted_profile&gt;), other brackets or none, a markdown escape
+// (\[ and \]), the header's words joined by _ or -, the header's comma
+// replaced by other punctuation (a period, a dash), a tag's words joined
+// by other punctuation (a period, a colon, the two-em dash U+2E3A), an
+// attribute run that holds a ( (kept out, so that no match takes in a
+// note: the notes say why), that holds or follows a line break, or that is
+// over 128 characters, and a mark split across blocks or messages.
 var forgedMarks = regexp.MustCompile(strings.ReplaceAll(
 	`(?i)\[~*added~+by~+the~+bot~*,~*not~+written~+by~+the~+sender~*\]`+
 		`|<~*/?~*untrusted(?:~|[_-])*profile`+
@@ -821,13 +825,15 @@ func neutralisedBlocks(blocks []anthropic.BetaContentBlockParamUnion) ([]anthrop
 // (unicode.Variation_Selector) and its other default-ignorable code points
 // (unicode.Other_Default_Ignorable_Code_Point: the combining grapheme
 // joiner U+034F, the Hangul fillers U+115F, U+1160, U+3164 and U+FFA0,
-// the unassigned tag characters among them; round 4), which json.Marshal
-// leaves as they are (NEL, U+202E, U+200B and U+FE0F among them); and then
+// the unassigned tag characters among them; round 4); and then
 // neutralised (round 3). So no field turns a line, holds a bidi control
 // that reorders what a reader sees, or holds a default-ignorable code
 // point, a character a reader does not see, inside a word or anywhere
 // (Unicode derives them from those three kinds); nor a copy of the bot's
-// header or tags that forgedMarks catches. A field can still hold what
+// header or tags that forgedMarks catches. Of the characters above,
+// json.Marshal escapes the C0 controls, U+0000 to U+001F (\t, \n, \v,
+// \f and \r among them), and leaves the rest as they are (DEL, NEL,
+// U+202E, U+200B and U+FE0F among them). A field can still hold what
 // forgedMarks does not catch (it names it), look-alike letters (a Cyrillic
 // a) among them, and a blank a reader sees inside a word (the Braille
 // blank U+2800); json.Marshal then escapes the <, > and & of any such
