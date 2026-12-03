@@ -13,7 +13,8 @@ import (
 )
 
 // canaryTimeout bounds a canary (sendCanary): one that has not begun to
-// stream by then failed.
+// stream by then failed. It is the canary's only bound: the call that
+// started it does not end it (runCanary).
 const canaryTimeout = 30 * time.Second
 
 // canarySystemText is the role:"system" message of the canary
@@ -31,7 +32,9 @@ const canarySystemText = "This request checks that the model takes a role:\"syst
 //     canary's. A proven model never falls back.
 //   - Before that, a 400 to a request holding a system message is not
 //     taken as a refusal of the system message by itself: the canary
-//     (sendCanary) decides, one per model at a time.
+//     (sendCanary) decides, one per model at a time. It runs on its own
+//     (runCanary), bounded by timeout alone, so no call's end ends it, and
+//     however it ends, a panic included, it settles.
 //   - A model is switched once its canary was refused with a 400 and the
 //     call's retry with the records in their replies then accepted: its
 //     requests show every record in its reply (recordsInReplies) from then
@@ -41,6 +44,9 @@ type systemProofs struct {
 	models map[anthropic.Model]*systemProof
 	// timeout bounds each canary: canaryTimeout, shorter in tests.
 	timeout time.Duration
+	// beforeCanary, nil but in tests, runs as a canary starts, in its
+	// goroutine (runCanary): a test's way to make one panic.
+	beforeCanary func()
 }
 
 // systemProof is what systemProofs holds of one model.
@@ -156,8 +162,11 @@ func (p *systemProofs) settle(model anthropic.Model, run *canaryRun, outcome can
 // with the records in their replies (getAnthropicResponse): only when the
 // model is not proven and its canary is refused with a 400 too. A proven
 // model, a canary accepted, a canary that failed some other way, or a call
-// that ended while it waited for the canary another call sent: no
-// fallback, and the call fails with streamErr. Each outcome is logged.
+// that ended while it waited for the canary: no fallback, and the call
+// fails with streamErr. Each outcome is logged. The canary in flight to
+// the model is the one every such call waits for; the call that finds none
+// starts one (runCanary), which goes on if that call ends, and waits for
+// it as every other call does: until it ends, or the call does.
 func (b *Bot) fallBack(ctx context.Context, k convKey, model anthropic.Model, streamErr error) bool {
 	refused := fmt.Sprintf("[%s] a request to %s holding a role:\"system\" message was refused (chat %v): %v", b.config.ID, model, k, streamErr)
 	if b.proofs.isProven(model) {
@@ -166,8 +175,7 @@ func (b *Bot) fallBack(ctx context.Context, k convKey, model anthropic.Model, st
 	}
 	run, start := b.proofs.canaryFor(model)
 	if start {
-		outcome, err := b.sendCanary(ctx, model)
-		b.proofs.settle(model, run, outcome, err)
+		go b.runCanary(context.WithoutCancel(ctx), model, run)
 	}
 	select {
 	case <-run.done:
@@ -188,6 +196,26 @@ func (b *Bot) fallBack(ctx context.Context, k convKey, model anthropic.Model, st
 	}
 	ErrorLogger.Printf("%s; the canary to %s was refused too (%v): retrying once with the records in their replies", refused, model, run.err)
 	return true
+}
+
+// runCanary sends run, the canary in flight to model (sendCanary), in a
+// goroutine of its own, on ctx, which no call's end cancels
+// (context.WithoutCancel of the starting call's: its values alone), and
+// settles run however the send ends: a panic in it is recovered, logged
+// (logPanic) and settles run as failed, so no caller waits on it for good
+// and the next 400 sends a new canary. The process goes on.
+func (b *Bot) runCanary(ctx context.Context, model anthropic.Model, run *canaryRun) {
+	outcome, err := canaryFailed, errors.New("the canary panicked")
+	defer func() {
+		if r := recover(); r != nil {
+			b.logPanic("the canary to "+string(model), r)
+		}
+		b.proofs.settle(model, run, outcome, err)
+	}()
+	if b.proofs.beforeCanary != nil {
+		b.proofs.beforeCanary()
+	}
+	outcome, err = b.sendCanary(ctx, model)
 }
 
 // sendCanary sends the canary to model (canaryParams), within the proofs'

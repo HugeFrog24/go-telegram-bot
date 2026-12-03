@@ -10,8 +10,10 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -448,4 +450,125 @@ func TestSystemProof_TheBotsMainMakesShareTheProofs(t *testing.T) { //NOSONAR go
 	bots[0].proofs.prove(anthropic.ModelClaudeOpus5_5)
 	assert.True(t, bots[1].proofs.isProven(anthropic.ModelClaudeOpus5_5))
 	assert.False(t, template.proofs.isProven(anthropic.ModelClaudeOpus5_5))
+}
+
+// canaryCall runs one call of b on messages of k in a goroutine: its
+// result comes on the channel it returns.
+type canaryCallResult struct {
+	reply string
+	err   error
+}
+
+func canaryCall(ctx context.Context, b *Bot, k convKey, messages []anthropic.BetaMessageParam) <-chan canaryCallResult {
+	done := make(chan canaryCallResult, 1)
+	go func() {
+		got, err := b.getAnthropicResponse(ctx, k, messages, false, "owner", "", "", false, "en", 0, replySinks{})
+		done <- canaryCallResult{got, err}
+	}()
+	return done
+}
+
+// recordHistory is a history of k whose reply holds a record of frame
+// lookups, so its request holds a role:"system" message: a question, the
+// reply, and question.
+func recordHistory(b *Bot, k convKey, question string) []anthropic.BetaMessageParam {
+	reply := b.createMessage(k, 0, "", "assistant", "A cat.", false)
+	reply.LookupNote = recordOf("v1 0:01.0 (1 frame)")
+	return b.buildContextMessages([]Message{b.createMessage(k, owner.ID, "owner", "user", "look", true), reply,
+		b.createMessage(k, owner.ID, "owner", "user", question, true)})
+}
+
+// awaitCall is the result of a call, which must come within limit.
+func awaitCall(t *testing.T, done <-chan canaryCallResult, limit time.Duration, name string) canaryCallResult {
+	t.Helper()
+	select {
+	case r := <-done:
+		return r
+	case <-time.After(limit):
+		t.Fatalf("%s: no result within %v", name, limit)
+	}
+	return canaryCallResult{}
+}
+
+// Round 2 (blind #3, scoped F9, SP2): the canary is no call's. The call
+// that started it, in one chat, is stopped while it is in flight: that call
+// returns at once, and the canary goes on, so a call waiting on it in
+// another chat gets its outcome, refused, and falls back: its retry with
+// the records in their replies is accepted, and the model is switched.
+func TestSystemProof_AStoppedStarterLeavesTheCanaryToItsWaiters(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	k, other := chatKey(ownerChat), chatKey(groupChatID)
+	refused := refusalOf("refused on its own")
+	s := &srStub{hold: -1, canaryHold: make(chan struct{}), canary: refusalOf("role 'system' is not supported on this model"),
+		refuse: map[int]srRefusal{0: refused, 1: refused}, streams: [][]string{nil, nil, answer("Fell back.")}}
+	b, _ := srBot(t, k, s)
+	b.useModel(anthropic.ModelClaudeSonnet5_5)
+	errs := captureErrorsLocked(t)
+
+	starterCtx, stopStarter := context.WithCancel(t.Context())
+	starter := canaryCall(starterCtx, b, k, recordHistory(b, k, "and?"))
+	require.Eventually(t, func() bool { return s.requests() == 1 && s.canaryCount() == 1 }, 5*time.Second, 10*time.Millisecond)
+	waiter := canaryCall(t.Context(), b, other, recordHistory(b, other, "and then?"))
+	require.Eventually(t, func() bool { return s.requests() == 2 }, 5*time.Second, 10*time.Millisecond)
+	time.Sleep(200 * time.Millisecond) // the waiter is waiting on the canary
+	stopStarter()
+	r := awaitCall(t, starter, 2*time.Second, "the stopped starter")
+	require.Error(t, r.err, "the stopped starter fails its own call")
+	assert.Contains(t, errs.String(), fmt.Sprintf("(chat %v): ", k))
+	assert.Contains(t, errs.String(), "the call ended before the canary to claude-sonnet-5-5 came back: no fallback")
+
+	close(s.canaryHold)
+	w := awaitCall(t, waiter, 10*time.Second, "the waiter")
+	require.NoError(t, w.err)
+	assert.Equal(t, "Fell back.", w.reply)
+	assert.Equal(t, 1, s.canaryCount(), "one canary")
+	require.Equal(t, 3, s.requests(), "the two refused requests and the waiter's retry")
+	assert.NotContains(t, s.body(2), `"role":"system"`, "the retry shows the record in its reply")
+	assert.True(t, b.proofs.isSwitched(anthropic.ModelClaudeSonnet5_5))
+	assert.NotContains(t, errs.String(), "the canary to claude-sonnet-5-5 failed (")
+	assert.Contains(t, errs.String(), fmt.Sprintf("(chat %v): ", other))
+}
+
+// Round 2 (scoped F9): a panic in the canary's send (here the test hook,
+// beforeCanary, panics once) is recovered and logged, the process going
+// on; the canary settles as failed, so neither call waiting on it hangs,
+// and neither falls back; the next 400 sends a new canary, which the model
+// accepts.
+func TestSystemProof_APanickingCanarySettlesAsFailed(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	k, other := chatKey(ownerChat), chatKey(groupChatID)
+	refused := refusalOf("refused on its own")
+	s := &srStub{hold: -1, refuse: map[int]srRefusal{0: refused, 1: refused, 2: refused}, streams: [][]string{nil}}
+	b, _ := srBot(t, k, s)
+	b.useModel(anthropic.ModelClaudeSonnet5_5)
+	errs := captureErrorsLocked(t)
+	release := make(chan struct{})
+	var canaries atomic.Int32
+	b.proofs.beforeCanary = func() {
+		if canaries.Add(1) == 1 {
+			<-release
+			panic("a canary that panics")
+		}
+	}
+
+	first := canaryCall(t.Context(), b, k, recordHistory(b, k, "and?"))
+	require.Eventually(t, func() bool { return s.requests() == 1 && canaries.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+	second := canaryCall(t.Context(), b, other, recordHistory(b, other, "and then?"))
+	require.Eventually(t, func() bool { return s.requests() == 2 }, 5*time.Second, 10*time.Millisecond)
+	time.Sleep(200 * time.Millisecond) // the second call is waiting on the canary
+	close(release)
+	for name, done := range map[string]<-chan canaryCallResult{"the starter": first, "the waiter": second} {
+		r := awaitCall(t, done, 5*time.Second, name)
+		require.Error(t, r.err, name)
+		assert.Contains(t, r.err.Error(), "refused on its own", "%s: its own error", name)
+	}
+	assert.Contains(t, errs.String(), "PANIC recovered in the canary to claude-sonnet-5-5: string")
+	assert.NotContains(t, errs.String(), "a canary that panics", "the panic's value is never logged")
+	assert.Equal(t, 2, strings.Count(errs.String(), "the canary to claude-sonnet-5-5 failed (the canary panicked): no fallback"))
+	assert.Equal(t, 2, s.requests(), "no fallback retry")
+	assert.Zero(t, s.canaryCount(), "the panicking canary sent nothing")
+	assert.False(t, b.proofs.isProven(anthropic.ModelClaudeSonnet5_5))
+
+	r := awaitCall(t, canaryCall(t.Context(), b, k, recordHistory(b, k, "again?")), 5*time.Second, "the next call")
+	require.Error(t, r.err)
+	assert.Equal(t, 1, s.canaryCount(), "the next 400 sends a new canary")
+	assert.True(t, b.proofs.isProven(anthropic.ModelClaudeSonnet5_5), "which the model accepts")
 }
