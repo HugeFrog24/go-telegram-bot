@@ -414,6 +414,8 @@ func TestJudgeToolVersion(t *testing.T) {
 			{"configuration: --disable-liblcevc-dec --enable-liblcevc-dec", "--enable-liblcevc-dec"},
 			{"configuration: --disable-liblcevc_dec --enable-liblcevc_dec", "--enable-liblcevc_dec"},
 			{"configuration: --enable-liblcevc-dec --disable-liblcevc-dec --enable-liblcevc_dec", "--enable-liblcevc_dec"},
+			// The last disable counts, not the first (scoped t9r2 F1, s1).
+			{"configuration: --disable-liblcevc-dec --enable-liblcevc-dec --disable-liblcevc_dec", ""},
 			// A disable inside a quoted value, or with anything after "dec",
 			// is not one.
 			{"configuration: --enable-liblcevc-dec --extra-cflags='-O2 --disable-liblcevc-dec'", "--enable-liblcevc-dec"},
@@ -426,6 +428,14 @@ func TestJudgeToolVersion(t *testing.T) {
 			{"configuration: --enable-liblcevc-dec --disable-liblcevc-dec=1", "--enable-liblcevc-dec"},
 			{"configuration: --enable-liblcevc-dec x--disable-liblcevc-dec", "--enable-liblcevc-dec"},
 			{"configuration: --enable-liblcevc-dec '--disable-liblcevc-dec'", "--enable-liblcevc-dec"},
+			// Inside single quotes a backslash escapes nothing (scoped t9r2
+			// F1, s2), and a double quote is a character, not a close (s7):
+			// the disable stays inside a quoted value. Were a double quote
+			// to close them, the second row's quotes would pair up again,
+			// but the third's disable would come out bare.
+			{`configuration: --enable-liblcevc-dec --extra-cflags='-IC:\' --extra-ldflags='-L --disable-liblcevc-dec x'`, "--enable-liblcevc-dec"},
+			{`configuration: --enable-liblcevc-dec --extra-cflags='"' --extra-libs=' --disable-liblcevc-dec'`, "--enable-liblcevc-dec"},
+			{`configuration: --enable-liblcevc-dec --extra-cflags='" --disable-liblcevc-dec x'`, "--enable-liblcevc-dec"},
 			// An enable counts anywhere, quoted or inside another option's
 			// value, after a disable too.
 			{"configuration: '--enable-liblcevc-dec'", "--enable-liblcevc-dec"},
