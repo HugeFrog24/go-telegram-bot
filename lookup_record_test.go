@@ -355,7 +355,7 @@ func TestLookupBudget_TheRecordNamesTheSuccessfulLookupsAlone(t *testing.T) { //
 		[2]string{viewFramesToolName, frameAt("v1", 60, 90, 3)},
 		[2]string{viewFramesToolName, frameAt("v1", 2, 2, 1)},
 		[2]string{viewFramesToolName, frameAt("v1", 4, 4, 1)})
-	results := resultViews(t, b.runClientTools(t.Context(), k, msg, budget))
+	results := resultViews(t, b.runClientTools(inTurnReadingAll(t.Context(), t, b), k, msg, budget))
 	require.Len(t, results, 8)
 	for i, isErr := range []bool{false, true, true, true, true, false, false, true} {
 		assert.Equal(t, isErr, results[i].IsError, "call %d: %s", i+1, results[i].text())
@@ -370,7 +370,7 @@ func TestLookupBudget_TheRecordNamesTheSuccessfulLookupsAlone(t *testing.T) { //
 	for i := range calls {
 		calls[i] = [2]string{viewFramesToolName, frameAt("v1", float64(i), 0, 1)}
 	}
-	assert.Len(t, resultViews(t, b.runClientTools(t.Context(), k, toolCallMessage(t, calls...), budget)), 25)
+	assert.Len(t, resultViews(t, b.runClientTools(inTurnReadingAll(t.Context(), t, b), k, toolCallMessage(t, calls...), budget)), 25)
 	assert.Equal(t, 25, budget.used)
 	entries := make([]string, maxLookupRecord)
 	for i := range entries {
@@ -2062,7 +2062,7 @@ func TestLookupRecord_SR3_ASingleFramesRecordIsItsRealTime(t *testing.T) { //NOS
 	require.NoError(t, b.db.Model(&Video{}).Where("id = ?", v.ID).Update("duration", 300).Error)
 
 	budget := b.newLookupBudget()
-	results := resultViews(t, b.runClientTools(t.Context(), k,
+	results := resultViews(t, b.runClientTools(inTurnReadingAll(t.Context(), t, b), k,
 		toolCallMessage(t, [2]string{viewFramesToolName, frameAt("v1", 100, 100, 1)}), budget))
 	require.Len(t, results, 1)
 	require.False(t, results[0].IsError, results[0].text())
@@ -2088,7 +2088,7 @@ func TestLookupRecord_SR4_AVideoGoneDuringItsRenderIsNotRecorded(t *testing.T) {
 		return nil
 	})
 	budget := b.newLookupBudget()
-	text, frame, isErr := b.viewFrames(t.Context(), shopChat, viewFramesInput{Video: "v1", Start: 1, End: 1, Count: 1}, budget)
+	text, frame, isErr := b.viewFrames(inTurnReadingAll(t.Context(), t, b), shopChat, viewFramesInput{Video: "v1", Start: 1, End: 1, Count: 1}, budget)
 
 	assert.True(t, isErr)
 	assert.Equal(t, "video v1 is no longer available", text)

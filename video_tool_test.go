@@ -182,11 +182,15 @@ func askAbout(t *testing.T, b *Bot, k convKey, question string, sinks replySinks
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
-	return askWithin(ctx, b, k, question, sinks)
+	return askWithin(ctx, t, b, k, question, sinks)
 }
 
-// askWithin is askAbout within ctx.
-func askWithin(ctx context.Context, b *Bot, k convKey, question string, sinks replySinks) (string, error) {
+// askWithin is askAbout within ctx, ctx made the context of a turn that
+// read every message row of b (inTurnReadingAll), so its lookups may name
+// any video b stores.
+func askWithin(ctx context.Context, t *testing.T, b *Bot, k convKey, question string, sinks replySinks) (string, error) {
+	t.Helper()
+	ctx = inTurnReadingAll(ctx, t, b)
 	messages := []anthropic.BetaMessageParam{anthropic.NewBetaUserMessage(anthropic.NewBetaTextBlock(question))}
 	return b.getAnthropicResponse(ctx, k, messages, false, "alice", "Alice", "", false, "en", 0, sinks)
 }
@@ -610,13 +614,13 @@ func TestViewFrames_ScopingAndExpiry(t *testing.T) { //NOSONAR go:S100 -- unders
 	standInVideo(t, b, otherChat, 11)
 	standInVideo(t, b, privateChat, 12)
 
-	views := resultViews(t, b.runClientTools(t.Context(), privateChat, toolCallMessage(t, lookups(frameAt("v2", 1, 1, 1))...), b.newLookupBudget()))
+	views := resultViews(t, b.runClientTools(inTurnReadingAll(t.Context(), t, b), privateChat, toolCallMessage(t, lookups(frameAt("v2", 1, 1, 1))...), b.newLookupBudget()))
 	require.Len(t, views, 1)
 	assert.True(t, views[0].IsError)
 	assert.Equal(t, "video v2 not found in this chat", views[0].text(), "otherChat's v2: no video of privateChat's")
 
 	b.clock.(*MockClock).Advance(time.Duration(b.video.RetentionHours) * time.Hour)
-	views = resultViews(t, b.runClientTools(t.Context(), privateChat, toolCallMessage(t, lookups(frameAt("v1", 1, 1, 1))...), b.newLookupBudget()))
+	views = resultViews(t, b.runClientTools(inTurnReadingAll(t.Context(), t, b), privateChat, toolCallMessage(t, lookups(frameAt("v1", 1, 1, 1))...), b.newLookupBudget()))
 	require.Len(t, views, 1)
 	assert.True(t, views[0].IsError)
 	assert.Equal(t, "video v1 is no longer available", views[0].text())
@@ -633,7 +637,7 @@ func TestRunClientTools_UnknownTool(t *testing.T) { //NOSONAR go:S100 -- undersc
 	standInVideo(t, b, privateChat, 10)
 	budget := b.newLookupBudget()
 
-	views := resultViews(t, b.runClientTools(t.Context(), privateChat,
+	views := resultViews(t, b.runClientTools(inTurnReadingAll(t.Context(), t, b), privateChat,
 		toolCallMessage(t, [2]string{"other", `{}`}, [2]string{viewFramesToolName, frameAt("v1", 1, 1, 1)}), budget))
 
 	require.Len(t, views, 2)
@@ -646,7 +650,7 @@ func TestRunClientTools_UnknownTool(t *testing.T) { //NOSONAR go:S100 -- undersc
 	assert.Equal(t, 1, budget.used)
 
 	name := strings.Repeat("x", 300)
-	views = resultViews(t, b.runClientTools(t.Context(), privateChat, toolCallMessage(t, [2]string{name, `{}`}), budget))
+	views = resultViews(t, b.runClientTools(inTurnReadingAll(t.Context(), t, b), privateChat, toolCallMessage(t, [2]string{name, `{}`}), budget))
 	require.Len(t, views, 1)
 	assert.Equal(t, "unknown tool "+name, views[0].text(), "the model's own name, whole")
 	assert.Contains(t, logged.String(), "unknown tool \""+strings.Repeat("x", 64)+"…\"")
@@ -843,7 +847,7 @@ func TestViewFrames_ValidatesItsInput(t *testing.T) { //NOSONAR go:S100 -- under
 		t.Run(name, func(t *testing.T) {
 			budget := b.newLookupBudget()
 			before := tools.renders.Load()
-			text, frame, isErr := b.viewFrames(t.Context(), privateChat, c.in, budget)
+			text, frame, isErr := b.viewFrames(inTurnReadingAll(t.Context(), t, b), privateChat, c.in, budget)
 			assert.Equal(t, c.want, text)
 			assert.Equal(t, !c.frame, isErr)
 			assert.Equal(t, c.frame, frame != nil)
@@ -853,11 +857,11 @@ func TestViewFrames_ValidatesItsInput(t *testing.T) { //NOSONAR go:S100 -- under
 			}
 		})
 	}
-	_, _, _ = b.viewFrames(t.Context(), privateChat, viewFramesInput{Video: "v2", Start: 1, End: 3, Count: 12}, b.newLookupBudget())
+	_, _, _ = b.viewFrames(inTurnReadingAll(t.Context(), t, b), privateChat, viewFramesInput{Video: "v2", Start: 1, End: 3, Count: 12}, b.newLookupBudget())
 	assert.Equal(t, sheetSpec{Frames: 1, MaxEdge: maxImageEdge, Threads: lookupThreads}, tools.lastSpec(t), "a still: one frame at 0, whatever the count")
 
 	for _, ref := range []string{"../v1", "v1/../../x", "V1", " v1", "v01", "v1' OR 1=1 --", "", "v" + strings.Repeat("1", 10<<10)} {
-		text, _, isErr := b.viewFrames(t.Context(), privateChat, viewFramesInput{Video: ref, Start: 1, End: 1, Count: 1}, b.newLookupBudget())
+		text, _, isErr := b.viewFrames(inTurnReadingAll(t.Context(), t, b), privateChat, viewFramesInput{Video: ref, Start: 1, End: 1, Count: 1}, b.newLookupBudget())
 		assert.True(t, isErr)
 		assert.Equal(t, badRef, text, "%.20q", ref)
 	}
@@ -879,7 +883,7 @@ func TestDecodeViewFrames(t *testing.T) {
 	b := lookupBot(t, nil)
 	standInLookupTools(t)
 	budget := b.newLookupBudget()
-	views := resultViews(t, b.runClientTools(t.Context(), privateChat, toolCallMessage(t, lookups(`{"video":"v3"}`, frameAt("v3", 1, 2, 0))...), budget))
+	views := resultViews(t, b.runClientTools(inTurnReadingAll(t.Context(), t, b), privateChat, toolCallMessage(t, lookups(`{"video":"v3"}`, frameAt("v3", 1, 2, 0))...), budget))
 	require.Len(t, views, 2)
 	assert.Equal(t, "invalid input: video, start, end and count are all required", views[0].text())
 	assert.Equal(t, "invalid input: count must be a whole number from 1 to 12", views[1].text())
@@ -925,11 +929,12 @@ func TestRunClientTools_FixedTexts(t *testing.T) { //NOSONAR go:S100 -- undersco
 			tools := standInLookupTools(t)
 			tools.set(c.probeErr, c.sheetErr, nil)
 			v, _ := standInVideo(t, b, shopChat, 10)
+			inTurn := inTurnReadingAll(t.Context(), t, b) // before a set-up that closes the database
 			if c.setUp != nil {
 				c.setUp(t, b, v)
 			}
 
-			views := resultViews(t, b.runClientTools(t.Context(), shopChat, toolCallMessage(t, lookups(c.input)...), b.newLookupBudget()))
+			views := resultViews(t, b.runClientTools(inTurn, shopChat, toolCallMessage(t, lookups(c.input)...), b.newLookupBudget()))
 
 			require.Len(t, views, 1)
 			assert.Equal(t, c.want, views[0].text())
@@ -1007,11 +1012,11 @@ func TestViewFrames_TheLiveCheck(t *testing.T) { //NOSONAR go:S100 -- underscore
 			tools := standInLookupTools(t)
 			b.getOrCreateChatMemory(shopChat)
 			v, row := standInVideo(t, b, shopChat, 10)
-			text, _, isErr := b.viewFrames(t.Context(), shopChat, viewFramesInput{Video: "v1", Start: 1, End: 1, Count: 1}, b.newLookupBudget())
+			text, _, isErr := b.viewFrames(inTurnReadingAll(t.Context(), t, b), shopChat, viewFramesInput{Video: "v1", Start: 1, End: 1, Count: 1}, b.newLookupBudget())
 			require.False(t, isErr, "live at first: %s", text)
 
 			gone(t, b, v, row)
-			text, _, isErr = b.viewFrames(t.Context(), shopChat, viewFramesInput{Video: "v1", Start: 1, End: 1, Count: 1}, b.newLookupBudget())
+			text, _, isErr = b.viewFrames(inTurnReadingAll(t.Context(), t, b), shopChat, viewFramesInput{Video: "v1", Start: 1, End: 1, Count: 1}, b.newLookupBudget())
 
 			assert.True(t, isErr)
 			assert.Equal(t, "video v1 is no longer available", text)
@@ -1054,7 +1059,7 @@ func TestViewFrames_OnTwoCPUsALookupRunsBesideTheRenders(t *testing.T) { //NOSON
 	})
 
 	start := time.Now()
-	text, frame, isErr := b.viewFrames(t.Context(), privateChat, viewFramesInput{Video: "v1", Start: 0, End: 4, Count: 4}, b.newLookupBudget())
+	text, frame, isErr := b.viewFrames(inTurnReadingAll(t.Context(), t, b), privateChat, viewFramesInput{Video: "v1", Start: 0, End: 4, Count: 4}, b.newLookupBudget())
 
 	assert.False(t, isErr, text)
 	assert.Equal(t, "frames at 0:00.0–0:03.0, lookups left: 5", text)
@@ -1095,8 +1100,9 @@ func TestViewFrames_AVideoNeverWaitsBehindALookup(t *testing.T) { //NOSONAR go:S
 		return realSheet(ctx, path, p, spec)
 	}
 	done := make(chan string, 1)
+	inTurn := inTurnReadingAll(context.Background(), t, b)
 	go func() {
-		text, _, _ := b.viewFrames(context.Background(), otherChat, viewFramesInput{Video: "v1", Start: 1, End: 1, Count: 1}, b.newLookupBudget())
+		text, _, _ := b.viewFrames(inTurn, otherChat, viewFramesInput{Video: "v1", Start: 1, End: 1, Count: 1}, b.newLookupBudget())
 		done <- text
 	}()
 	await(t, entered, "the lookup's render")
@@ -1144,8 +1150,9 @@ func TestViewFrames_ALookupWaitsItsTurn(t *testing.T) { //NOSONAR go:S100 -- und
 	})
 	look := func(i int) <-chan string {
 		done := make(chan string, 1)
+		inTurn := inTurnReadingAll(context.Background(), t, b)
 		go func() {
-			text, _, _ := b.viewFrames(context.Background(), convs[i], viewFramesInput{Video: "v1", Start: float64(i + 1), End: 0, Count: 1},
+			text, _, _ := b.viewFrames(inTurn, convs[i], viewFramesInput{Video: "v1", Start: float64(i + 1), End: 0, Count: 1},
 				b.newLookupBudget())
 			done <- text
 		}()
@@ -1208,7 +1215,7 @@ func TestViewFrames_ACancelledTurnKillsItsLookup(t *testing.T) { //NOSONAR go:S1
 	defer cancel()
 	result := make(chan error, 1)
 	go func() {
-		_, err := askWithin(ctx, b, chatKey(42), "look", replySinks{})
+		_, err := askWithin(ctx, t, b, chatKey(42), "look", replySinks{})
 		result <- err
 	}()
 	await(t, entered, "the lookup's render")
@@ -1239,7 +1246,7 @@ func TestGetAnthropicResponse_ToolResultsCarryTheMovingBreakpoint(t *testing.T) 
 	messages := []anthropic.BetaMessageParam{anthropic.NewBetaUserMessage(anthropic.NewBetaTextBlock("look"))}
 	markTrailingCacheBreakpoint(messages)
 
-	reply, err := b.getAnthropicResponse(t.Context(), chatKey(42), messages, false, "alice", "Alice", "", false, "en", 0, replySinks{})
+	reply, err := b.getAnthropicResponse(inTurnReadingAll(t.Context(), t, b), chatKey(42), messages, false, "alice", "Alice", "", false, "en", 0, replySinks{})
 
 	require.NoError(t, err)
 	assert.Equal(t, "Seen.", reply)
@@ -1351,11 +1358,12 @@ func TestViewFrames_LogsNoImageNorErrorText(t *testing.T) { //NOSONAR go:S100 --
 	standInLookupTools(t)
 	standInVideo(t, b, shopChat, 10)
 	budget := b.newLookupBudget()
-	text, frame, _ := b.viewFrames(t.Context(), shopChat, viewFramesInput{Video: "v1", Start: 1, End: 3, Count: 3}, budget)
+	inTurn := inTurnReadingAll(t.Context(), t, b)
+	text, frame, _ := b.viewFrames(inTurn, shopChat, viewFramesInput{Video: "v1", Start: 1, End: 3, Count: 3}, budget)
 	require.NotNil(t, frame, text)
-	_, _, _ = b.viewFrames(t.Context(), shopChat, viewFramesInput{Video: "../etc", Start: 1, End: 1, Count: 1}, budget)
+	_, _, _ = b.viewFrames(inTurn, shopChat, viewFramesInput{Video: "../etc", Start: 1, End: 1, Count: 1}, budget)
 	closeTheDB(t, b, Video{})
-	_, _, _ = b.viewFrames(t.Context(), shopChat, viewFramesInput{Video: "v1", Start: 1, End: 1, Count: 1}, budget)
+	_, _, _ = b.viewFrames(inTurn, shopChat, viewFramesInput{Video: "v1", Start: 1, End: 1, Count: 1}, budget)
 
 	lines := lookupLines(logged.String())
 	require.Len(t, lines, 3)
@@ -1516,7 +1524,7 @@ func TestGetAnthropicResponse_ASelfHealAfterALookupKeepsTheExchangeOnce(t *testi
 	messages := []anthropic.BetaMessageParam{anthropic.NewBetaUserMessage(image, anthropic.NewBetaTextBlock("what is at 0:01?"))}
 	markTrailingCacheBreakpoint(messages)
 
-	reply, err := b.getAnthropicResponse(t.Context(), chatKey(42), messages, false, "alice", "Alice", "", false, "en", 0, replySinks{})
+	reply, err := b.getAnthropicResponse(inTurnReadingAll(t.Context(), t, b), chatKey(42), messages, false, "alice", "Alice", "", false, "en", 0, replySinks{})
 
 	require.NoError(t, err)
 	assert.Equal(t, "Seen.", reply)
@@ -1591,7 +1599,7 @@ func TestViewFrames_ALookupDecodesWithOneThread(t *testing.T) { //NOSONAR go:S10
 		runs := recordSheets(t)
 		standInVideo(t, b, privateChat, 10)
 		for _, in := range []viewFramesInput{{Video: "v1", Start: 1, End: 1, Count: 1}, {Video: "v1", Start: 0, End: 4, Count: 4}} {
-			text, _, isErr := b.viewFrames(t.Context(), privateChat, in, b.newLookupBudget())
+			text, _, isErr := b.viewFrames(inTurnReadingAll(t.Context(), t, b), privateChat, in, b.newLookupBudget())
 			require.False(t, isErr, text)
 		}
 		got := runs()
@@ -1670,7 +1678,7 @@ func TestViewFrames_ARefusedSheetNeverWaitsForTheSlot(t *testing.T) { //NOSONAR 
 		{viewFramesInput{Video: "v1", Start: 1, End: 1.01, Count: 12}, "invalid input: count must be at most 1000 frames a second of the range"},
 	} {
 		began := time.Now()
-		text, frame, isErr := b.viewFrames(t.Context(), privateChat, c.in, b.newLookupBudget())
+		text, frame, isErr := b.viewFrames(inTurnReadingAll(t.Context(), t, b), privateChat, c.in, b.newLookupBudget())
 		assert.True(t, isErr)
 		assert.Nil(t, frame)
 		assert.Equal(t, c.want, text)
@@ -1863,7 +1871,7 @@ func TestViewFrames_AVideoGoneDuringItsLookupIsNoLongerAvailable(t *testing.T) {
 					}
 				})
 				ctx := newSlotWaitCtx()
-				go look(ctx)
+				go look(inTurnReadingAll(ctx, t, b))
 				await(t, ctx.waiting, "the lookup's wait for the slot")
 				c.gone(t, b, v, row)
 				<-lookupSlots
@@ -1873,7 +1881,7 @@ func TestViewFrames_AVideoGoneDuringItsLookupIsNoLongerAvailable(t *testing.T) {
 					c.gone(t, b, v, row)
 					return nil
 				})
-				go look(context.Background())
+				go look(inTurnReadingAll(context.Background(), t, b))
 			}
 			r := await(t, done, "the lookup")
 
@@ -1893,7 +1901,7 @@ func TestViewFrames_AVideoGoneDuringItsLookupIsNoLongerAvailable(t *testing.T) {
 			assert.NoError(t, err, "nor its file")
 
 			tools.set(nil, nil, nil)
-			again, _, _ := b.viewFrames(t.Context(), shopChat, in, b.newLookupBudget())
+			again, _, _ := b.viewFrames(inTurnReadingAll(t.Context(), t, b), shopChat, in, b.newLookupBudget())
 			assert.Equal(t, "video v1 is no longer available", again)
 			assert.Equal(t, int32(1), tools.renders.Load(), "refused before its render")
 			requireJobsFree(t, b)

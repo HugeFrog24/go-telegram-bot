@@ -17,6 +17,19 @@ func inTurnReading(t *testing.T, messages ...Message) context.Context {
 	return context.WithValue(t.Context(), turnKey{}, &chatTurn{lookupScope: lookupScopeOf(messages)})
 }
 
+// inTurnReadingAll is ctx as the context of a turn that read every message
+// row b holds (markContext): its lookups may name any video b stores. A
+// lookup outside a turn's context names none (turnLookupScope: the scope
+// fails closed), so a test that calls the model loop or a lookup directly,
+// as no production path does, gives it this one; it is defined in test
+// files alone.
+func inTurnReadingAll(ctx context.Context, t *testing.T, b *Bot) context.Context {
+	t.Helper()
+	var rows []Message
+	require.NoError(t, b.db.Find(&rows).Error)
+	return context.WithValue(ctx, turnKey{}, &chatTurn{lookupScope: lookupScopeOf(rows)})
+}
+
 // replyRecording stores a reply of the bot's in conversation k whose record
 // of lookups is note.
 func replyRecording(t *testing.T, b *Bot, k convKey, note string) Message {
@@ -36,9 +49,13 @@ func replyRecording(t *testing.T, b *Bot, k convKey, note string) Message {
 // deadline waiting ("could not be looked at just now"). Refused: a history
 // with nothing of the video (its message left the window), a record of
 // another ref, a user's text that names the ref or carries a record (a
-// label is text anyone can write: b1 is not enough), and a turn that has
-// read no context yet. A lookup outside any turn's context is not held to
-// it.
+// label is text anyone can write: b1 is not enough), a turn that has read
+// no context yet, and, since R2-2 (blind hc2b1 #2: the scope fails closed),
+// a lookup outside any turn's context. That one was let through before
+// (inTurn false: no check), which this test asserted; no production path
+// makes one, every call of the model running on its turn's context, so an
+// empty scope there costs nothing, and a future path that forgets the turn
+// cannot reach every live video of the conversation.
 func TestViewFrames_ARefMustBeInTheTurnsHistory(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	_ = captureInfoLocked(t)
 	b := lookupBot(t, nil)
@@ -61,12 +78,13 @@ func TestViewFrames_ARefMustBeInTheTurnsHistory(t *testing.T) { //NOSONAR go:S10
 		ctx context.Context
 		ok  bool
 	}{
-		"its row":                 {read(row, question), true},
-		"a record of it, newer":   {read(record, question), true},
-		"nothing of it":           {read(question), false},
-		"a record of another ref": {read(other, question), false},
-		"a user's text naming it": {read(forged, question), false},
-		"no context read yet":     {context.WithValue(t.Context(), turnKey{}, &chatTurn{}), false},
+		"its row":                  {read(row, question), true},
+		"a record of it, newer":    {read(record, question), true},
+		"nothing of it":            {read(question), false},
+		"a record of another ref":  {read(other, question), false},
+		"a user's text naming it":  {read(forged, question), false},
+		"no context read yet":      {context.WithValue(t.Context(), turnKey{}, &chatTurn{}), false},
+		"outside a turn's context": {t.Context(), false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			budget := b.newLookupBudget()
@@ -86,10 +104,6 @@ func TestViewFrames_ARefMustBeInTheTurnsHistory(t *testing.T) { //NOSONAR go:S10
 		})
 	}
 	assert.Zero(t, tools.probes.Load()+tools.renders.Load(), "nothing probed or rendered")
-
-	text, frame, isErr := b.viewFrames(t.Context(), k, viewFramesInput{Video: "v1", Start: 1, End: 1, Count: 1}, b.newLookupBudget())
-	assert.False(t, isErr, "outside a turn's context: %s", text)
-	assert.NotNil(t, frame)
 }
 
 // HC2-13 with R2's restart of refs at v1: a conversation whose rows and

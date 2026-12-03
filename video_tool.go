@@ -402,7 +402,8 @@ func (b *Bot) viewFrames(ctx context.Context, k convKey, in viewFramesInput, bud
 
 // lookup is viewFrames' work: the budget, the input's checks (R7-2), the
 // video (findVideo; then the turn's history, which must hold it, HC2-13:
-// lookupScope; then lookupLive), the frames asked of it, the render
+// lookupScope, none held outside a turn's context; then lookupLive), the
+// frames asked of it, the render
 // (renderLookup), and lookupLive again: a video whose message was deleted,
 // cleared or set aside, or whose record expired, was deleted or lost its
 // file, while the lookup waited for its slot or rendered is no longer
@@ -429,7 +430,7 @@ func (b *Bot) lookup(ctx context.Context, k convKey, in viewFramesInput, budget 
 	case err != nil:
 		return gone(err)
 	}
-	if scope, inTurn := b.turnLookupScope(ctx); inTurn && !scope.holds(v) {
+	if !b.turnLookupScope(ctx).holds(v) {
 		return lookupResult{text: fmt.Sprintf(lookupNotRecent, ref), outcome: outcomeNotRecent}
 	}
 	if live, err := b.lookupLive(k, v); err != nil || !live {

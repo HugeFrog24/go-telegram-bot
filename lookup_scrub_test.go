@@ -349,12 +349,13 @@ func TestThinkingAPI_ABlockIsBoundToTheRequestWhoseResponseProducedIt(t *testing
 	}
 }
 
-// askWithHistory calls the model of b as conversation k's turn, its history
-// one user message holding question, its cache breakpoint marked, and
-// returns its reply and the call's lookup record.
+// askWithHistory calls the model of b as conversation k's turn, one that
+// read every message row of b (inTurnReadingAll), its history one user
+// message holding question, its cache breakpoint marked, and returns its
+// reply and the call's lookup record.
 func askWithHistory(t *testing.T, b *Bot, k convKey, question string) (reply, record string, err error) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(inTurnReadingAll(t.Context(), t, b), 60*time.Second)
 	defer cancel()
 	messages := []anthropic.BetaMessageParam{anthropic.NewBetaUserMessage(anthropic.NewBetaTextBlock(question))}
 	markTrailingCacheBreakpoint(messages)
@@ -408,7 +409,7 @@ func TestViewFrames_AVideoRecordGoneDuringItsRenderIsNoLongerAvailable(t *testin
 			})
 			budget := b.newLookupBudget()
 
-			text, frame, isErr := b.viewFrames(t.Context(), k, viewFramesInput{Video: "v1", Start: 1, End: 1, Count: 1}, budget)
+			text, frame, isErr := b.viewFrames(inTurnReadingAll(t.Context(), t, b), k, viewFramesInput{Video: "v1", Start: 1, End: 1, Count: 1}, budget)
 
 			assert.True(t, isErr)
 			assert.Equal(t, "video v1 is no longer available", text)
@@ -450,7 +451,7 @@ func TestRunClientTools_AVideoGoneInALaterCallsRenderLosesItsFrames(t *testing.T
 			})
 			budget := b.newLookupBudget()
 
-			views := resultViews(t, b.runClientTools(t.Context(), shopChat, toolCallMessage(t, lookups(frameAt("v1", 1, 1, 1), frameAt("v2", 1, 1, 1))...), budget))
+			views := resultViews(t, b.runClientTools(inTurnReadingAll(t.Context(), t, b), shopChat, toolCallMessage(t, lookups(frameAt("v1", 1, 1, 1), frameAt("v2", 1, 1, 1))...), budget))
 
 			require.Len(t, views, 2)
 			assert.False(t, views[0].IsError, "it succeeded, then lost its frames")

@@ -13,13 +13,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// askAboutPhoto calls the model of b as conversation k's turn, its history
-// one user message holding a photo whose Files API file the API no longer
-// has (file_dead) and question, its cache breakpoint marked, and returns
-// its reply and the call's lookup record.
+// askAboutPhoto calls the model of b as conversation k's turn, one that
+// read every message row of b (inTurnReadingAll), its history one user
+// message holding a photo whose Files API file the API no longer has
+// (file_dead) and question, its cache breakpoint marked, and returns its
+// reply and the call's lookup record.
 func askAboutPhoto(t *testing.T, b *Bot, k convKey, question string) (reply, record string, err error) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(inTurnReadingAll(t.Context(), t, b), 60*time.Second)
 	defer cancel()
 	image := anthropic.BetaContentBlockParamUnion{OfImage: &anthropic.BetaImageBlockParam{
 		Source: anthropic.BetaImageBlockParamSourceUnion{OfFile: &anthropic.BetaFileImageSourceParam{FileID: "file_dead"}}}}

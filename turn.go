@@ -416,16 +416,20 @@ func (b *Bot) lookupSink(turn *chatTurn) func(string) {
 }
 
 // turnLookupScope is the lookupScope of the turn whose own context ctx is
-// (registerTurnLocked), under turnsMu; inTurn is false for a context of no
-// turn's. Every call of the model of the bot runs on its turn's context.
-func (b *Bot) turnLookupScope(ctx context.Context) (scope *lookupScope, inTurn bool) {
+// (registerTurnLocked), under turnsMu: nil, the empty scope, for a turn
+// that has read no context yet, and for a context of no turn's, so a
+// lookup outside a turn names no video (the scope fails closed: blind
+// hc2b1 #2). Every call of the model of the bot runs on its turn's
+// context; a test that calls the model or a lookup directly gives it a
+// turn's (inTurnReading, inTurnReadingAll: test files alone).
+func (b *Bot) turnLookupScope(ctx context.Context) *lookupScope {
 	turn, inTurn := ctx.Value(turnKey{}).(*chatTurn)
 	if !inTurn {
-		return nil, false
+		return nil
 	}
 	b.turnsMu.Lock()
 	defer b.turnsMu.Unlock()
-	return turn.lookupScope, true
+	return turn.lookupScope
 }
 
 // turnLookupNote is the record of the frame lookups of turn's last call of
