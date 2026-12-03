@@ -670,13 +670,19 @@ func NewBot(db *gorm.DB, config BotConfig, clock Clock, tgClient TelegramClient)
 	}
 
 	// The model a /set_model chose and the bot's row holds overrides the
-	// config's (HC2-2): logged once, both named.
+	// config's (HC2-2), while the config's model is the one it was made
+	// over: a choice made over another, or over none recorded, is cleared
+	// first, logged (dropStaleChoice, round 2). An override is logged once,
+	// both named, as a warning: the config file does not say what runs.
+	if err := b.dropStaleChoice(); err != nil {
+		return nil, err
+	}
 	chosen, err := b.loadModel()
 	if err != nil {
 		return nil, err
 	}
 	if chosen != "" && chosen != config.Model {
-		InfoLogger.Printf("[%s] model %s, a /set_model's choice stored in the database, overrides the config's model %s (/set_model %s goes back to it)",
+		WarnLogger.Printf("[%s] model %s, a /set_model's choice stored in the database, overrides the config's model %s (/set_model %s goes back to it)",
 			config.ID, chosen, config.Model, config.Model)
 	}
 

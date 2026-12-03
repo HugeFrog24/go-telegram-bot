@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -1647,27 +1648,66 @@ func (b *Bot) loadModel() (string, error) {
 	return *row.ChosenModel, nil
 }
 
+// dropStaleChoice clears the /set_model choice the bot's row holds
+// (ChosenModel) when the config's model is not the one it was made over
+// (ChosenOver): the operator edited the config's model since, or the choice
+// was stored before the model it was made over was (NULL). The edit then
+// takes effect, and one warning names the choice, the model it was made
+// over ("(not recorded)" for NULL) and the config's now. A choice made over
+// the config's model as it is stays. Run at startup, before loadModel and
+// before any /set_model can run.
+func (b *Bot) dropStaleChoice() error {
+	var row BotModel
+	if err := b.db.Select("chosen_model", "chosen_over").Where("id = ?", b.botID).Take(&row).Error; err != nil {
+		return fmt.Errorf("reading the bot's model choice: %w", err)
+	}
+	if row.ChosenModel == nil || *row.ChosenModel == "" || (row.ChosenOver != nil && *row.ChosenOver == b.configModel) {
+		return nil
+	}
+	over := "(not recorded)"
+	if row.ChosenOver != nil {
+		over = *row.ChosenOver
+	}
+	if err := b.db.Model(&BotModel{}).Where("id = ?", b.botID).
+		UpdateColumns(map[string]any{"chosen_model": nil, "chosen_over": nil}).Error; err != nil {
+		return fmt.Errorf("clearing the bot's model choice: %w", err)
+	}
+	WarnLogger.Printf("[%s] the stored /set_model choice %s, made over the config's model %s, is cleared: the config's model is now %s, and applies",
+		b.config.ID, *row.ChosenModel, over, b.configModel)
+	return nil
+}
+
 // errModelNotStored is a /set_model whose choice the database did not take:
 // nothing changed.
 var errModelNotStored = errors.New("the database did not store the model")
 
-// switchModel stores model as the bot's choice in its row (ChosenModel), or
-// clears the choice when model is its config's own (cleared), then makes
-// the bot's model the row's (loadModel). One step under setModelMu: a
-// /set_model at a time, so the model in memory is the last one stored. It
-// never writes the config file. A store that fails is errModelNotStored,
-// and nothing changed; one that succeeds whose read-back fails returns
-// that error: the row holds the choice, which the bot runs from its next
-// start, while memory keeps the model it had.
+// modelIDPattern is what a /set_model's model ID must be (setModel): ASCII
+// letters, digits, '.', '-', '_', ':' and '@', starting with a letter or a
+// digit, at most 128 bytes. The API's model IDs and aliases fit it, and so
+// do a cloud's forms of them ("anthropic.claude-...-v1:0",
+// "claude-...@20250514"); text a sender could put in the bot's replies,
+// its log or its database as a model does not.
+var modelIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$`)
+
+// switchModel stores model as the bot's choice in its row (ChosenModel),
+// with the config's model it is made over (ChosenOver), or clears both when
+// model is its config's own (cleared), then makes the bot's model the
+// row's (loadModel). One step under setModelMu: a /set_model at a time, so
+// the model in memory is the last one stored. It never writes the config
+// file. A store that fails is errModelNotStored, and nothing changed; one
+// that succeeds whose read-back fails returns that error: the row holds
+// the choice, or none, which the bot runs from its next start, while
+// memory keeps the model it had.
 func (b *Bot) switchModel(model string) (cleared bool, err error) {
 	b.setModelMu.Lock()
 	defer b.setModelMu.Unlock()
 	cleared = model == b.configModel
-	var chosen any // NULL: the choice cleared
+	var chosen, over any // NULL: the choice cleared
 	if !cleared {
-		chosen = model
+		chosen, over = model, b.configModel
 	}
-	stored := b.db.Model(&BotModel{}).Where("id = ?", b.botID).UpdateColumn("chosen_model", chosen)
+	stored := b.db.Model(&BotModel{}).Where("id = ?", b.botID).
+		UpdateColumns(map[string]any{"chosen_model": chosen, "chosen_over": over})
 	if stored.Error != nil {
 		return cleared, fmt.Errorf("%w: %w", errModelNotStored, stored.Error)
 	}
@@ -1680,7 +1720,10 @@ func (b *Bot) switchModel(model string) (cleared bool, err error) {
 
 // setModel handles /set_model, answering through reply with what happened:
 // the model stored, the choice cleared back to the config's model, or,
-// when the database did not take it, nothing changed.
+// when the database did not take it, nothing changed. An argument that is
+// not one model ID (modelIDPattern: a space in it, a quote, a leading '-',
+// over 128 bytes) is refused, with nothing stored, and logged by its
+// length alone.
 func (b *Bot) setModel(text string, userID int64, reply func(string)) {
 	if !b.hasScope(userID, ScopeModelSet) {
 		reply("Permission denied. Only admins and owners can change the model.")
@@ -1691,12 +1734,20 @@ func (b *Bot) setModel(text string, userID int64, reply func(string)) {
 		reply("Usage: /set_model <model-id>")
 		return
 	}
-	newModel := strings.TrimSpace(parts[1])
+	if arg := strings.Join(parts[1:], " "); len(parts) > 2 || !modelIDPattern.MatchString(arg) {
+		InfoLogger.Printf("[%s] /set_model by user %d refused: its argument (%d bytes) is not a model ID", b.config.ID, userID, len(arg))
+		reply("❌ Nothing changed: that is not a model ID. A model ID is ASCII letters, digits, `.`, `-`, `_`, `:` and `@`, starts with a letter or a digit, and is at most 128 bytes. Usage: /set_model <model-id>")
+		return
+	}
+	newModel := parts[1]
 	cleared, err := b.switchModel(newModel)
 	switch {
 	case errors.Is(err, errModelNotStored):
 		ErrorLogger.Printf("[%s] /set_model by user %d: %v", b.config.ID, userID, err)
 		reply(fmt.Sprintf("❌ Nothing changed: the model could not be stored. The bot still uses `%s`.", b.model()))
+	case err != nil && cleared:
+		ErrorLogger.Printf("[%s] /set_model by user %d: the choice cleared, but %v", b.config.ID, userID, err)
+		reply(fmt.Sprintf("⚠️ The stored choice is cleared, so the config file's model `%s` applies, but reading it back failed: the bot uses `%s` until it restarts.", newModel, b.model()))
 	case err != nil:
 		ErrorLogger.Printf("[%s] /set_model by user %d: stored, but %v", b.config.ID, userID, err)
 		reply(fmt.Sprintf("⚠️ `%s` is stored for this bot, but reading it back failed: the bot uses `%s` until it restarts.", newModel, b.model()))

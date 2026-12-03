@@ -8,12 +8,17 @@ package main
 // effect at the next start. The reply says what happened: stored, cleared,
 // or, when the database did not take it, nothing changed. Each test loads a
 // config file of its own, as main does (loadConfigDir), and checks the file
-// is never written.
+// is never written. Round 2: the row keeps the config's model the choice
+// was made over (chosen_over), and a start whose config's model is another,
+// or is not recorded, clears the choice, warned once (dropStaleChoice); an
+// override is a warning; and an argument that is not a model ID is refused,
+// with nothing stored.
 
 import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -81,12 +86,42 @@ func modelBot(t *testing.T, db *gorm.DB, dir string) *Bot {
 // storedModel is the choice the bot's row holds, "" for NULL.
 func storedModel(t *testing.T, b *Bot) string {
 	t.Helper()
-	var chosen *string
-	require.NoError(t, b.db.Raw("SELECT chosen_model FROM bot_models WHERE id = ?", b.botID).Scan(&chosen).Error)
-	if chosen == nil {
+	return storedColumn(t, b, "chosen_model")
+}
+
+// storedOver is the config's model the bot's row says its choice was made
+// over, "" for NULL.
+func storedOver(t *testing.T, b *Bot) string {
+	t.Helper()
+	return storedColumn(t, b, "chosen_over")
+}
+
+// storedColumn is column of the bot's row, "" for NULL.
+func storedColumn(t *testing.T, b *Bot, column string) string {
+	t.Helper()
+	var value *string
+	require.NoError(t, b.db.Raw("SELECT "+column+" FROM bot_models WHERE id = ?", b.botID).Scan(&value).Error)
+	if value == nil {
 		return ""
 	}
-	return *chosen
+	return *value
+}
+
+// captureWarningsLocked sends WarnLogger to a buffer a test may read while
+// goroutines log, for the test's length.
+func captureWarningsLocked(t *testing.T) *lockedBuffer {
+	t.Helper()
+	logged := &lockedBuffer{}
+	prev := WarnLogger
+	WarnLogger = log.New(logged, "", 0)
+	t.Cleanup(func() { WarnLogger = prev })
+	return logged
+}
+
+// clearedLogged counts the startup warnings of a stored choice cleared as
+// the config's model is not the one it was made over.
+func clearedLogged(logs string) int {
+	return strings.Count(logs, "the stored /set_model choice")
 }
 
 // sendSetModel is the reply to a /set_model of model by the owner.
@@ -108,8 +143,8 @@ func unchangedFile(t *testing.T, path string, want []byte, mtime time.Time) {
 	assert.True(t, info.ModTime().Equal(mtime), "the config file was not written")
 }
 
-// overrideLogged counts the startup lines of a stored choice overriding the
-// config's model.
+// overrideLogged counts the startup warnings of a stored choice overriding
+// the config's model.
 func overrideLogged(logs string) int {
 	return strings.Count(logs, "a /set_model's choice stored in the database, overrides the config's model")
 }
@@ -118,7 +153,8 @@ func overrideLogged(logs string) int {
 // once (the next request asks for it) and after a restart, whose log says
 // once which model overrides which. The config file is never written.
 func TestSetModel_TheChoiceIsStoredAndOutlivesARestart(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	info := captureInfoLocked(t)
+	info := captureWarningsLocked(t)
+	_ = captureInfoLocked(t)
 	_ = captureErrors(t)
 	dir, path := modelConfigDir(t, "claude-haiku-4-5")
 	stat, err := os.Stat(path)
@@ -135,6 +171,7 @@ func TestSetModel_TheChoiceIsStoredAndOutlivesARestart(t *testing.T) { //NOSONAR
 	assert.Equal(t, "✅ Model set to `claude-x-1` and stored for this bot: it stays after a restart. `/set_model claude-haiku-4-5` goes back to the config file's model.", reply)
 	assert.Equal(t, "claude-x-1", b.model())
 	assert.Equal(t, "claude-x-1", storedModel(t, b))
+	assert.Equal(t, "claude-haiku-4-5", storedOver(t, b), "made over the config's model")
 	_, err = askStubbedModel(t, b, (&sinkRecorder{}).sinks(false))
 	require.NoError(t, err)
 	assert.Equal(t, "claude-x-1", requestModel(t, stub, 0), "the next request asks for it")
@@ -142,16 +179,19 @@ func TestSetModel_TheChoiceIsStoredAndOutlivesARestart(t *testing.T) { //NOSONAR
 
 	again := modelBot(t, db, dir)
 	assert.Equal(t, "claude-x-1", again.model(), "a restart keeps the choice")
-	assert.Equal(t, 1, overrideLogged(info.String()), "one line: %s", info.String())
+	assert.Equal(t, 1, overrideLogged(info.String()), "one warning: %s", info.String())
+	assert.Zero(t, clearedLogged(info.String()), "the config's model is the one the choice was made over")
 	assert.Contains(t, info.String(), "[model_bot] model claude-x-1, a /set_model's choice stored in the database, overrides the config's model claude-haiku-4-5 (/set_model claude-haiku-4-5 goes back to it)")
 	unchangedFile(t, path, modelConfig("claude-haiku-4-5"), stat.ModTime())
 }
 
 // A /set_model of the config's own model clears the stored choice, so a
-// later edit of the config's model takes effect at the next start; while a
-// choice is stored, such an edit does not (the startup line names both).
+// later edit of the config's model takes effect at the next start; so does
+// such an edit while a choice is stored, made over the model the edit
+// replaced (round 2: the startup warning names the choice and both models).
 func TestSetModel_TheConfigsOwnModelClearsTheChoice(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	info := captureInfoLocked(t)
+	info := captureWarningsLocked(t)
+	_ = captureInfoLocked(t)
 	_ = captureErrors(t)
 	dir, path := modelConfigDir(t, "claude-haiku-4-5")
 	db := modelDB(t)
@@ -162,6 +202,7 @@ func TestSetModel_TheConfigsOwnModelClearsTheChoice(t *testing.T) { //NOSONAR go
 	assert.Equal(t, "✅ Model set to `claude-haiku-4-5`, the config file's own: the stored choice is cleared, so the config file's model applies from now on.", reply)
 	assert.Equal(t, "claude-haiku-4-5", b.model())
 	assert.Empty(t, storedModel(t, b), "the row holds NULL")
+	assert.Empty(t, storedOver(t, b), "and NULL for the model it was made over")
 
 	require.NoError(t, os.WriteFile(path, modelConfig("claude-sonnet-5-5"), 0o600)) // the operator edits the config's model
 	again := modelBot(t, db, dir)
@@ -171,9 +212,124 @@ func TestSetModel_TheConfigsOwnModelClearsTheChoice(t *testing.T) { //NOSONAR go
 	require.Contains(t, sendSetModel(again, "claude-x-2"), "stored for this bot")
 	require.NoError(t, os.WriteFile(path, modelConfig("claude-opus-5-5"), 0o600))
 	third := modelBot(t, db, dir)
-	assert.Equal(t, "claude-x-2", third.model(), "a stored choice overrides the edit")
-	assert.Contains(t, info.String(), "[model_bot] model claude-x-2, a /set_model's choice stored in the database, overrides the config's model claude-opus-5-5")
-	assert.Equal(t, 1, overrideLogged(info.String()))
+	assert.Equal(t, "claude-opus-5-5", third.model(), "the edit clears the choice made over the model it replaced")
+	assert.Empty(t, storedModel(t, third))
+	assert.Empty(t, storedOver(t, third))
+	assert.Equal(t, "[model_bot] the stored /set_model choice claude-x-2, made over the config's model claude-sonnet-5-5, is cleared: the config's model is now claude-opus-5-5, and applies\n",
+		info.String(), "one warning, and no override")
+}
+
+// A choice made over the config's model as it is stays across restarts,
+// one override warned at each; the first start after an edit of the
+// config's model clears it, warned once, naming the choice and both
+// models, and the edited model runs, from then on, with no warning more
+// (HC2-2 round 2).
+func TestSetModel_AnEditOfTheConfigsModelClearsTheChoice(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	warns := captureWarningsLocked(t)
+	_ = captureInfoLocked(t)
+	_ = captureErrors(t)
+	dir, path := modelConfigDir(t, "claude-haiku-4-5")
+	db := modelDB(t)
+	require.Contains(t, sendSetModel(modelBot(t, db, dir), "claude-x-1"), "stored for this bot")
+
+	for i := range 2 {
+		b := modelBot(t, db, dir)
+		assert.Equal(t, "claude-x-1", b.model(), "restart %d, the config unchanged: the choice stays", i)
+		assert.Equal(t, "claude-x-1", storedModel(t, b))
+		assert.Equal(t, "claude-haiku-4-5", storedOver(t, b))
+	}
+	assert.Equal(t, 2, overrideLogged(warns.String()))
+	assert.Zero(t, clearedLogged(warns.String()))
+
+	require.NoError(t, os.WriteFile(path, modelConfig("claude-sonnet-5-5"), 0o600))
+	before := warns.String()
+	b := modelBot(t, db, dir)
+	assert.Equal(t, "claude-sonnet-5-5", b.model(), "the edit applies")
+	assert.Empty(t, storedModel(t, b), "the choice is cleared")
+	assert.Empty(t, storedOver(t, b))
+	assert.Equal(t, "[model_bot] the stored /set_model choice claude-x-1, made over the config's model claude-haiku-4-5, is cleared: the config's model is now claude-sonnet-5-5, and applies\n",
+		strings.TrimPrefix(warns.String(), before))
+
+	before = warns.String()
+	assert.Equal(t, "claude-sonnet-5-5", modelBot(t, db, dir).model())
+	assert.Equal(t, before, warns.String(), "nothing more to warn of")
+}
+
+// A choice whose row records no model it was made over (NULL: stored
+// before chosen_over was) is cleared at the next start, as an edit's is,
+// whatever the config's model: the warning says it was not recorded
+// (HC2-2 round 2).
+func TestSetModel_AChoiceMadeOverNoRecordedModelIsCleared(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	warns := captureWarningsLocked(t)
+	_ = captureInfoLocked(t)
+	_ = captureErrors(t)
+	dir, _ := modelConfigDir(t, "claude-haiku-4-5")
+	db := modelDB(t)
+	b := modelBot(t, db, dir)
+	require.NoError(t, db.Exec("UPDATE bot_models SET chosen_model = 'claude-x-1', chosen_over = NULL WHERE id = ?", b.botID).Error)
+
+	again := modelBot(t, db, dir)
+	assert.Equal(t, "claude-haiku-4-5", again.model())
+	assert.Empty(t, storedModel(t, again))
+	assert.Equal(t, "[model_bot] the stored /set_model choice claude-x-1, made over the config's model (not recorded), is cleared: the config's model is now claude-haiku-4-5, and applies\n",
+		warns.String())
+}
+
+// A /set_model whose argument is not one model ID (modelIDPattern) is
+// refused, and nothing changes: no row written, the model in memory kept.
+// The log gives the argument's length alone. Each refused form: a space in
+// it (two words), a quote, 129 bytes, a leading '-', a backtick, a letter
+// outside ASCII. The forms the API and the clouds use pass, 128 bytes
+// included (HC2-2 round 2).
+func TestSetModel_AnArgumentThatIsNotAModelIDIsRefused(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	info := captureInfoLocked(t)
+	errs := captureErrors(t)
+	dir, path := modelConfigDir(t, "claude-haiku-4-5")
+	stat, err := os.Stat(path)
+	require.NoError(t, err)
+	db := modelDB(t)
+	b := modelBot(t, db, dir)
+	require.Contains(t, sendSetModel(b, "claude-x-1"), "stored for this bot")
+
+	refusal := "❌ Nothing changed: that is not a model ID. A model ID is ASCII letters, digits, `.`, `-`, `_`, `:` and `@`, starts with a letter or a digit, and is at most 128 bytes. Usage: /set_model <model-id>"
+	for _, arg := range []string{"MARK claude", `MARK"claude`, "MARK" + strings.Repeat("a", 125), "-MARK", "MARK`x`", "MARKé"} {
+		assert.Equal(t, refusal, sendSetModel(b, arg), "%q", arg)
+		assert.Equal(t, "claude-x-1", b.model(), "%q", arg)
+		assert.Equal(t, "claude-x-1", storedModel(t, b), "%q: nothing stored", arg)
+		assert.Equal(t, "claude-haiku-4-5", storedOver(t, b))
+		assert.Contains(t, info.String(), fmt.Sprintf("[model_bot] /set_model by user 123 refused: its argument (%d bytes) is not a model ID", len(arg)))
+	}
+	assert.Contains(t, info.String(), "its argument (129 bytes)")
+	assert.NotContains(t, info.String()+errs.String(), "MARK", "no argument in the log")
+
+	for _, model := range []string{"claude-opus-5-5", "anthropic.claude-sonnet-5-5-v1:0", "claude-sonnet-5-5@20261001", "Claude_5.5", strings.Repeat("a", 128)} {
+		assert.Contains(t, sendSetModel(b, model), "stored for this bot", model)
+		assert.Equal(t, model, storedModel(t, b))
+	}
+	unchangedFile(t, path, modelConfig("claude-haiku-4-5"), stat.ModTime())
+}
+
+// A /set_model of the config's own model that clears the choice, but whose
+// read-back fails, says the choice is cleared, never that the model is
+// stored, and names the model memory keeps until the restart (scoped F4).
+func TestSetModel_AClearWhoseReadBackFailsSaysCleared(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	_ = captureInfo(t)
+	errs := captureErrors(t)
+	dir, _ := modelConfigDir(t, "claude-haiku-4-5")
+	db := modelDB(t)
+	b := modelBot(t, db, dir)
+	require.Contains(t, sendSetModel(b, "claude-x-1"), "stored for this bot")
+
+	stop := failOn(t, db, "query")
+	reply := sendSetModel(b, "claude-haiku-4-5")
+	stop()
+
+	assert.Equal(t, "⚠️ The stored choice is cleared, so the config file's model `claude-haiku-4-5` applies, but reading it back failed: the bot uses `claude-x-1` until it restarts.", reply)
+	assert.NotContains(t, reply, "stored for")
+	assert.Equal(t, "claude-x-1", b.model(), "memory kept")
+	assert.Empty(t, storedModel(t, b), "the row holds NULL")
+	assert.Contains(t, errs.String(), "[model_bot] /set_model by user 123: the choice cleared, but reading the bot's model: disk I/O error")
+	assert.Equal(t, "claude-haiku-4-5", modelBot(t, db, dir).model(), "the next start runs the config's model")
 }
 
 // A read-only config directory and file (as the compose file's :ro mount
@@ -254,6 +410,7 @@ func TestSetModel_ADatabaseErrorIsToldTruthfully(t *testing.T) { //NOSONAR go:S1
 	assert.Equal(t, "⚠️ `claude-x-3` is stored for this bot, but reading it back failed: the bot uses `claude-x-1` until it restarts.", reply)
 	assert.Equal(t, "claude-x-1", b.model(), "memory kept")
 	assert.Equal(t, "claude-x-3", storedModel(t, b))
+	assert.Equal(t, "claude-haiku-4-5", storedOver(t, b))
 	assert.Equal(t, "claude-x-3", modelBot(t, db, dir).model(), "the next start runs it")
 
 	require.NoError(t, db.Delete(&BotModel{}, b.botID).Error) // the bot's row gone (soft-deleted)
@@ -356,11 +513,25 @@ type preChoiceBotModel struct {
 
 func (preChoiceBotModel) TableName() string { return "bot_models" }
 
-// The migration (AutoMigrate, as initDB runs it) adds chosen_model to an
-// existing bot_models table, NULL in the rows it finds: such a bot starts
-// on its config's model, and logs no override.
+// roundOneBotModel is a bot_models row as round 1 of HC2-2 stored it: its
+// choice, and no record of the model it was made over.
+type roundOneBotModel struct {
+	gorm.Model
+	Identifier  string `gorm:"uniqueIndex"`
+	Name        string
+	LastSeenAt  *time.Time
+	ChosenModel *string
+}
+
+func (roundOneBotModel) TableName() string { return "bot_models" }
+
+// The migration (AutoMigrate, as initDB runs it) adds chosen_model and
+// chosen_over to an existing bot_models table, NULL in the rows it finds:
+// such a bot starts on its config's model, and logs no override, nor any
+// clear; a /set_model then stores both.
 func TestMigration_TheChosenModelColumnIsAddedNULL(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	info := captureInfoLocked(t)
+	info := captureWarningsLocked(t)
+	_ = captureInfoLocked(t)
 	db, err := openTestDB(t)
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(&preChoiceBotModel{}))
@@ -370,12 +541,39 @@ func TestMigration_TheChosenModelColumnIsAddedNULL(t *testing.T) { //NOSONAR go:
 	require.NoError(t, createDefaultRoles(db))
 
 	var nulls int64
-	require.NoError(t, db.Raw("SELECT COUNT(*) FROM bot_models WHERE identifier = 'model_bot' AND chosen_model IS NULL").Scan(&nulls).Error)
-	assert.Equal(t, int64(1), nulls, "the old row reads NULL")
+	require.NoError(t, db.Raw("SELECT COUNT(*) FROM bot_models WHERE identifier = 'model_bot' AND chosen_model IS NULL AND chosen_over IS NULL").Scan(&nulls).Error)
+	assert.Equal(t, int64(1), nulls, "the old row reads NULL in both")
 	dir, _ := modelConfigDir(t, "claude-haiku-4-5")
 	b := modelBot(t, db, dir)
 	assert.Equal(t, "claude-haiku-4-5", b.model())
-	assert.Zero(t, overrideLogged(info.String()))
+	assert.Empty(t, info.String(), "no override, no clear")
 	assert.Contains(t, sendSetModel(b, "claude-x-1"), "stored for this bot")
 	assert.Equal(t, "claude-x-1", storedModel(t, b))
+	assert.Equal(t, "claude-haiku-4-5", storedOver(t, b))
+}
+
+// The migration adds chosen_over to a table round 1 made, NULL in its
+// rows: a choice round 1 stored, its model unrecorded, is cleared at the
+// first start, warned once, and the config's model runs (HC2-2 round 2).
+func TestMigration_ARoundOneChoiceIsClearedAtTheFirstStart(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	warns := captureWarningsLocked(t)
+	_ = captureInfoLocked(t)
+	db, err := openTestDB(t)
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&roundOneBotModel{}))
+	chosen := "claude-x-1"
+	require.NoError(t, db.Create(&roundOneBotModel{Identifier: "model_bot", Name: "model_bot", ChosenModel: &chosen}).Error)
+
+	require.NoError(t, db.AutoMigrate(schemaModels()...))
+	require.NoError(t, createDefaultRoles(db))
+
+	var rows int64
+	require.NoError(t, db.Raw("SELECT COUNT(*) FROM bot_models WHERE identifier = 'model_bot' AND chosen_model = 'claude-x-1' AND chosen_over IS NULL").Scan(&rows).Error)
+	assert.Equal(t, int64(1), rows, "the choice kept, the model it was made over NULL")
+	dir, _ := modelConfigDir(t, "claude-haiku-4-5")
+	b := modelBot(t, db, dir)
+	assert.Equal(t, "claude-haiku-4-5", b.model())
+	assert.Empty(t, storedModel(t, b))
+	assert.Equal(t, "[model_bot] the stored /set_model choice claude-x-1, made over the config's model (not recorded), is cleared: the config's model is now claude-haiku-4-5, and applies\n",
+		warns.String())
 }

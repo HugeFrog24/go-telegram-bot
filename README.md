@@ -52,7 +52,7 @@ A scalable, multi-bot solution for Telegram using Go, GORM, and the Anthropic AP
 
    `docker compose up -d` runs the image of that name already on this host. If there is none, it pulls the published `bogerserge/go-telegram-bot:latest`, and builds from this checkout only if that pull fails. To build from your checkout, see [Updating](#updating) below.
 
-   The compose file mounts `config/` read-only, and the bot never writes it: `/set_model` keeps its choice in the database (under `data/`), so it lasts across restarts, and a `/set_model` to the model the config file names clears that choice, so the file's `model` applies again (an edit of it, from the next start).
+   The compose file mounts `config/` read-only, and the bot never writes it: `/set_model` keeps its choice in the database (under `data/`), so it lasts across restarts, and a `/set_model` to the model the config file names clears that choice, so the file's `model` applies again. So does an edit of the file's `model`, from the next start: the choice was made over the model the edit replaced, so that start clears it and logs a warning naming the choice and both models.
 
 #### Updating
 
@@ -624,7 +624,7 @@ journalctl -u telegram-bot -f
 | `/clear_hard`                     | All users   | Permanently delete your own chat history                     |
 | `/clear_hard <user_id>`           | Admin/Owner | Permanently delete all messages for a user across every chat |
 | `/clear_hard <user_id> <chat_id>` | Admin/Owner | Permanently delete a user's messages in a specific chat      |
-| `/set_model <model-id>`           | Admin/Owner | Switch the AI model live; the choice is stored in the database, kept across restarts, and overrides the config's `model` until a `/set_model` to that model clears it |
+| `/set_model <model-id>`           | Admin/Owner | Switch the AI model live. The ID is ASCII letters, digits, `.`, `-`, `_`, `:` and `@`, starting with a letter or a digit, at most 128 bytes (`^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$`); anything else is refused, and nothing is stored. The choice is stored in the database, kept across restarts, and overrides the config's `model` until a `/set_model` to that model clears it, or the config's `model` is edited: the next start then clears it, with a warning in the log |
 
 > **Note:** In private DMs each user's `chat_id` equals their `user_id`. The scoped `<chat_id>` form is mainly useful for group chat moderation.
 
