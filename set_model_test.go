@@ -13,7 +13,7 @@ package main
 // or is not recorded, clears the choice, warned once (dropStaleChoice); an
 // override is a warning; and an argument that is not a model ID is refused,
 // with nothing stored. Round 3: the clear warning quotes the choice and
-// the models.
+// the models; and the config's own model is taken before the pattern.
 
 import (
 	"encoding/json"
@@ -305,6 +305,42 @@ func TestSetModel_AClearedChoiceIsLoggedAsOneQuotedLine(t *testing.T) { //NOSONA
 		assert.Equal(t, 1, strings.Count(logged, "\n"), "one line")
 		assert.NotContains(t, logged, "\x1b", "no escape character")
 	}
+}
+
+// The config's own model is taken before the pattern (HC2-2 round 3):
+// with a config's model modelIDPattern refuses (vendor/claude-x, a
+// gateway's form), a /set_model of another model is stored over it, and a
+// /set_model of vendor/claude-x clears the choice, the reply saying so,
+// and the config's model runs; another argument with a '/' is still
+// refused. The config file is never written.
+func TestSetModel_TheConfigsModelIsTakenBeforeThePattern(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	_ = captureWarningsLocked(t)
+	info := captureInfoLocked(t)
+	_ = captureErrors(t)
+	dir, path := modelConfigDir(t, "vendor/claude-x")
+	stat, err := os.Stat(path)
+	require.NoError(t, err)
+	require.False(t, modelIDPattern.MatchString("vendor/claude-x"), "outside the pattern")
+	db := modelDB(t)
+	b := modelBot(t, db, dir)
+	require.Equal(t, "vendor/claude-x", b.model())
+
+	require.Contains(t, sendSetModel(b, "claude-x-1"), "stored for this bot")
+	assert.Equal(t, "claude-x-1", b.model())
+	assert.Equal(t, "vendor/claude-x", storedOver(t, b))
+
+	assert.Equal(t, "✅ Model set to `vendor/claude-x`, the config file's own: the stored choice is cleared, so the config file's model applies from now on.",
+		sendSetModel(b, "vendor/claude-x"))
+	assert.Equal(t, "vendor/claude-x", b.model())
+	assert.Empty(t, storedModel(t, b), "the choice is cleared")
+	assert.Empty(t, storedOver(t, b))
+	assert.Contains(t, info.String(), "[model_bot] model vendor/claude-x, the config's, by user 123: the stored choice is cleared")
+
+	assert.Contains(t, sendSetModel(b, "vendor/claude-y"), "that is not a model ID", "another argument with a '/'")
+	assert.Equal(t, "vendor/claude-x", b.model())
+	assert.Empty(t, storedModel(t, b), "nothing stored")
+	unchangedFile(t, path, modelConfig("vendor/claude-x"), stat.ModTime())
+	assert.Equal(t, "vendor/claude-x", modelBot(t, db, dir).model(), "a restart runs the config's model")
 }
 
 // A /set_model whose argument is not one model ID (modelIDPattern) is
