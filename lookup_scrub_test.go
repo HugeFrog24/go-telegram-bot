@@ -270,6 +270,18 @@ func thinkingStep(think, id, input string) []string {
 	return evStream(append(parts, evToolUseBlock(len(parts), id, viewFramesToolName, input), evMessageEnd("tool_use"))...)
 }
 
+// evRedactedThinkingBlock is a redacted_thinking block holding data, as the
+// API streams one: whole in its start event.
+func evRedactedThinkingBlock(index int, data string) []string {
+	return []string{evBlockStart(index, `{"type":"redacted_thinking","data":`+jsonString(data)+`}`), evBlockStop(index)}
+}
+
+// redactedStep is a stream whose response holds a redacted_thinking block,
+// then calls view_frames once (call id, input), and stops for tool use.
+func redactedStep(id, input string) []string {
+	return evStream(evRedactedThinkingBlock(0, "ZW5jcnlwdGVk-"+id), evToolUseBlock(1, id, viewFramesToolName, input), evMessageEnd("tool_use"))
+}
+
 // R2-4 (scoped hc2b1 finding 2): the stand-in binds a thinking block to
 // the request whose response produced it, as the API does, not to the
 // first request that carries it back. Request 0's response thinks, then
@@ -539,4 +551,77 @@ func TestGetAnthropicResponse_AFrameWhoseVideoDiedSinceComesOutOfTheNextRequest(
 			assert.Contains(t, logged.String(), "the frames of a lookup of video v1 in chat")
 		})
 	}
+}
+
+// The rule for thinking blocks holds a redacted_thinking block as it holds
+// a thinking block (holdsThinking; scoped hc2b1 P1b, adopted in R2-3): v1,
+// looked at in step 1, dies while step 2's lookup (of v2) renders, each
+// response holding a redacted_thinking block alone. Nothing before the
+// newest user message changes: v1's result goes again as it went, and the
+// API (thinkingAPI) takes the request.
+func TestGetAnthropicResponse_ARedactedThinkingBlockKeepsAnEarlierFrame(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	api := &thinkingAPI{streams: [][]string{
+		redactedStep("toolu_a_1", frameAt("v1", 1, 1, 1)),
+		redactedStep("toolu_b_1", frameAt("v2", 1, 1, 1)),
+		answer("Seen."),
+	}}
+	b := lookupBot(t, nil)
+	b.anthropicClient = api.client(t)
+	logged := captureInfoLocked(t)
+	_ = captureErrors(t)
+	tools := standInLookupTools(t)
+	k := shopChat
+	b.getOrCreateChatMemory(k)
+	v1, _ := standInVideo(t, b, k, 10)
+	v2, _ := standInVideo(t, b, k, 11)
+	tools.set(nil, nil, func(_ context.Context, path string, _ sheetSpec) error {
+		if path == v2.Path {
+			b.buryMessages(k, []int{v1.TelegramMessageID})
+		}
+		return nil
+	})
+
+	reply, _, err := askWithHistory(t, b, k, "look")
+
+	require.NoError(t, err)
+	assert.Equal(t, "Seen.", reply)
+	require.Equal(t, 3, api.count())
+	assert.Empty(t, api.refusals())
+	_, firstRaw := api.result(t, 1, "toolu_a_1")
+	_, againRaw := api.result(t, 2, "toolu_a_1")
+	assert.Equal(t, canonical(t, uncached(t, json.RawMessage(firstRaw))), canonical(t, uncached(t, json.RawMessage(againRaw))))
+	assert.NotContains(t, logged.String(), "taken out of the call")
+}
+
+// The loop's scrub passes sent (scoped hc2b1 P5, adopted in R2-3): a lookup
+// whose video dies before any accepted request carried its frame leaves the
+// record. No thinking block: v1 is deleted while request 1, which carries
+// its frame, is refused with a 404 of a history file; the heal retries in
+// place, the scrub takes the frame out first, and the record names
+// nothing.
+func TestGetAnthropicResponse_AFrameTakenOutBeforeItsFirstCarryLeavesTheRecord(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	api := &thinkingAPI{dead: map[int]string{1: "file_dead"}, streams: [][]string{
+		thinkingStep("", "toolu_a_1", frameAt("v1", 1, 1, 1)),
+		nil,
+		answer("Seen."),
+	}}
+	b := lookupBot(t, nil)
+	b.anthropicClient = api.client(t)
+	_ = captureInfoLocked(t)
+	_ = captureErrors(t)
+	standInLookupTools(t)
+	k := shopChat
+	b.getOrCreateChatMemory(k)
+	v1, _ := standInVideo(t, b, k, 10)
+	api.hooks = map[int]func(){1: func() { b.buryMessages(k, []int{v1.TelegramMessageID}) }}
+
+	reply, record, err := askAboutPhoto(t, b, k, "look")
+
+	require.NoError(t, err)
+	assert.Equal(t, "Seen.", reply)
+	require.Equal(t, 3, api.count())
+	assert.Empty(t, api.refusals())
+	again, _ := api.result(t, 2, "toolu_a_1")
+	assert.Nil(t, again.jpeg(t), "the frame taken out before the retry")
+	assert.Empty(t, record, "its frame never reached the model")
 }

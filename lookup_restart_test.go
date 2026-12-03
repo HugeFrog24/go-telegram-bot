@@ -152,3 +152,66 @@ func TestGetAnthropicResponse_ARestartKeepsTheStepCount(t *testing.T) { //NOSONA
 	}
 	assert.Equal(t, 1, capped, "step 9 answered with no more lookups")
 }
+
+// HC2-12 with a redacted_thinking block (scoped hc2b1 P1, adopted in R2-3):
+// holdsThinking sees one too. A 404 of a history file after a step whose
+// response held only a redacted_thinking block: the call restarts, so the
+// retry carries no edited history ahead of the block, and answers.
+func TestGetAnthropicResponse_ASelfHealAheadOfARedactedThinkingBlockRestartsTheCall(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	api := &thinkingAPI{dead: map[int]string{1: "file_dead"}, streams: [][]string{
+		redactedStep("toolu_a_1", frameAt("v1", 1, 1, 1)),
+		nil,
+		answer("Seen."),
+	}}
+	b := lookupBot(t, nil)
+	b.anthropicClient = api.client(t)
+	_ = captureInfoLocked(t)
+	errs := captureErrors(t)
+	standInLookupTools(t)
+	k := chatKey(42)
+	standInVideo(t, b, k, 10)
+
+	reply, record, err := askAboutPhoto(t, b, k, "what is at 0:01?")
+
+	require.NoError(t, err)
+	assert.Equal(t, "Seen.", reply)
+	require.Equal(t, 3, api.count())
+	assert.Empty(t, api.refusals())
+	assert.Contains(t, string(api.body(t, 1)), `"type":"redacted_thinking"`, "the failed request replayed the redacted block")
+	retry := string(api.body(t, 2))
+	assert.NotContains(t, retry, `"type":"redacted_thinking"`)
+	assert.NotContains(t, retry, "toolu_a_1")
+	assert.Empty(t, record)
+	assert.Contains(t, errs.String(), "restarts from its healed history")
+}
+
+// HC2-12: a restart keeps in the record the lookups that a request the API
+// accepted carried (forget(sent), not forget(0); scoped hc2b1 P2, adopted
+// in R2-3), and drops the one only the refused request carried: step 1's
+// lookup went in request 1, step 2's only in request 2, which a 404 of a
+// history file refused.
+func TestGetAnthropicResponse_ARestartKeepsTheCarriedLookupsInTheRecord(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	api := &thinkingAPI{dead: map[int]string{2: "file_dead"}, streams: [][]string{
+		thinkingStep("look at 1 s", "toolu_a_1", frameAt("v1", 1, 1, 1)),
+		thinkingStep("and 2 s", "toolu_b_1", frameAt("v1", 2, 2, 1)),
+		nil,
+		answer("Seen."),
+	}}
+	b := lookupBot(t, nil)
+	b.anthropicClient = api.client(t)
+	_ = captureInfoLocked(t)
+	_ = captureErrors(t)
+	tools := standInLookupTools(t)
+	k := chatKey(42)
+	standInVideo(t, b, k, 10)
+
+	reply, record, err := askAboutPhoto(t, b, k, "what is at 0:01?")
+
+	require.NoError(t, err)
+	assert.Equal(t, "Seen.", reply)
+	require.Equal(t, 4, api.count())
+	assert.Empty(t, api.refusals())
+	assert.NotContains(t, string(api.body(t, 3)), "toolu_a_1")
+	assert.Equal(t, int32(2), tools.renders.Load())
+	assert.Equal(t, "v1 0:01.0 (1 frame)", record, "the lookup request 1 carried stays; the one only request 2 carried goes")
+}
