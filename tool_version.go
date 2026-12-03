@@ -105,14 +105,17 @@ var versionTimeout = 5 * time.Second
 //     8.1.2), which Debian's tracker rates no security impact: a memory
 //     leak in the ffmpeg command-line tool.
 //   - 8.1.4 (2026-11-30) is the first 8.1 release with the fixes for three
-//     denial-of-service CVEs the bot's inputs can reach (-107678, MOV's
-//     pssh; -125183 and -125185, HEVC), which the sandbox, RLIMIT_CPU and
-//     the timeouts contain; the floor does not require them. The Docker
+//     denial-of-service CVEs the bot's inputs can reach: -107678, MOV's
+//     pssh (release/8.1 cf5842c8, a cherry-pick of master 969c7eb0), and
+//     -125183 (696b9f94) and -125185 (d42dd1bc), HEVC, each commit first
+//     in n8.1.4 (cve-ffmpeg-8.1.3-r0.md). The sandbox, RLIMIT_CPU and the
+//     timeouts contain them; the floor does not require them. The Docker
 //     image's ffmpeg, Alpine 3.24's, is 8.1.4 as of 2026-12-03, so an image
-//     built since carries them. For 9.x it is not settled: NVD gives them as
-//     affecting FFmpeg "through 9.0.2", which suggests 9.0.3 (2026-11-28)
-//     carries them, while Debian's tracker lists its 9.1 package as open to
-//     all three.
+//     built since with --no-cache carries them. Whether any 9.x release
+//     carries them is unknown: NVD's "through 9.0.2" names the newest
+//     release when it published them, before 9.0.3 existed, so it says
+//     nothing of 9.0.3, and Debian's tracker lists its 9.1 package as open
+//     to all three. Treat 9.x as lacking them.
 //   - 9.0.2: NVD lists fixes for "FFmpeg before 8.1.3 and 9.x before 9.0.2"
 //     (CVE-2026-125244, a VVC out-of-bounds write; -125267, an APAC heap
 //     out-of-bounds write; -125174, -125209, -125228, -107660), so 9.0 and
@@ -149,12 +152,13 @@ const (
 // inside the h264 and hevc decoders the allowlist lets run, so no
 // allowlist keeps a video's enhancement data from it, and CVE-2026-125262,
 // a heap overflow in libavcodec/lcevcdec.c, reaches it. Upstream fixed it
-// on the 8.1 branch in 8.1.4 (cve-ffmpeg-8.1.3-r0.md), but the gate does
-// not track which builds carry the fix: a build whose configuration line
-// enables the decoder (builtWithLCEVC) is off, whatever its version, and
-// no opt-in accepts it: the opt-in vouches for the floor's fixes, which do
-// not cover it (the controller's ruling for Task 9; revisit when the floor
-// moves to 8.1.4). The Docker image's Alpine build has no LCEVC decoder.
+// on the 8.1 branch in 8.1.4 (release/8.1 d7a5ea2026, first in n8.1.4:
+// cve-ffmpeg-8.1.3-r0.md), but the gate does not track which builds carry
+// the fix: a build whose configuration line enables the decoder
+// (builtWithLCEVC) is off, whatever its version, and no opt-in accepts it:
+// the opt-in vouches for the floor's fixes, which do not cover it (the
+// controller's ruling for Task 9; revisit when the floor moves to 8.1.4).
+// The Docker image's Alpine build has no LCEVC decoder.
 //
 // The check reads the tool's own configuration line: a shared libavcodec
 // built with the decoder, under a tool built without it, shows nothing
