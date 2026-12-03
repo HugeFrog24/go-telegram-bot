@@ -7,12 +7,16 @@ package main
 // plain apology with a reference that the error's log line carries too.
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/go-telegram/bot/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -98,10 +102,14 @@ func TestErrorReply_AnElevatedSenderInAPrivateChatGetsTheRawError(t *testing.T) 
 // change the model), an admin in a topic, a group's or one of their own
 // private chat with the bot, and an admin in a chat the bot never sees but
 // the check does not take on trust: another's private chat, or a shared
-// one whose id is the admin's.
+// one whose id is the admin's. Nor does the gate take shared on trust
+// (round 2): a group's own id holding the admin role, its chat not marked
+// shared, and a Business chat not marked shared, get the reference too.
 func TestErrorReply_AnyoneElseGetsAReference(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _ := setupBotForTest(t, 123)
 	admin := withAdmin(t, b)
+	createUserWithRole(t, b, groupChatID, "thegroup", "admin")
+	createUserWithRole(t, b, 777, "customer", "admin")
 	_ = captureErrors(t)
 	boom := errors.New("upstream said RAW-ERROR-MARKER")
 	for name, c := range map[string]struct {
@@ -114,10 +122,74 @@ func TestErrorReply_AnyoneElseGetsAReference(t *testing.T) { //NOSONAR go:S100 -
 		"an admin, in a group's topic":  {replyTarget{chatID: -100500, threadID: 7, shared: true, forum: true, forumChat: true}, admin},
 		"an admin, in a private topic":  {replyTarget{chatID: admin, threadID: 7, forum: true}, admin},
 		"an admin, in a shared chat":    {replyTarget{chatID: admin, shared: true}, admin},
+		"a group's own id, unmarked":    {replyTarget{chatID: groupChatID}, groupChatID},
+		"a Business chat, unmarked":     {replyTarget{chatID: 777, businessConnectionID: "bc1"}, 777},
 	} {
 		reply := b.anthropicErrorReplyIn(c.to, boom, c.userID)
 		assert.Equal(t, []string{genericReply(b)}, refless(reply), name)
 	}
+}
+
+// A turn's request keeps its chat's shared (round 2): every target built
+// from a request, whatever the kind of turn, is as shared as the one it
+// was made for, so the error reply's gate sees a group as a group.
+func TestErrorReply_ATurnsTargetKeepsShared(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for name, to := range map[string]replyTarget{
+		"a private chat":                    {chatID: 456},
+		"a group":                           {chatID: groupChatID, shared: true},
+		"a group topic":                     {chatID: groupChatID, threadID: 7, forum: true, shared: true},
+		"a Business chat":                   {chatID: 777, businessConnectionID: "bc1", shared: true},
+		"a channel's direct-messages topic": {chatID: -100700, threadID: 9, directTopic: true, shared: true},
+	} {
+		assert.Equal(t, to, turnRequest{}.to(to).target(), name)
+	}
+}
+
+// The gate, through the turn path (round 2: turnRequest.target carried no
+// shared, so a group whose own id held the admin role got the raw error).
+// One failed model call each: an anonymous admin of a group whose id holds
+// the admin role, and a named admin in that group, get the reference; that
+// admin in their private chat gets the raw error; in a Business chat the
+// owner and an admin, writing as customers, get the reference.
+func TestErrorReply_TheGateThroughTheTurnPath(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, `{"type":"error","error":{"type":"invalid_request_error","message":"ELEVATED-DETAIL"}}`, http.StatusBadRequest)
+	}))
+	t.Cleanup(srv.Close)
+	b, tg := historyTestBot(t, nil)
+	useAnthropicStub(b, &anthropicStub{url: srv.URL})
+	b.config.MessagePerHour, b.config.MessagePerDay = 100, 100
+	createUserWithRole(t, b, groupChatID, "thegroup", "admin") // the group's own sender identity, elevated
+	named := createUserWithRole(t, b, 7777, "admin7777", "admin")
+	errs := captureErrorsLocked(t)
+
+	for i, c := range []struct {
+		name   string
+		update *models.Update
+		raw    bool
+	}{
+		{"an anonymous admin, the group's id elevated", asAnonymousAdmin(textUpdate(groupChatID, 9010, anonymousAdmin, "ANON: hi")), false},
+		{"a named admin in the group", textUpdate(groupChatID, 9011, named, "NAMED: hi"), false},
+		{"that admin in their private chat", directText(9012, named, "PRIVATE: hi"), true},
+		{"the owner in a Business chat", businessText("bc1", 9013, botOwner, "OWNER AS A CUSTOMER: hi"), false},
+		{"an admin in a Business chat", businessText("bc1", 9014, named, "ADMIN AS A CUSTOMER: hi"), false},
+	} {
+		b.handleUpdate(context.Background(), nil, c.update)
+		waitAllIdle(t, b)
+		sent := sentTexts(tg.sent)
+		require.Len(t, sent, i+1, c.name)
+		if c.raw {
+			assert.Contains(t, sent[i], "ELEVATED-DETAIL", c.name)
+			assert.NotRegexp(t, errorRefIn, sent[i], c.name)
+			continue
+		}
+		assert.Equal(t, []string{genericReply(b)}, refless(sent[i]), c.name)
+		assert.NotContains(t, sent[i], "ELEVATED-DETAIL", c.name)
+		ref := errorRefIn.FindStringSubmatch(sent[i])[1]
+		assert.Contains(t, errs.String(), "(ref "+ref+"): ", "%s: the log line holds the reference", c.name)
+	}
+	assert.Contains(t, errs.String(), fmt.Sprintf("model call failed in chat %d (ref ", groupChatID))
+	assert.Equal(t, 1, strings.Count(errs.String(), "the error shown to its sender"), "the private chat's alone")
 }
 
 // contentStream is a stream holding each kind of content the logs could

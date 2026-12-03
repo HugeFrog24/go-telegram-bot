@@ -841,20 +841,32 @@ func (b *Bot) runTextTurn(turn *chatTurn, turnCtx context.Context, req turnReque
 // anthropicErrorReplyIn is the reply to a failed model call for a sender in
 // the chat to, and logs the error. The raw error goes only to a sender who
 // may change the model (hasScopeIn: in a Business chat no sender may, T8),
-// in a private chat with the bot, where no one else reads it, and outside
-// its topics (a bot with forum topic mode): never in a group, a topic or a
-// Business chat (HC2-3). Anyone else, an admin in a group included, gets
-// the plain apology and a reference, eight hex digits from crypto/rand
-// (errorRef), which the error's log line carries too, so the operator can
-// find the error a user quotes.
+// in a private chat with the bot (privateWithBot: the sender's own chat,
+// where no one else reads it), outside its topics (a bot with forum topic
+// mode): never in a group, a topic or a Business chat (HC2-3). Anyone
+// else, an admin in a group included, an anonymous one too (who writes as
+// the group, so with the group's id), gets the plain apology and a
+// reference, eight hex digits from crypto/rand (errorRef), which the
+// error's log line carries too, so the operator can find the error a user
+// quotes.
 func (b *Bot) anthropicErrorReplyIn(to replyTarget, err error, userID int64) string {
-	if !to.shared && to.threadID == 0 && to.chatID == userID && b.hasScopeIn(to, userID, ScopeModelSet) {
+	if privateWithBot(to) && to.chatID == userID && b.hasScopeIn(to, userID, ScopeModelSet) {
 		ErrorLogger.Printf("[%s] model call failed in chat %d, the error shown to its sender: %v", b.config.ID, to.chatID, err)
 		return b.anthropicErrorReply(err, true)
 	}
 	ref := errorRef()
 	ErrorLogger.Printf("[%s] model call failed in chat %d (ref %s): %v", b.config.ID, to.chatID, ref, err)
 	return b.anthropicErrorReply(err, false) + " (ref " + ref + ")"
+}
+
+// privateWithBot reports whether to is a private chat with the bot, outside
+// its topics, by to alone, whatever its caller filled in: a chat not shared
+// (a group, a channel or a Business chat: targetFor), with a positive id (a
+// group's, a supergroup's, a channel's and a direct-messages chat's are
+// negative), no Business connection, and no topic, a direct-messages
+// chat's or a forum's (HC2-3, round 2).
+func privateWithBot(to replyTarget) bool {
+	return !to.shared && to.chatID > 0 && to.businessConnectionID == "" && !to.directTopic && to.threadID == 0
 }
 
 // anthropicErrorReply is the reply to a failed model call: the raw error

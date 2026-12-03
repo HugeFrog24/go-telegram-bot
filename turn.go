@@ -41,6 +41,7 @@ type turnRequest struct {
 	threadID                                    int  // forum topic of the message that produced the request; 0 outside topics
 	forum                                       bool // threadID is a forum supergroup's topic, a conversation of its own (replyTarget.forum)
 	directTopic                                 bool // threadID is a direct-messages chat's topic (replyTarget.directTopic)
+	shared                                      bool // the chat is not the sender's alone: a group, a channel or a Business chat (replyTarget.shared)
 	isEmojiOnly                                 bool
 	memoryGen                                   uint64
 	// editRestart: an edit restarted the turn this request reruns. No later
@@ -53,16 +54,18 @@ type turnRequest struct {
 	joinedSeq, firstSeq uint64
 }
 
-// target is where this request's replies go.
+// target is where this request's replies go, shared as the chat is
+// (anthropicErrorReplyIn's gate reads it).
 func (r turnRequest) target() replyTarget {
 	return replyTarget{chatID: r.chatID, businessConnectionID: r.businessConnectionID, threadID: r.threadID,
-		forum: r.forum, directTopic: r.directTopic}
+		forum: r.forum, directTopic: r.directTopic, shared: r.shared}
 }
 
-// to is r for the conversation of target to: its chat, connection and topic.
+// to is r for the conversation of target to: its chat, connection and
+// topic, and whether the chat is shared.
 func (r turnRequest) to(to replyTarget) turnRequest {
-	r.chatID, r.businessConnectionID, r.threadID, r.forum, r.directTopic =
-		to.chatID, to.businessConnectionID, to.threadID, to.forum, to.directTopic
+	r.chatID, r.businessConnectionID, r.threadID, r.forum, r.directTopic, r.shared =
+		to.chatID, to.businessConnectionID, to.threadID, to.forum, to.directTopic, to.shared
 	return r
 }
 
