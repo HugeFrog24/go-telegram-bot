@@ -577,7 +577,9 @@ func TestLookupRecord_ARedoRecordsItsOwnCallsLookupsAlone(t *testing.T) { //NOSO
 			standInLookupTools(t)
 			sends := installSends(b.tgBot.(*MockTelegramClient), nil)
 			askedAndAnswered(t, b, customer)
-			standInVideo(t, b, k, 11) // sent after the clear (10): it stays
+			_, row := standInVideo(t, b, k, 11)  // sent after the clear (10): it stays
+			_, joined := b.joinConversation(row) // in the memory the turns read, as a video message is (HC2-13)
+			require.True(t, joined)
 			q := joinedQuestion(t, b, k, customer, 12, "Q12: what is in v1?")
 			req := turnRequest{ctx: context.Background(), chatID: customer.ID, userID: customer.ID, username: customer.Username}
 			turn, turnCtx, ok := b.beginTextTurn(req, q.Seq)

@@ -197,7 +197,14 @@ type chatTurn struct {
 	// (recordTurnReply). Each call sets it as it ends, so a redo's reply
 	// carries its own call's alone.
 	lookupNote string
+	// lookupScope is what the turn's lookups may name: the videos of the
+	// context it read last (markContext), nil before it read any (HC2-13).
+	lookupScope *lookupScope
 }
+
+// turnKey is the key under which a turn's own context holds the turn
+// (registerTurnLocked), for its lookups (turnLookupScope).
+type turnKey struct{}
 
 // earliest is the lowest of the non-zero sequences, or 0 when all are zero.
 func earliest(seqs ...uint64) uint64 {
@@ -225,7 +232,7 @@ func (b *Bot) registerTurnLocked(parent context.Context, k convKey, coveredSeq u
 		flood:      floodBudget{left: floodWaitBudget},
 	}
 	b.turns[k] = t
-	return t, ctx
+	return t, context.WithValue(ctx, turnKey{}, t)
 }
 
 // beginTextTurnLocked applies the late-message policy for a text flush. wantSeq
@@ -312,8 +319,9 @@ func (b *Bot) markSnapshot(turn *chatTurn, coveredSeq, frontierSeq, memoryGen ui
 
 // markContext is markSnapshot for a turn that read messages, its context,
 // up to frontierSeq, in the memory of generation memoryGen: it also records
-// which of them stood down (heldStoodDown), and that nothing it read now was
-// set aside. The caller holds chatMemoriesMu.
+// which of them stood down (heldStoodDown), what its lookups may name
+// (lookupScope), and that nothing it read now was set aside. The caller
+// holds chatMemoriesMu.
 func (b *Bot) markContext(turn *chatTurn, messages []Message, frontierSeq, memoryGen uint64) {
 	var stood map[uint]bool
 	for _, m := range messages {
@@ -325,9 +333,11 @@ func (b *Bot) markContext(turn *chatTurn, messages []Message, frontierSeq, memor
 		}
 	}
 	b.markSnapshot(turn, newestAnswerableSeq(messages), frontierSeq, memoryGen)
+	scope := lookupScopeOf(messages)
 	b.turnsMu.Lock()
 	defer b.turnsMu.Unlock()
 	turn.heldStoodDown = stood
+	turn.lookupScope = scope
 	// What a clear set aside was written from what the turn read before. A
 	// turn that reads again (claimReply's redo) having shown nothing reads
 	// memory as the clear left it; a clear from here on sets its reply aside
@@ -403,6 +413,19 @@ func (b *Bot) lookupSink(turn *chatTurn) func(string) {
 		defer b.turnsMu.Unlock()
 		turn.lookupNote = note
 	}
+}
+
+// turnLookupScope is the lookupScope of the turn whose own context ctx is
+// (registerTurnLocked), under turnsMu; inTurn is false for a context of no
+// turn's. Every call of the model of the bot runs on its turn's context.
+func (b *Bot) turnLookupScope(ctx context.Context) (scope *lookupScope, inTurn bool) {
+	turn, inTurn := ctx.Value(turnKey{}).(*chatTurn)
+	if !inTurn {
+		return nil, false
+	}
+	b.turnsMu.Lock()
+	defer b.turnsMu.Unlock()
+	return turn.lookupScope, true
 }
 
 // turnLookupNote is the record of the frame lookups of turn's last call of
