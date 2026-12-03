@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -28,12 +29,15 @@ const thinkingCheckRefusal = `{"type":"error","error":{"type":"invalid_request_e
 
 // thinkingAPI is the Messages API as its preserved-thinking check makes it:
 // the scoped r4 stand-in, its 400 given by a check rather than by hand. A
-// request that replays a thinking block (the same block, by its JSON) whose
-// messages before it are not, cache_control aside, those before it in the
-// first request that carried it is refused with that 400. Request i (from
-// 0) gets streams[i], unless it is refused so, or dead names a file for it:
-// then the Files API's 404 for that file. hooks[i] runs as request i
-// comes, before its answer. A file's delete is answered as done.
+// thinking or redacted_thinking block is bound to the request whose
+// response produced it (produce): a request that replays the block (the
+// same block, by its JSON) whose messages before the one that holds it are
+// not, cache_control aside, that request's messages is refused with that
+// 400, from the block's first carry on, as is one that replays a block no
+// response of the API's produced. Request i (from 0) gets streams[i],
+// unless it is refused so, or dead names a file for it: then the Files
+// API's 404 for that file. hooks[i] runs as request i comes, before its
+// answer. A file's delete is answered as done.
 type thinkingAPI struct {
 	streams [][]string
 	dead    map[int]string
@@ -41,7 +45,7 @@ type thinkingAPI struct {
 
 	mu       sync.Mutex
 	bodies   [][]byte
-	prefixes map[string]string
+	bindings map[string][]string // a block's JSON: the messages of each request whose response produced it
 	refused  []int
 }
 
@@ -62,7 +66,10 @@ func (api *thinkingAPI) client(t *testing.T) anthropic.Client {
 		if !bound {
 			api.refused = append(api.refused, n)
 		}
-		hook, dead := api.hooks[n], api.dead[n]
+		hook, dead, stream := api.hooks[n], api.dead[n], api.streams[min(n, len(api.streams)-1)]
+		if bound && dead == "" {
+			api.produce(t, body, stream)
+		}
 		api.mu.Unlock()
 		if hook != nil {
 			hook()
@@ -78,17 +85,17 @@ func (api *thinkingAPI) client(t *testing.T) anthropic.Client {
 			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"not_found_error","message":"File not found: `+dead+`"},"request_id":"req_b1"}`)
 		default:
 			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = io.WriteString(w, sseFrames(api.streams[min(n, len(api.streams)-1)]))
+			_, _ = io.WriteString(w, sseFrames(stream))
 		}
 	}))
 	t.Cleanup(srv.Close)
 	return anthropic.NewClient(option.WithBaseURL(srv.URL), option.WithAPIKey("test"), option.WithMaxRetries(0))
 }
 
-// bound reports whether every thinking block body replays has the
-// messages before it that it was first carried with, cache_control aside,
-// and notes those of each block it carries first. The caller holds api.mu.
-func (api *thinkingAPI) bound(t *testing.T, body []byte) bool {
+// carriedMessages is the messages of request body, each its role and its
+// blocks, cache_control taken out (uncached); ok is false for a body that
+// is not JSON.
+func carriedMessages(t *testing.T, body []byte) (messages []map[string]any, ok bool) {
 	var req struct {
 		Messages []struct {
 			Role    string            `json:"role"`
@@ -97,28 +104,89 @@ func (api *thinkingAPI) bound(t *testing.T, body []byte) bool {
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		t.Errorf("a request body that is not JSON: %v", err)
+		return nil, false
+	}
+	for _, m := range req.Messages {
+		content := []any{}
+		for _, raw := range m.Content {
+			content = append(content, uncached(t, raw))
+		}
+		messages = append(messages, map[string]any{"role": m.Role, "content": content})
+	}
+	return messages, true
+}
+
+// isThinkingBlock reports whether block, decoded, is a thinking or
+// redacted_thinking block.
+func isThinkingBlock(block any) bool {
+	m, _ := block.(map[string]any)
+	kind, _ := m["type"].(string)
+	return kind == "thinking" || kind == "redacted_thinking"
+}
+
+// bound reports whether every thinking block body replays has before the
+// message that holds it the messages of a request whose response produced
+// it, cache_control aside. The caller holds api.mu.
+func (api *thinkingAPI) bound(t *testing.T, body []byte) bool {
+	messages, ok := carriedMessages(t, body)
+	if !ok {
 		return false
 	}
-	if api.prefixes == nil {
-		api.prefixes = map[string]string{}
-	}
-	var before []any
-	for _, m := range req.Messages {
-		var content []any
-		for _, raw := range m.Content {
-			block := uncached(t, raw)
-			if kind, _ := block.(map[string]any)["type"].(string); kind == "thinking" || kind == "redacted_thinking" {
-				key, prefix := canonical(t, block), canonical(t, append(before, map[string]any{"role": m.Role, "content": content}))
-				if first, ok := api.prefixes[key]; ok && first != prefix {
-					return false
-				}
-				api.prefixes[key] = prefix
+	for i, m := range messages {
+		for _, block := range m["content"].([]any) {
+			if isThinkingBlock(block) && !slices.Contains(api.bindings[canonical(t, block)], canonical(t, messages[:i])) {
+				return false
 			}
-			content = append(content, block)
 		}
-		before = append(before, map[string]any{"role": m.Role, "content": content})
 	}
 	return true
+}
+
+// produce binds each thinking or redacted_thinking block of stream, the
+// response to request body, to body's messages, cache_control aside: the
+// block as a later request replays it (its type, its thinking and
+// signature, or its data, as the stream gave them). The caller holds
+// api.mu.
+func (api *thinkingAPI) produce(t *testing.T, body []byte, stream []string) {
+	messages, ok := carriedMessages(t, body)
+	if !ok {
+		return
+	}
+	if api.bindings == nil {
+		api.bindings = map[string][]string{}
+	}
+	blocks := map[int]map[string]any{}
+	var order []int
+	for _, data := range stream {
+		var ev struct {
+			Type         string         `json:"type"`
+			Index        int            `json:"index"`
+			ContentBlock map[string]any `json:"content_block"`
+			Delta        map[string]any `json:"delta"`
+		}
+		if err := json.Unmarshal([]byte(data), &ev); err != nil {
+			t.Errorf("a stream event that is not JSON: %v", err)
+			return
+		}
+		block := blocks[ev.Index]
+		switch {
+		case ev.Type == "content_block_start" && isThinkingBlock(ev.ContentBlock):
+			blocks[ev.Index] = ev.ContentBlock
+			order = append(order, ev.Index)
+		case ev.Type == "content_block_delta" && block != nil:
+			for _, field := range []string{"thinking", "signature"} {
+				if ev.Delta["type"] == field+"_delta" {
+					sofar, _ := block[field].(string)
+					more, _ := ev.Delta[field].(string)
+					block[field] = sofar + more
+				}
+			}
+		}
+	}
+	for _, i := range order {
+		key := canonical(t, blocks[i])
+		api.bindings[key] = append(api.bindings[key], canonical(t, messages))
+	}
 }
 
 // uncached is raw decoded, every cache_control in it taken out.
@@ -200,6 +268,85 @@ func thinkingStep(think, id, input string) []string {
 		parts = append(parts, evThinkingBlock(0, think))
 	}
 	return evStream(append(parts, evToolUseBlock(len(parts), id, viewFramesToolName, input), evMessageEnd("tool_use"))...)
+}
+
+// R2-4 (scoped hc2b1 finding 2): the stand-in binds a thinking block to
+// the request whose response produced it, as the API does, not to the
+// first request that carries it back. Request 0's response thinks, then
+// calls view_frames; the requests after it carry that response back. An
+// edit ahead of the block is refused whether it is made before the block's
+// first carry or after; nothing changed, an edit after the block (the tool
+// result) or a cache breakpoint put on are not; a block no response
+// produced is refused.
+func TestThinkingAPI_ABlockIsBoundToTheRequestWhoseResponseProducedIt(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	user := func(text string) anthropic.BetaMessageParam {
+		return anthropic.NewBetaUserMessage(anthropic.NewBetaTextBlock(text))
+	}
+	result := func(text string) anthropic.BetaMessageParam {
+		return anthropic.NewBetaUserMessage(toolResult("toolu_a_1", text, nil, false))
+	}
+	cached := func() anthropic.BetaMessageParam {
+		m := []anthropic.BetaMessageParam{user("look")}
+		markTrailingCacheBreakpoint(m)
+		return m[0]
+	}
+	forged := anthropic.BetaMessageParam{OfAssistant: &anthropic.BetaAssistantMessageParam{Content: []anthropic.BetaContentBlockParamUnion{
+		anthropic.NewBetaThinkingBlock("c2lnbmF0dXJl", "look at v2"),
+		anthropic.NewBetaToolUseBlock("toolu_a_1", map[string]any{"video": "v1"}, viewFramesToolName),
+	}}}
+	for name, c := range map[string]struct {
+		later   func(step anthropic.BetaMessageParam) [][]anthropic.BetaMessageParam
+		refused []int
+	}{
+		"nothing changed ahead of it": {func(step anthropic.BetaMessageParam) [][]anthropic.BetaMessageParam {
+			return [][]anthropic.BetaMessageParam{{user("look"), step, result("frame")}}
+		}, nil},
+		"an edit ahead of it, before its first carry": {func(step anthropic.BetaMessageParam) [][]anthropic.BetaMessageParam {
+			return [][]anthropic.BetaMessageParam{{user("look again"), step, result("frame")}}
+		}, []int{1}},
+		"an edit ahead of it, after its first carry": {func(step anthropic.BetaMessageParam) [][]anthropic.BetaMessageParam {
+			return [][]anthropic.BetaMessageParam{{user("look"), step, result("frame")}, {user("look again"), step, result("frame")}}
+		}, []int{2}},
+		"an edit after it": {func(step anthropic.BetaMessageParam) [][]anthropic.BetaMessageParam {
+			return [][]anthropic.BetaMessageParam{{user("look"), step, result("frame")}, {user("look"), step, result("gone")}}
+		}, nil},
+		"a cache breakpoint put on ahead of it": {func(step anthropic.BetaMessageParam) [][]anthropic.BetaMessageParam {
+			return [][]anthropic.BetaMessageParam{{cached(), step, result("frame")}}
+		}, nil},
+		"a block no response produced": {func(anthropic.BetaMessageParam) [][]anthropic.BetaMessageParam {
+			return [][]anthropic.BetaMessageParam{{user("look"), forged, result("frame")}}
+		}, []int{1}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			api := &thinkingAPI{streams: [][]string{thinkingStep("look at v1", "toolu_a_1", frameAt("v1", 1, 1, 1)), answer("Seen.")}}
+			client := api.client(t)
+			send := func(messages []anthropic.BetaMessageParam) (anthropic.BetaMessage, error) {
+				stream := client.Beta.Messages.NewStreaming(t.Context(), anthropic.BetaMessageNewParams{Model: "claude-test", MaxTokens: 100, Messages: messages})
+				var msg anthropic.BetaMessage
+				for stream.Next() {
+					if err := msg.Accumulate(stream.Current()); err != nil {
+						return msg, err
+					}
+				}
+				return msg, stream.Err()
+			}
+
+			step, err := send([]anthropic.BetaMessageParam{user("look")})
+			require.NoError(t, err)
+			require.Equal(t, anthropic.BetaStopReasonToolUse, step.StopReason)
+			for i, messages := range c.later(step.ToParam()) {
+				_, err := send(messages)
+				if slices.Contains(c.refused, i+1) {
+					require.Error(t, err, "request %d", i+1)
+					assert.Contains(t, err.Error(), "bound to a different conversation")
+					continue
+				}
+				require.NoError(t, err, "request %d", i+1)
+			}
+
+			assert.Equal(t, c.refused, api.refusals())
+		})
+	}
 }
 
 // askWithHistory calls the model of b as conversation k's turn, its history
