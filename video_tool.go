@@ -260,7 +260,12 @@ type lookupScope struct {
 	records map[string]uint
 }
 
-// lookupScopeOf is the lookupScope of a turn that read messages.
+// lookupScopeOf is the lookupScope of a turn that read messages. A record
+// counts by the row that holds it, whether or not the request shows it: one
+// left out of what the model is shown (recordsInSystem leaves out the
+// record of a reply first in the window, after another reply or the
+// owner's message, or with no text) still lets the turn look at the video
+// it names, that video alone (HC2-13's residual, accepted).
 func lookupScopeOf(messages []Message) *lookupScope {
 	s := &lookupScope{rows: make(map[uint]bool, len(messages)), records: map[string]uint{}}
 	for _, m := range messages {

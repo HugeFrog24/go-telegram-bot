@@ -252,10 +252,14 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 				// than a call that never restarted; the lookups no accepted
 				// request carried leave its record, their results left
 				// behind (forget). The assembler goes on: reply text that a
-				// response before the restart committed (a model with no
-				// progress notes commits text ahead of a tool call) stays
-				// in the reply, and the restarted call, which no longer
-				// sees it, may write it again.
+				// response before the restart committed stays in the reply,
+				// and the restarted call, which no longer sees it, may write
+				// it again. A response commits text ahead of a tool call
+				// with notes off (every text block is answer), and with
+				// notes on too when the text is longer than a note
+				// (maxTextNoteRunes); nothing takes it back, as it may be on
+				// the user's screen or sent already. The same holds for the
+				// restart for a dead frame (R2-1, above).
 				ErrorLogger.Printf("[%s] self-heal ahead of a thinking block in chat %v: the call restarts from its healed history, %d tool step(s) and %d lookup(s) used kept",
 					b.config.ID, k, toolSteps, budget.used)
 				budget.forget(sent)
