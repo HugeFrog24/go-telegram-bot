@@ -131,6 +131,31 @@ func TestErrorReply_AnyoneElseGetsAReference(t *testing.T) { //NOSONAR go:S100 -
 	}
 }
 
+// The gate's private chat with the bot is one in its own right (round 2,
+// R2-1): not shared, a positive chat id, no Business connection, no
+// direct-messages topic and no topic, each term on its own, whatever the
+// target's shared says. Today hasScopeIn refuses an elevated scope in any
+// Business chat, and a direct-messages chat's id is a channel's, below 0,
+// so through the turn path those two terms change nothing; this pins them
+// for a target that comes some other way.
+func TestErrorReply_APrivateChatWithTheBotInItsOwnRight(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	cases := map[string]struct {
+		to   replyTarget
+		want bool
+	}{
+		"a private chat":                   {replyTarget{chatID: ownerChat}, true},
+		"shared":                           {replyTarget{chatID: ownerChat, shared: true}, false},
+		"a group's id":                     {replyTarget{chatID: groupChatID}, false},
+		"a Business chat":                  {replyTarget{chatID: ownerChat, businessConnectionID: "bc1"}, false},
+		"a direct-messages topic":          {replyTarget{chatID: ownerChat, threadID: 7, directTopic: true}, false},
+		"a direct-messages chat, no topic": {replyTarget{chatID: ownerChat, directTopic: true}, false},
+		"a topic":                          {replyTarget{chatID: ownerChat, threadID: 7}, false},
+	}
+	for name, tc := range cases {
+		assert.Equal(t, tc.want, privateWithBot(tc.to), name)
+	}
+}
+
 // A turn's request keeps its chat's shared (round 2): every target built
 // from a request, whatever the kind of turn, is as shared as the one it
 // was made for, so the error reply's gate sees a group as a group.
