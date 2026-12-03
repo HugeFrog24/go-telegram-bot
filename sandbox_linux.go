@@ -127,7 +127,7 @@ func (s sandboxSpec) validate() error {
 		return err
 	}
 	if s.InputDir == "/" {
-		return errors.New("the input directory cannot be /")
+		return fmt.Errorf("%w cannot be /", errInputDirRefused)
 	}
 	for what, p := range map[string]string{"font": s.FontFile, "tool": s.Tool} {
 		if p == "" {

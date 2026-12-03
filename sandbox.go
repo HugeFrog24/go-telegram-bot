@@ -110,11 +110,17 @@ func inputDirRefusal(dir, in string, p botPaths, real func(string) string) error
 
 // errInputDirRefused is a refusal of a run's input directory, the one
 // directory the sandbox lets a tool read: for where it lies among the bot's
-// own places (inputDirRefusal), and on Linux also for holding anything but
-// the input, or for a failure to read it or to find the bot's places
+// own places (inputDirRefusal), and on Linux also for being / (a spec's
+// validate, on both sides of the re-exec), for holding anything but the
+// input, or for a failure to read it or to find the bot's places
 // (inputDirSafe, inputDirPlaced). A lookup whose video's directory is
 // refused says the video is no longer available (lookupFailure). Its text
-// begins each refusal's message, which reads "the input directory ...".
+// begins each refusal's message, which reads "the input directory ...",
+// as each did before the sentinel (H-C2 batch B1) but one: the failure to
+// find the bot's places (inputDirPlaced, sandbox_linux.go), which read
+// "cannot find the bot's directories: ...", gained the prefix and the
+// directory's name, so a getwd failure among them (botPathsOf) now names
+// the directory too.
 var errInputDirRefused = errors.New("the input directory")
 
 // videoDirIn reports whether in lies where a video's own directory does

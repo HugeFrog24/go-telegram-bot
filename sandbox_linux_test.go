@@ -1753,6 +1753,22 @@ func TestInputDirSafe_EveryRefusalIsTheSentinel(t *testing.T) { //NOSONAR go:S10
 	assert.ErrorIs(t, inputDirSafe(gone), fs.ErrNotExist, "a directory gone is still that too")
 }
 
+// R2-5 (scoped hc2b1 finding 5): a spec's refusal of / as its input
+// directory (validate, which both sides of the re-exec run) wraps
+// errInputDirRefused too, its message as it was, so every refusal of a
+// run's input directory does. A lookup refused so tells the model the video
+// is no longer available, as for the other refusals, not that it could not
+// be looked at.
+func TestSandboxSpec_TheRootAsTheInputDirIsARefusal(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	err := sandboxSpec{InputDir: "/", MemoryLimit: minSandboxMemory, CPUSeconds: 1}.validate()
+
+	require.ErrorIs(t, err, errInputDirRefused)
+	assert.EqualError(t, err, "the input directory cannot be /")
+	text, outcome := lookupFailure("v1", 1, fmt.Errorf("probing: %w", err))
+	assert.Equal(t, "video v1 is no longer available", text)
+	assert.Equal(t, outcomeGone, outcome)
+}
+
 // Ruling 17 through the real helper: a video stored in the store beneath the
 // bot's data/ is probed in the sandbox; the same file elsewhere beneath
 // data/ is refused before any tool runs.

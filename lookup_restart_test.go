@@ -215,3 +215,51 @@ func TestGetAnthropicResponse_ARestartKeepsTheCarriedLookupsInTheRecord(t *testi
 	assert.Equal(t, int32(2), tools.renders.Load())
 	assert.Equal(t, "v1 0:01.0 (1 frame)", record, "the lookup request 1 carried stays; the one only request 2 carried goes")
 }
+
+// R2-5 (scoped hc2b1 finding 4): a lookup whose result a restart left
+// behind is in no request, so nothing is taken out of the call for it, and
+// nothing is logged so. Step 1 looks at v1 (request 1 carries it), step 2
+// at v2; request 2 is refused with a 404 of a history file, and as the
+// responses think, the call restarts (HC2-12). Step 3, which does not
+// think, looks at v2 again, and v1 dies as it renders: no "taken out of
+// the call" line, as no request holds v1's frame (before, one was logged,
+// "sent: true", for a frame in no request). The record names v1, which
+// request 1 carried, and step 3's lookup.
+func TestGetAnthropicResponse_AFrameARestartLeftBehindIsNotTakenOutAgain(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	api := &thinkingAPI{dead: map[int]string{2: "file_dead"}, streams: [][]string{
+		thinkingStep("look at v1", "toolu_a_1", frameAt("v1", 1, 1, 1)),
+		thinkingStep("now v2", "toolu_b_1", frameAt("v2", 1, 1, 1)),
+		nil,
+		thinkingStep("", "toolu_c_1", frameAt("v2", 2, 2, 1)),
+		answer("Seen."),
+	}}
+	b := lookupBot(t, nil)
+	b.anthropicClient = api.client(t)
+	logged := captureInfoLocked(t)
+	errs := captureErrors(t)
+	tools := standInLookupTools(t)
+	k := shopChat
+	b.getOrCreateChatMemory(k)
+	v1, _ := standInVideo(t, b, k, 10)
+	v2, _ := standInVideo(t, b, k, 11)
+	renders := 0
+	tools.set(nil, nil, func(_ context.Context, path string, _ sheetSpec) error {
+		if path == v2.Path {
+			if renders++; renders == 2 {
+				b.buryMessages(k, []int{v1.TelegramMessageID})
+			}
+		}
+		return nil
+	})
+
+	reply, record, err := askAboutPhoto(t, b, k, "look")
+
+	require.NoError(t, err)
+	assert.Equal(t, "Seen.", reply)
+	require.Equal(t, 5, api.count())
+	assert.Empty(t, api.refusals())
+	assert.Contains(t, errs.String(), "restarts from its healed history")
+	assert.NotContains(t, string(api.body(t, 4)), "toolu_a_1", "v1's result was left behind by the restart")
+	assert.NotContains(t, logged.String(), "taken out of the call")
+	assert.Equal(t, "v1 0:01.0 (1 frame); v2 0:02.0 (1 frame)", record)
+}
