@@ -267,6 +267,12 @@ func TestJudgeToolVersion(t *testing.T) {
 		{"7:release-8.1.2", below, ""},
 		{"ffmpeg-n9.0.1-12-gabcdef0", below, ""},
 		{"é8.1.2", below, ""},
+		// A part too large for an int reads as the largest int, so the read
+		// never fails on a number's size (blind t9r2 #4): a readable major
+		// below the floor's branches is below, moved from unread. 8.x for an
+		// x above 1 is no branch the table names, and older than 9.1.
+		{"v7.99999999999999999999.1", below, ""},
+		{"release-8.99999999999999999999", below, ""},
 		// No upstream number, or a token the gate cannot read, whose number
 		// a loose read finds none of, or none below.
 		{"N-119000-g0123456789-20250501", unread, "no upstream version number"},
@@ -291,7 +297,10 @@ func TestJudgeToolVersion(t *testing.T) {
 		{"0008.0001.0003", unread, "no upstream version number"},
 		{"8", unread, "no upstream version number"},
 		{"99999.0", unread, "no upstream version number"},
-		{"v99999999999999999999.1", unread, "no upstream version number"}, // more than an int holds
+		// More than an int holds, read as the largest int: a number that
+		// would pass, so unread.
+		{"v99999999999999999999.1", unread, "no upstream version number"},
+		{"v9.99999999999999999999", unread, "no upstream version number"},
 		{"8.1.3.4", unread, "an unreadable version"},
 		{"8.1.3.0", unread, "an unreadable version"},
 		{"8.1.3x", unread, "an unreadable version"},

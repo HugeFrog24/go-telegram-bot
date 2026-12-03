@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -221,8 +222,12 @@ var upstreamVersion = regexp.MustCompile(`^n?(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{
 // number that would pass leaves the token unread.
 var looseVersion = regexp.MustCompile(`^(?:\d+:)?\P{Nd}*0*(\d+)\.0*(\d+)(?:\.0*(\d+))?`)
 
-// looseRelease is the release looseVersion reads in token, and
-// whether it reads one (each part a number an int holds).
+// looseRelease is the release looseVersion reads in token, and whether it
+// reads one. A part too large for an int reads as the largest int, so the
+// read never fails on a number's size: a readable major below the floor's
+// branches is below ("v7.99999999999999999999.1"), and a number that would
+// pass still leaves the token unread ("v9.99999999999999999999"; blind
+// t9r2 #4).
 func looseRelease(token string) (toolRelease, bool) {
 	var r toolRelease
 	m := looseVersion.FindStringSubmatch(token)
@@ -235,7 +240,8 @@ func looseRelease(token string) (toolRelease, bool) {
 		}
 		v, err := strconv.Atoi(m[i+1])
 		if err != nil {
-			return r, false
+			// The part is ASCII digits alone, so the only error is its size.
+			v = math.MaxInt
 		}
 		*n = v
 	}
