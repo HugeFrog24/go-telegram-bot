@@ -778,8 +778,9 @@ func TestViewFrames_AnotherConversationsVideoIsNotFound(t *testing.T) { //NOSONA
 // times the frames really are (renderSheet's), not those asked for: a
 // sheet's last tile, and a frame asked past its file's end. A sheet spans
 // 60 s at most (maxLookupSpan), once swapped and clamped, and asks 1000
-// frames a second of it at most (maxSheetRate): each refused before the
-// slot, nothing run (B2, B3).
+// frames a second of it at most (maxSheetRate), the rate measured on the
+// range swapped and clamped too (sr1B3, scoped r1 F1): each refused before
+// the slot, nothing run (B2, B3).
 func TestViewFrames_ValidatesItsInput(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	const (
 		badTimes    = "invalid input: start and end must be seconds, 0 or more"
@@ -835,6 +836,8 @@ func TestViewFrames_ValidatesItsInput(t *testing.T) { //NOSONAR go:S100 -- under
 		"60 s or less once clamped":    {viewFramesInput{Video: "v4", Start: 100, End: 1000, Count: 4}, "frames at 1:40.0–1:55.0, lookups left: 5", true},
 		"one frame, any range":         {viewFramesInput{Video: "v4", Start: 0, End: 1000, Count: 1}, "frame at 0:00.0, lookups left: 5", true},
 		"12 frames over 0.01 s":        {viewFramesInput{Video: "v1", Start: 1, End: 1.01, Count: 12}, tooManyASec, false},
+		"12 over 0.01 s, reversed":     {viewFramesInput{Video: "v1", Start: 1.01, End: 1, Count: 12}, tooManyASec, false},
+		"12 over 0.005 s once clamped": {viewFramesInput{Video: "v1", Start: 4.995, End: 99, Count: 12}, tooManyASec, false},
 		"1000 frames a second":         {viewFramesInput{Video: "v1", Start: 1, End: 1.01, Count: 10}, "frames at 0:01.0–0:01.0, lookups left: 5", true},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1624,6 +1627,25 @@ func TestViewFrames_ALookupDecodesWithOneThread(t *testing.T) { //NOSONAR go:S10
 		assert.Zero(t, got[0].spec.Threads)
 		assert.Equal(t, "2", inputThreads(t, got[0]))
 	})
+	// sr1B1 (scoped r1 F1): an input with alpha, whose decoder the plan
+	// names (-c:v libvpx-vp9, alphaDecoders), decodes with the spec's one
+	// thread too, -threads 1 right before it. This pins the plan alone
+	// (planSheet, renderArgs), not a lookup: no lookup's probe has alpha in
+	// production, as only a sticker's sets HasAlpha (probeMedia).
+	t.Run("an alpha input, the plan alone", func(t *testing.T) {
+		alpha := mediaProbe{Format: "matroska,webm", Codec: "vp9", Duration: 3, Width: 512, Height: 512, HasAlpha: true}
+		for _, spec := range []sheetSpec{{Start: 1, End: 1, Frames: 1}, {Start: 0, End: 2, Frames: 4}} {
+			spec.MaxEdge, spec.Threads = maxImageEdge, lookupThreads
+			plan, err := planSheet(alpha, spec)
+			require.NoError(t, err)
+			args := renderArgs(filepath.Join(t.TempDir(), "media"), plan, "", 40)
+			i := slices.Index(args, "-threads")
+			require.GreaterOrEqual(t, i, 0, "an input -threads")
+			require.Less(t, i+3, len(args))
+			assert.Equal(t, []string{"-threads", "1", "-c:v", "libvpx-vp9"}, args[i:i+4], "frames: %d", spec.Frames)
+			assert.Equal(t, "1", inputThreads(t, sheetRun{probe: alpha, spec: spec}))
+		}
+	})
 }
 
 // B2, B3: a sheet too wide or too dense is refused before the lookup takes
@@ -1701,6 +1723,47 @@ func TestGetAnthropicResponse_ToolsGoOffOnceTheBudgetIsUsedUp(t *testing.T) { //
 	}
 }
 
+// sr1K (scoped r1 F1): a pause_turn after the tools went off keeps them
+// off. With max_lookups 1, request 2 has tool_choice none; its response
+// pauses (a server tool's turn), and the continuation, request 3, has
+// tool_choice none too: its answer is the reply, and a response that asks
+// for tools all the same ends the call: no 4th request.
+func TestGetAnthropicResponse_APauseAfterToolsOffKeepsThemOff(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for name, c := range map[string]struct {
+		third []string
+		reply string
+	}{
+		"it answers":     {answer("From what I saw: a cat."), "From what I saw: a cat."},
+		"it calls again": {callsOf("toolu_c", viewFramesToolName, frameAt("v1", 3, 3, 1)), ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			paused := evStream(evServerToolBlock(0), evMessageEnd("pause_turn"))
+			stub := newAnthropicStub(t, callsOf("toolu_a", viewFramesToolName, frameAt("v1", 1, 1, 1)), paused, c.third, answer("never asked"))
+			b := lookupBot(t, stub)
+			b.video.MaxLookups = 1
+			_ = captureErrors(t)
+			tools := standInLookupTools(t)
+			standInVideo(t, b, chatKey(42), 10)
+
+			reply, err := askAbout(t, b, chatKey(42), "look", replySinks{})
+
+			if c.reply == "" {
+				assert.Error(t, err, "nothing written")
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, c.reply, reply)
+			require.Len(t, stub.requestBetas(), 3, "no 4th request")
+			assert.Empty(t, requestOf(t, stub, 0).ToolChoice)
+			assert.JSONEq(t, `{"type":"none"}`, string(requestOf(t, stub, 1).ToolChoice), "the budget used up: tools off")
+			last := requestOf(t, stub, 2)
+			assert.JSONEq(t, `{"type":"none"}`, string(last.ToolChoice), "the pause's continuation: tools still off")
+			assert.Equal(t, requestOf(t, stub, 0).Tools, last.Tools, "the tools kept")
+			assert.Equal(t, int32(1), tools.renders.Load())
+		})
+	}
+}
+
 // K: a budget used up within one response (its call past the budget
 // answered "lookup budget used up") turns the tools off for the next
 // request just the same; a response that asks for tools then ends the call.
@@ -1749,21 +1812,24 @@ func (c *slotWaitCtx) Done() <-chan struct{} {
 // render is done, so a video whose message was deleted, cleared or set
 // aside while its lookup waited for the slot or rendered is no longer
 // available: its frames are dropped, though the render ran, and nothing is
-// deleted. The next lookup is refused before its render.
+// deleted. The next lookup is refused before its render. A sheet (count 4)
+// is checked again as one frame is (sr1L, scoped r1 F1).
 func TestViewFrames_AVideoGoneDuringItsLookupIsNoLongerAvailable(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	bury := func(_ *testing.T, b *Bot, v Video, _ Message) { b.buryMessages(shopChat, []int{v.TelegramMessageID}) }
 	for name, c := range map[string]struct {
 		whileWaiting bool
 		gone         func(t *testing.T, b *Bot, v Video, row Message)
+		count        int // the frames asked: 1 when 0
 	}{
-		"deleted while it waits for the slot": {true, bury},
-		"deleted while it renders":            {false, bury},
-		"cleared while it renders": {false, func(_ *testing.T, b *Bot, _ Video, row Message) {
+		"deleted while it waits for the slot": {whileWaiting: true, gone: bury},
+		"deleted while it renders":            {gone: bury},
+		"deleted while a sheet renders":       {gone: bury, count: 4},
+		"cleared while it renders": {gone: func(_ *testing.T, b *Bot, _ Video, row Message) {
 			b.chatMemoriesMu.Lock()
 			defer b.chatMemoriesMu.Unlock()
 			b.chatMemories[shopChat].clearedThrough = row.ID
 		}},
-		"set aside while it renders": {false, func(t *testing.T, b *Bot, _ Video, row Message) {
+		"set aside while it renders": {gone: func(t *testing.T, b *Bot, _ Video, row Message) {
 			assert.NoError(t, b.db.Model(&Message{}).Where("id = ?", row.ID).Update("aside", true).Error)
 		}},
 	} {
@@ -1775,6 +1841,9 @@ func TestViewFrames_AVideoGoneDuringItsLookupIsNoLongerAvailable(t *testing.T) {
 			b.getOrCreateChatMemory(shopChat)
 			v, row := standInVideo(t, b, shopChat, 10)
 			in := viewFramesInput{Video: "v1", Start: 1, End: 1, Count: 1}
+			if c.count > 1 {
+				in = viewFramesInput{Video: "v1", Start: 0, End: 4, Count: c.count}
+			}
 			type result struct {
 				text  string
 				frame []byte
