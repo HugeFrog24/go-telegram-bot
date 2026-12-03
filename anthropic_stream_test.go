@@ -389,7 +389,9 @@ func lastRoleText(t *testing.T, body []byte) (role, text string) {
 	last := req.Messages[len(req.Messages)-1]
 	var sb strings.Builder
 	for _, c := range last.Content {
-		sb.WriteString(c.Text)
+		if !strings.HasPrefix(c.Text, profileHeader) { // the bot's profile block (withProfile), not the message's text
+			sb.WriteString(c.Text)
+		}
 	}
 	return last.Role, sb.String()
 }

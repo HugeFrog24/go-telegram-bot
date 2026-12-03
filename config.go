@@ -451,6 +451,16 @@ func logConfigAdvisories(config *BotConfig) {
 			config.ID)
 	}
 
+	// An MCP server acts with the operator's credentials (its
+	// authorization_token) for whoever writes to the bot; with no
+	// allowed_tools, every tool it offers is enabled (buildMessageParams).
+	for _, s := range config.MCPServers {
+		if len(s.AllowedTools) == 0 {
+			WarnLogger.Printf("[%s] MCP server %q has no allowed_tools: every tool it offers is enabled, and acts with the operator's credentials for every chat member; list the tools in allowed_tools",
+				config.ID, s.Name)
+		}
+	}
+
 	if days := config.retentionDays(); days == 0 {
 		InfoLogger.Printf("[%s] retention_days=0: every message is kept for good", config.ID)
 	} else {

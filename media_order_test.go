@@ -30,7 +30,9 @@ func requestMessages(t *testing.T, body []byte) []struct{ Role, Text string } {
 	for _, m := range req.Messages {
 		var sb strings.Builder
 		for _, c := range m.Content {
-			sb.WriteString(c.Text)
+			if !strings.HasPrefix(c.Text, profileHeader) { // the bot's profile block (withProfile), not the message's text
+				sb.WriteString(c.Text)
+			}
 		}
 		out = append(out, struct{ Role, Text string }{m.Role, sb.String()})
 	}

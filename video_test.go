@@ -282,9 +282,11 @@ func lastBlocks(t *testing.T, stub *anthropicStub, i int) []string {
 	require.NotEmpty(t, req.Messages)
 	var blocks []string
 	for _, c := range req.Messages[len(req.Messages)-1].Content {
-		switch c.Type {
-		case "image":
+		switch {
+		case c.Type == "image":
 			blocks = append(blocks, "image:"+c.Source.FileID)
+		case strings.HasPrefix(c.Text, profileHeader):
+			// the bot's profile block (withProfile), not the message's
 		default:
 			blocks = append(blocks, c.Type+":"+c.Text)
 		}
