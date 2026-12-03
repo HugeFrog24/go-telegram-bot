@@ -343,6 +343,50 @@ func TestSetModel_TheConfigsModelIsTakenBeforeThePattern(t *testing.T) { //NOSON
 	assert.Equal(t, "vendor/claude-x", modelBot(t, db, dir).model(), "a restart runs the config's model")
 }
 
+// The config's own model is taken whatever spaces it holds (HC2-2 round
+// 4): the argument and the config's model are compared after
+// strings.Fields, one space between their words, so a config's model with
+// a space at its end (claude-x ), one inside (claude x) or a no-break
+// space inside is typed back as /set_model claude-x or /set_model claude
+// x, and as the stored reply writes it. Each clears the choice: the row
+// holds NULL, and the bot runs the model as the file writes it. The
+// config file is never written.
+func TestSetModel_TheConfigsModelIsTakenWhateverSpacesItHolds(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	_ = captureWarningsLocked(t)
+	_ = captureInfoLocked(t)
+	_ = captureErrors(t)
+	for _, c := range []struct{ model, typed string }{
+		{"claude-x ", "claude-x"},
+		{"claude x", "claude x"},
+		{"claude\u00a0x", "claude x"},
+	} {
+		dir, path := modelConfigDir(t, c.model)
+		stat, err := os.Stat(path)
+		require.NoError(t, err)
+		db := modelDB(t)
+		b := modelBot(t, db, dir)
+		require.Equal(t, c.model, b.configModel, "%q", c.model)
+
+		stored := sendSetModel(b, "claude-x-1")
+		require.Contains(t, stored, "stored for this bot", "%q", c.model)
+		require.Equal(t, c.model, storedOver(t, b), "%q", c.model)
+		_, back, found := strings.Cut(stored, "`/set_model ")
+		back, _, _ = strings.Cut(back, "` goes back")
+		require.True(t, found, "%q", stored)
+		for _, typed := range []string{c.typed, back} {
+			require.Contains(t, sendSetModel(b, "claude-x-1"), "stored for this bot", "%q", c.model)
+			assert.Equal(t, "✅ Model set to `"+c.model+"`, the config file's own: the stored choice is cleared, so the config file's model applies from now on.",
+				sendSetModel(b, typed), "config %q, /set_model %q", c.model, typed)
+			var row BotModel
+			require.NoError(t, db.Select("chosen_model", "chosen_over").Where("id = ?", b.botID).Take(&row).Error)
+			assert.Nil(t, row.ChosenModel, "config %q, /set_model %q: the row holds NULL", c.model, typed)
+			assert.Nil(t, row.ChosenOver, "config %q, /set_model %q", c.model, typed)
+			assert.Equal(t, c.model, b.model(), "config %q, /set_model %q: the model as the file writes it", c.model, typed)
+		}
+		unchangedFile(t, path, modelConfig(c.model), stat.ModTime())
+	}
+}
+
 // A /set_model whose argument is not one model ID (modelIDPattern) is
 // refused, and nothing changes: no row written, the model in memory kept.
 // The log gives the argument's length alone. Each refused form: a space in

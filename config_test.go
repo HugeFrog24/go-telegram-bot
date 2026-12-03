@@ -378,6 +378,50 @@ func TestValidateConfig(t *testing.T) {
 	}
 }
 
+// A config whose model is spaces alone is refused at load (HC2-2 round 4),
+// with the error a config with no model gets ("missing 'model' field"):
+// loadConfigDir logs it, holds the bot's identifier (configsNotRun) and
+// runs the other configs; validateConfig refuses it.
+func TestValidateConfig_AModelOfSpacesIsMissing(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	info := captureInfoLocked(t)
+	for _, model := range []string{"   ", " \t\n", "\u00a0"} {
+		config := BotConfig{ID: "blank_model", TelegramToken: "t-blank", Model: model, MessagePerHour: 5, MessagePerDay: 10}
+		if err := validateConfig(&config, map[string]bool{}, map[string]bool{}); err == nil || err.Error() != "missing 'model' field" {
+			t.Errorf("validateConfig(model %q) = %v, want missing 'model' field", model, err)
+		}
+	}
+
+	dir := t.TempDir()
+	files := map[string]string{
+		"blank.json": `{"id":"blank_model","active":true,"telegram_token":"t-blank","owner_telegram_id":123,"model":"   ",` +
+			`"memory_size":10,"messages_per_hour":5,"messages_per_day":10,"temp_ban_duration":"1h"}`,
+		"other.json": `{"id":"other_bot","active":true,"telegram_token":"t-other","owner_telegram_id":123,"model":"claude-x",` +
+			`"memory_size":10,"messages_per_hour":5,"messages_per_day":10,"temp_ban_duration":"1h"}`,
+	}
+	for name, data := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	configs, notRun, err := loadConfigDir(dir)
+	if err != nil || len(configs) != 1 || configs[0].ID != "other_bot" {
+		t.Fatalf("loadConfigDir = %d configs, %v; want other_bot alone", len(configs), err)
+	}
+	if !notRun.held["blank_model"] {
+		t.Errorf("blank_model is not held: %v", notRun.held)
+	}
+	if want := "blank.json: missing 'model' field"; !strings.Contains(info.String(), want) {
+		t.Errorf("the log does not say %q: %q", want, info.String())
+	}
+
+	if err := os.Remove(filepath.Join(dir, "other.json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := loadConfigDir(dir); err == nil || err.Error() != "no valid configs found" {
+		t.Errorf("loadConfigDir with the blank config alone = %v, want no valid configs found", err)
+	}
+}
+
 func TestLoadAllConfigs(t *testing.T) {
 	tempDir, err := os.MkdirTemp("", "load_all_configs_test")
 	if err != nil {

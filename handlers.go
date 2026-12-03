@@ -1725,12 +1725,15 @@ func (b *Bot) switchModel(model string) (cleared bool, err error) {
 // setModel handles /set_model, answering through reply with what happened:
 // the model stored, the choice cleared back to the config's model, or,
 // when the database did not take it, nothing changed. An argument that is
-// the config's own model is taken first, as the operator wrote it, and
-// clears the choice, whether or not modelIDPattern takes it (a gateway's
-// "vendor/model": HC2-2 round 3); any other argument that is not one model
-// ID (modelIDPattern: a space in it, a quote, a leading '-', a '/', over
-// 128 bytes) is refused, with nothing stored, and logged by its length
-// alone.
+// the config's own model is taken first, whether or not modelIDPattern
+// takes it (a gateway's "vendor/model": HC2-2 round 3): word for word, the
+// argument and the config's model each compared after strings.Fields, one
+// space between their words, so a space at the model's ends, a run of
+// spaces or a no-break space in it is typed as one space or none (round
+// 4); it switches to the model as the config file writes it, which clears
+// the choice. Any other argument that is not one model ID (modelIDPattern:
+// a space in it, a quote, a leading '-', a '/', over 128 bytes) is
+// refused, with nothing stored, and logged by its length alone.
 func (b *Bot) setModel(text string, userID int64, reply func(string)) {
 	if !b.hasScope(userID, ScopeModelSet) {
 		reply("Permission denied. Only admins and owners can change the model.")
@@ -1742,16 +1745,18 @@ func (b *Bot) setModel(text string, userID int64, reply func(string)) {
 		return
 	}
 	arg := strings.Join(parts[1:], " ")
+	newModel := arg
 	switch {
-	case arg == b.configModel:
-		// The config's own model, taken before the pattern: the way back
-		// to it is always open.
+	case arg == strings.Join(strings.Fields(b.configModel), " "):
+		// The config's own model, taken before the pattern, its words
+		// compared as the argument's are, and run as the file writes it:
+		// the way back to it is open, whatever spaces it holds.
+		newModel = b.configModel
 	case len(parts) > 2 || !modelIDPattern.MatchString(arg):
 		InfoLogger.Printf("[%s] /set_model by user %d refused: its argument (%d bytes) is not a model ID", b.config.ID, userID, len(arg))
 		reply("❌ Nothing changed: that is not a model ID. A model ID is ASCII letters, digits, `.`, `-`, `_`, `:` and `@`, starts with a letter or a digit, and is at most 128 bytes. Usage: /set_model <model-id>")
 		return
 	}
-	newModel := arg
 	cleared, err := b.switchModel(newModel)
 	switch {
 	case errors.Is(err, errModelNotStored):

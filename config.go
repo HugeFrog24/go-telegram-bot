@@ -508,7 +508,9 @@ func validateConfig(config *BotConfig, ids, tokens map[string]bool) error {
 	}
 	tokens[config.TelegramToken] = true
 
-	if config.Model == "" {
+	// A model of spaces alone is missing too: no /set_model could name it
+	// to go back to it (setModel; HC2-2 round 4).
+	if strings.TrimSpace(config.Model) == "" {
 		return fmt.Errorf("missing 'model' field")
 	}
 
