@@ -1444,7 +1444,15 @@ func TestMediaSandbox_ParentDeath(t *testing.T) { //NOSONAR go:S100 -- underscor
 		_ = parent.Wait()
 	})
 	line, err := bufio.NewReader(stdout).ReadString('\n')
-	require.NoError(t, err, "stand-in parent: %s", stderr.String())
+	if err != nil {
+		// os/exec copies the stand-in's stderr into the buffer on a goroutine
+		// of its own: read it only once the stand-in is gone and Wait has it
+		// all. Read while the stand-in runs, it races the copy (blind t9,
+		// Docker run 2).
+		_ = parent.Process.Kill()
+		_ = parent.Wait()
+		require.NoError(t, err, "stand-in parent: %s", stderr.String())
+	}
 	child, err := strconv.Atoi(strings.TrimSpace(line))
 	require.NoError(t, err)
 	t.Cleanup(func() {

@@ -204,9 +204,18 @@ func TestHardenProcess_NotDumpableAndPrivateFiles(t *testing.T) { //NOSONAR go:S
 	var r hardenReport
 	select {
 	case line, ok := <-reports:
-		require.True(t, ok, "the probe ended without its report: %s", stderr.String())
+		if !ok {
+			// os/exec copies the probe's stderr into the builder on a
+			// goroutine of its own: read it only once the probe is gone and
+			// Wait has it all, never while it runs (R2-4).
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			t.Fatalf("the probe ended without its report: %s", stderr.String())
+		}
 		require.NoError(t, json.Unmarshal([]byte(line), &r))
 	case <-time.After(90 * time.Second):
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
 		t.Fatalf("no report from the probe within 90 s: %s", stderr.String())
 	}
 
