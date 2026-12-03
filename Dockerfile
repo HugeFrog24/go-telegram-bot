@@ -75,8 +75,8 @@ RUN if xx-info is-cross; then \
     xx-verify telegram-bot
 
 # Runtime stage: pinned to the Alpine 3.24 branch, never latest or edge, so
-# a branch rollover never changes ffmpeg's major version unseen (Ruling 20:
-# 3.24 ships ffmpeg 8.1.3). Moving to 3.25 is a deliberate change.
+# a rollover never changes ffmpeg's major version unseen (Ruling 20); a build
+# takes the branch's ffmpeg, 8.1.4 as of 2026-12-03. 3.25 is a deliberate move.
 FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 # Merged into a single RUN to minimise image layers (docker:S7031).

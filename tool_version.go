@@ -104,13 +104,15 @@ var versionTimeout = 5 * time.Second
 //     which RLIMIT_AS caps, and for -30999 (av_bprint_finalize, from
 //     8.1.2), which Debian's tracker rates no security impact: a memory
 //     leak in the ffmpeg command-line tool.
-//   - 8.1.4 (2026-11-30) is the first release with the fixes for three
+//   - 8.1.4 (2026-11-30) is the first 8.1 release with the fixes for three
 //     denial-of-service CVEs the bot's inputs can reach (-107678, MOV's
 //     pssh; -125183 and -125185, HEVC), which the sandbox, RLIMIT_CPU and
-//     the timeouts contain. The floor does not require them. 9.1
-//     (2026-11-20) came out before 8.1.4, and Debian's tracker lists its
-//     9.1 package as open to all three, so no release before 8.1.4 is known
-//     to carry them.
+//     the timeouts contain; the floor does not require them. The Docker
+//     image's ffmpeg, Alpine 3.24's, is 8.1.4 as of 2026-12-03, so an image
+//     built since carries them. For 9.x it is not settled: NVD gives them as
+//     affecting FFmpeg "through 9.0.2", which suggests 9.0.3 (2026-11-28)
+//     carries them, while Debian's tracker lists its 9.1 package as open to
+//     all three.
 //   - 9.0.2: NVD lists fixes for "FFmpeg before 8.1.3 and 9.x before 9.0.2"
 //     (CVE-2026-125244, a VVC out-of-bounds write; -125267, an APAC heap
 //     out-of-bounds write; -125174, -125209, -125228, -107660), so 9.0 and
@@ -146,11 +148,12 @@ const (
 // and "--enable-liblcevc_dec" both build it. Its enhancement is applied
 // inside the h264 and hevc decoders the allowlist lets run, so no
 // allowlist keeps a video's enhancement data from it, and CVE-2026-125262,
-// a heap overflow in libavcodec/lcevcdec.c that 8.1.3 does not fix
-// (upstream fixed it in 8.1.4: cve-ffmpeg-8.1.3-r0.md), reaches it. A
-// build whose configuration line enables it (builtWithLCEVC) is off, and no
-// opt-in accepts it: the opt-in vouches for the floor's fixes, which do not
-// cover it (the controller's ruling for Task 9; revisit when the floor
+// a heap overflow in libavcodec/lcevcdec.c, reaches it. Upstream fixed it
+// on the 8.1 branch in 8.1.4 (cve-ffmpeg-8.1.3-r0.md), but the gate does
+// not track which builds carry the fix: a build whose configuration line
+// enables the decoder (builtWithLCEVC) is off, whatever its version, and
+// no opt-in accepts it: the opt-in vouches for the floor's fixes, which do
+// not cover it (the controller's ruling for Task 9; revisit when the floor
 // moves to 8.1.4). The Docker image's Alpine build has no LCEVC decoder.
 //
 // The check reads the tool's own configuration line: a shared libavcodec
@@ -535,9 +538,9 @@ func checkToolVersions(botID string, accepted []string) bool {
 				botID, tool, logToken(r.token), floorText, floorFixes, neverNote(r, accepted, seen, "a release below its branch's floor"))
 			on = false
 		case versionLCEVC:
-			InfoLogger.Printf("[%s] video: %s %s is built with the LCEVC decoder (%s): CVE-2026-125262, a heap overflow in it that 8.1.3 "+
-				"does not fix, is reachable through H.264 and HEVC videos, past the decoder allowlist; video watching is off: use a build "+
-				"without liblcevc-dec%s", botID, tool, logToken(r.token), r.why, neverNote(r, accepted, seen, "a build with the LCEVC decoder"))
+			InfoLogger.Printf("[%s] video: %s %s is built with the LCEVC decoder (%s): CVE-2026-125262, a heap overflow in it, is "+
+				"reachable through H.264 and HEVC videos, past the decoder allowlist, and the bot does not track which builds carry its fix "+
+				"(upstream's 8.1 branch has it from 8.1.4); video watching is off: use a build without the LCEVC decoder%s", botID, tool, logToken(r.token), r.why, neverNote(r, accepted, seen, "a build with the LCEVC decoder"))
 			on = false
 		default:
 			// Matched whole, never as a prefix or a pattern.

@@ -604,8 +604,8 @@ func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- unders
 	}
 	lcevcLineOf := func(tool, token, option string) string {
 		return "[video_gate_bot] video: " + tool + " " + token + " is built with the LCEVC decoder (" + option + "): CVE-2026-125262, " +
-			"a heap overflow in it that 8.1.3 does not fix, is reachable through H.264 and HEVC videos, past the decoder allowlist; " +
-			"video watching is off: use a build without liblcevc-dec"
+			"a heap overflow in it, is reachable through H.264 and HEVC videos, past the decoder allowlist, and the bot does not track " +
+			"which builds carry its fix (upstream's 8.1 branch has it from 8.1.4); video watching is off: use a build without the LCEVC decoder"
 	}
 	lcevcLine := func(tool, token string) string { return lcevcLineOf(tool, token, "--enable-liblcevc-dec") }
 	const neverLCEVC = " (video.accept_tool_version vouches only for a build the bot cannot judge, never for a build with the LCEVC decoder)"
