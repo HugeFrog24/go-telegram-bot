@@ -170,7 +170,8 @@ func viewFramesDescription(maxFrames int) string {
 // once a call (R7-11); and its successful lookups, as its record names them
 // and as dropDeadFrames checks them again (seen, record). A redo or a
 // restart of the turn calls the model again, with a budget of its own (Q14,
-// accepted).
+// accepted); a call that restarts itself after a self-heal ahead of a
+// thinking block keeps its own (HC2-12).
 type lookupBudget struct {
 	max, used int
 	frames    int // max_frames_per_lookup
@@ -230,6 +231,16 @@ func (l *lookupBudget) record(sent int) string {
 		}
 	}
 	return strings.Join(entries, "; ")
+}
+
+// forget marks the lookups from sent on, whose frames no request the API
+// accepted carried, as unsent: a call that restarts without resumed
+// (getAnthropicResponse) leaves their results behind, so no request ever
+// will.
+func (l *lookupBudget) forget(sent int) {
+	for i := sent; i < len(l.seen); i++ {
+		l.seen[i].unsent = true
+	}
 }
 
 // viewFramesInput is a view_frames call's input. malformed marks one that
@@ -575,8 +586,8 @@ func (b *Bot) runClientTools(ctx context.Context, k convKey, msg anthropic.BetaM
 func (b *Bot) dropDeadFrames(k convKey, budget *lookupBudget, from, sent int, blocks ...[]anthropic.BetaContentBlockParamUnion) {
 	for i := from; i < len(budget.seen); i++ {
 		s := &budget.seen[i]
-		if s.dropped || s.call == "" {
-			continue // dropped already, or run outside a response's calls
+		if s.dropped || s.unsent || s.call == "" {
+			continue // dropped already, left behind by a restart (forget), or run outside a response's calls
 		}
 		live, err := b.lookupLive(k, s.video)
 		if err != nil {

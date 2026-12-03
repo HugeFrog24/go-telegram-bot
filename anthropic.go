@@ -132,7 +132,8 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 	// with any self-heal edits made in place, followed by the paused turns the
 	// API asked to have sent back as they were (pause_turn) and the client
 	// tool round trips, each response that called a tool and its results
-	// (view_frames), all in resumed alone. It is never rebuilt from live
+	// (view_frames), all in resumed alone, which a self-heal ahead of a
+	// thinking block of its drops (HC2-12). It is never rebuilt from live
 	// memory, so a message that lands during the turn is never read by it.
 	// The fallback below swaps it for whole with every record in its reply;
 	// both share the user messages, so a self-heal's edits, made before or
@@ -224,6 +225,24 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 			if err := b.selfHeal(ctx, k, history, streamErr, fileRetries, healBound); err != nil {
 				return "", err
 			}
+			if holdsThinking(resumed) {
+				// The heal edited history, which lies before the thinking
+				// blocks resumed replays, and the API refuses a request so
+				// changed (holdsThinking): the call restarts from the healed
+				// history without resumed (HC2-12). Its lookups stay spent
+				// and its tool steps counted, so it makes no more of either
+				// than a call that never restarted; the lookups no accepted
+				// request carried leave its record, their results left
+				// behind (forget). The assembler goes on: reply text that a
+				// response before the restart committed (a model with no
+				// progress notes commits text ahead of a tool call) stays
+				// in the reply, and the restarted call, which no longer
+				// sees it, may write it again.
+				ErrorLogger.Printf("[%s] self-heal ahead of a thinking block in chat %v: the call restarts from its healed history, %d tool step(s) and %d lookup(s) used kept",
+					b.config.ID, k, toolSteps, budget.used)
+				budget.forget(sent)
+				resumed = nil
+			}
 			continue
 		}
 
@@ -287,7 +306,8 @@ func resumePaused(params *anthropic.BetaMessageNewParams, resumed []anthropic.Be
 // one, nothing in the call's history or in resumed changes but the newest
 // user message, the tool results of the step being answered: an edit the
 // call can go on without is skipped (dropDeadFrames' of an earlier step's
-// frames).
+// frames), and one it cannot (a self-heal's) restarts the call from the
+// healed history without resumed (HC2-12).
 func holdsThinking(resumed []anthropic.BetaMessageParam) bool {
 	return slices.ContainsFunc(resumed, func(m anthropic.BetaMessageParam) bool {
 		return m.OfAssistant != nil && slices.ContainsFunc(m.OfAssistant.Content, func(c anthropic.BetaContentBlockParamUnion) bool {
