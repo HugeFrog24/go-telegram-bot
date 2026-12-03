@@ -67,7 +67,8 @@ func (p botPaths) all() []string {
 // too, so it refuses every input directory: video fails closed there. A
 // bot whose working directory is / still has its other places checked:
 // everything lies beneath /, so / itself cannot count as one of them.
-// Paths are clean, absolute and slash-separated (Linux's).
+// Paths are clean, absolute and slash-separated (Linux's). Every refusal
+// wraps errInputDirRefused.
 func inputDirRefusal(dir, in string, p botPaths, real func(string) string) error {
 	place := func(d string) string {
 		if d == "" {
@@ -80,11 +81,11 @@ func inputDirRefusal(dir, in string, p botPaths, real func(string) string) error
 	}
 	for _, d := range p.all() {
 		if bot := place(d); bot != "" && within(in, bot) {
-			return fmt.Errorf("the input directory %s is or holds the bot's directory or file %s", dir, d)
+			return fmt.Errorf("%w %s is or holds the bot's directory or file %s", errInputDirRefused, dir, d)
 		}
 	}
 	if config := place(p.config); config != "" && within(config, in) {
-		return fmt.Errorf("the input directory %s lies beneath the bot's directory %s", dir, p.config)
+		return fmt.Errorf("%w %s lies beneath the bot's directory %s", errInputDirRefused, dir, p.config)
 	}
 	if p.videos != "" {
 		// The store as real resolves it, not as place does: a store at / is
@@ -96,16 +97,25 @@ func inputDirRefusal(dir, in string, p botPaths, real func(string) string) error
 			return nil
 		}
 		if within(p.videos, dir) || within(store, dir) || within(store, in) {
-			return fmt.Errorf("the input directory %s is not a video's own directory in the bot's video store %s", dir, p.videos)
+			return fmt.Errorf("%w %s is not a video's own directory in the bot's video store %s", errInputDirRefused, dir, p.videos)
 		}
 	}
 	for _, d := range []string{p.wd, p.data} {
 		if bot := place(d); bot != "" && within(bot, in) {
-			return fmt.Errorf("the input directory %s lies beneath the bot's directory %s", dir, d)
+			return fmt.Errorf("%w %s lies beneath the bot's directory %s", errInputDirRefused, dir, d)
 		}
 	}
 	return nil
 }
+
+// errInputDirRefused is a refusal of a run's input directory, the one
+// directory the sandbox lets a tool read: for where it lies among the bot's
+// own places (inputDirRefusal), and on Linux also for holding anything but
+// the input, or for a failure to read it or to find the bot's places
+// (inputDirSafe, inputDirPlaced). A lookup whose video's directory is
+// refused says the video is no longer available (lookupFailure). Its text
+// begins each refusal's message, which reads "the input directory ...".
+var errInputDirRefused = errors.New("the input directory")
 
 // videoDirIn reports whether in lies where a video's own directory does
 // beneath the video store's root store, and returns where, relative to

@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net"
 	"os"
@@ -1703,6 +1704,53 @@ func TestNewSandboxSpec_InputDirGuard(t *testing.T) { //NOSONAR go:S100 -- under
 	writeFake(t, one, "media", "the input")
 	assert.NoError(t, spec(one), "one input, nowhere near the bot")
 	assert.NoError(t, spec(outside), "the directory the escaping link points to, named as itself")
+}
+
+// HC2-10: each of inputDirSafe's refusals on Linux wraps errInputDirRefused,
+// with its message as it was: a directory that cannot be read (gone), one
+// holding more than the input, the bot's places not found, and a place of
+// the bot's (inputDirRefusal's). A lookup's text for each is "no longer
+// available" (lookupFailure), never "could not be looked at".
+func TestInputDirSafe_EveryRefusalIsTheSentinel(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	root := t.TempDir()
+	places := botPaths{wd: root, config: filepath.Join(root, "config"), data: filepath.Join(root, "data"),
+		videos: filepath.Join(root, "data", "videos")}
+	prev := botPathsOf
+	t.Cleanup(func() { botPathsOf = prev })
+	found := func() (botPaths, error) { return places, nil }
+	botPathsOf = found
+	one := t.TempDir()
+	writeFake(t, one, "media", "the input")
+	require.NoError(t, inputDirSafe(one), "one input, nowhere near the bot")
+	two := t.TempDir()
+	writeFake(t, two, "media", "the input")
+	writeFake(t, two, "other", "something else")
+	gone := filepath.Join(t.TempDir(), "gone")
+	beneath := filepath.Join(root, "data", "other")
+	require.NoError(t, os.MkdirAll(beneath, 0o700))
+
+	for name, c := range map[string]struct {
+		dir, says string
+		lost      bool // the bot's places not found
+	}{
+		"not readable": {dir: gone, says: "the input directory: open " + gone},
+		"two entries":  {dir: two, says: "the input directory " + two + " holds 2 entries, not only the input"},
+		"no places":    {dir: one, says: "the input directory " + one + ": cannot find the bot's directories: no working directory", lost: true},
+		"the bot's":    {dir: beneath, says: "the input directory " + beneath + " lies beneath the bot's directory " + places.wd},
+	} {
+		botPathsOf = found
+		if c.lost {
+			botPathsOf = func() (botPaths, error) { return botPaths{}, errors.New("no working directory") }
+		}
+		err := inputDirSafe(c.dir)
+		assert.ErrorIs(t, err, errInputDirRefused, name)
+		assert.ErrorContains(t, err, c.says, name)
+		text, outcome := lookupFailure("v1", 1, fmt.Errorf("probing: %w", err))
+		assert.Equal(t, "video v1 is no longer available", text, name)
+		assert.Equal(t, outcomeGone, outcome, name)
+	}
+	botPathsOf = found
+	assert.ErrorIs(t, inputDirSafe(gone), fs.ErrNotExist, "a directory gone is still that too")
 }
 
 // Ruling 17 through the real helper: a video stored in the store beneath the

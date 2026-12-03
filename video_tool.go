@@ -429,25 +429,27 @@ func (b *Bot) renderLookup(ctx context.Context, v Video, spec sheetSpec, budget 
 // lookupFailure is the text and outcome of a lookup of ref at time at that
 // failed with err in its render (renderLookup), by R7-6: no frame near that
 // time (errNoFrame, tested first, as it is errUnsupportedMedia too); the
-// video no longer available (its file missing or unreadable, or refused as
-// it is now); or it could not be looked at just now (a tool failure, a
-// timeout, the slot's wait, an invalid sheet, no sandbox, no tool). Anything
-// else is the sandbox's refusal of the video's directory (inputDirSafe,
-// which has no sentinel): the directory is not as the store made it, so the
-// video is no longer available. errToolFailed is never held against the
-// video: the next lookup runs it again, once (C20).
+// video no longer available (its file missing or unreadable, refused as it
+// is now, or its directory refused by the sandbox's input-directory guard,
+// errInputDirRefused: the directory is not as the store made it); or it
+// could not be looked at just now (a tool failure, a timeout, the slot's
+// wait, an invalid sheet, no sandbox, no tool binary). An error nothing
+// classifies (a tool path that is empty, "no tool", among them) could not be
+// looked at either: it never claims the video is gone. errToolFailed is
+// never held against the video: the next lookup runs it again, once (C20).
 func lookupFailure(ref string, at float64, err error) (text, outcome string) {
 	switch {
 	case errors.Is(err, errNoFrame):
 		return fmt.Sprintf(lookupNoFrame, lookupTime(at), ref), outcomeNoFrame
-	case errors.Is(err, errMediaUnreadable), errors.Is(err, errUnsupportedMedia), errors.Is(err, fs.ErrNotExist):
+	case errors.Is(err, errMediaUnreadable), errors.Is(err, errUnsupportedMedia), errors.Is(err, fs.ErrNotExist),
+		errors.Is(err, errInputDirRefused):
 		return fmt.Sprintf(lookupGone, ref), outcomeGone
 	case errors.Is(err, errToolFailed), errors.Is(err, errSandboxRefused), errors.Is(err, errNoSandbox),
 		errors.Is(err, errInvalidSheet), errors.Is(err, errToolOutputTooLarge), errors.Is(err, exec.ErrNotFound),
 		errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		return fmt.Sprintf(lookupCouldNot, ref), outcomeCouldNot
 	}
-	return fmt.Sprintf(lookupGone, ref), outcomeGone
+	return fmt.Sprintf(lookupCouldNot, ref), outcomeCouldNot
 }
 
 // lookupTime formats seconds to the tenth, as m:ss.s, or h:mm:ss.s from one

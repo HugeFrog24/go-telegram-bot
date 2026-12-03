@@ -177,17 +177,17 @@ func newSandboxSpec(dir, font, tool string, cpu int, memory uint64) (sandboxSpec
 // inputDirSafe says why dir cannot be a run's input directory, which the
 // sandbox lets the tool read, or returns nil (Ruling 16 item 4, Ruling 17):
 // where it lies (inputDirPlaced); and it must hold exactly one entry, the
-// input.
+// input. Every refusal wraps errInputDirRefused.
 func inputDirSafe(dir string) error {
 	if err := inputDirPlaced(dir); err != nil {
 		return err
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return fmt.Errorf("the input directory: %w", err)
+		return fmt.Errorf("%w: %w", errInputDirRefused, err)
 	}
 	if len(entries) != 1 {
-		return fmt.Errorf("the input directory %s holds %d entries, not only the input", dir, len(entries))
+		return fmt.Errorf("%w %s holds %d entries, not only the input", errInputDirRefused, dir, len(entries))
 	}
 	return nil
 }
@@ -195,11 +195,12 @@ func inputDirSafe(dir string) error {
 // inputDirPlaced says why dir cannot be a run's input directory where it
 // lies, links followed, among the bot's own places (inputDirRefusal), or
 // returns nil: inputDirSafe's check of its place, which a video job's
-// directory must pass before it holds anything too (videoJobsReady).
+// directory must pass before it holds anything too (videoJobsReady). A
+// failure to find the bot's places refuses it too (errInputDirRefused).
 func inputDirPlaced(dir string) error {
 	places, err := botPathsOf()
 	if err != nil {
-		return fmt.Errorf("cannot find the bot's directories: %w", err)
+		return fmt.Errorf("%w %s: cannot find the bot's directories: %w", errInputDirRefused, dir, err)
 	}
 	return inputDirRefusal(dir, realPath(dir), places, realPath)
 }

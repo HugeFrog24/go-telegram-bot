@@ -44,7 +44,9 @@ func TestInputDirRefusal(t *testing.T) {
 	}
 	refuse := func(t *testing.T, p botPaths, real func(string) string, dir, what string) {
 		t.Helper()
-		assert.ErrorContains(t, inputDirRefusal(dir, real(dir), p, real), "the input directory", what)
+		err := inputDirRefusal(dir, real(dir), p, real)
+		assert.ErrorContains(t, err, "the input directory", what)
+		assert.ErrorIs(t, err, errInputDirRefused, what) // HC2-10: every refusal is the sentinel
 	}
 	allow := func(t *testing.T, p botPaths, real func(string) string, dir, what string) {
 		t.Helper()
