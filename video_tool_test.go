@@ -21,6 +21,7 @@ import (
 	"image/color"
 	"image/jpeg"
 	"io"
+	"io/fs"
 	"log"
 	"math"
 	"net/http"
@@ -1899,6 +1900,93 @@ func TestGetAnthropicResponse_AnUnknownToolTurnsToolsOffOnlyPastTheBudget(t *tes
 				}
 			}
 			assert.Equal(t, c.renders, tools.renders.Load(), "the unknown tool took no lookup")
+		})
+	}
+}
+
+// R2-3 (scoped hc2b2a, finding 1: its probe ARefusalForAnotherReason
+// LeavesTheToolsOn, adopted and widened): every outcome of a lookup but
+// the budget's leaves the tools on, a refusal for another reason among
+// them. One lookup, one step: the request after it keeps tool_choice as it
+// was, whatever the lookup came to: a bad argument (check's, or sheet's
+// for the video's length), a ref of no video, a video expired, a database
+// error, a video out of the turn's scope, its message deleted before the
+// render (the first live check) or during it (the second), no frame at
+// that time, a render that failed, its file gone at the render, and a
+// success with lookups left. Only the budget's refusal, a lookup past it,
+// turns them off. The changes the rows make come as the call's first
+// request does (hooks[0]).
+func TestGetAnthropicResponse_ARefusalForAnotherReasonLeavesTheToolsOn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	toolFailed := fmt.Errorf("%w: %w", errToolFailed, &toolError{tool: "ffmpeg", err: errors.New("exit status 1")})
+	bury := func(b *Bot, v Video) { b.buryMessages(shopChat, []int{v.TelegramMessageID}) }
+	for name, c := range map[string]struct {
+		input              string
+		probeErr, sheetErr error
+		atFirst            func(t *testing.T, b *Bot, v Video) // as request 0 comes
+		inRender           func(b *Bot, v Video)
+		readsNothing       bool // the turn read none of the video's rows
+		noLookups          bool // max_lookups 0
+		want               string
+		off                bool
+	}{
+		"a bad argument":                  {input: frameAt("v1", -1, 1, 1), want: fmt.Sprintf(lookupInvalid, invalidTimes)},
+		"a bad span for the video":        {input: frameAt("v1", 1, 1, 3), want: fmt.Sprintf(lookupInvalid, invalidSpan)},
+		"a ref of no video":               {input: frameAt("v9", 1, 1, 1), want: fmt.Sprintf(lookupNotFound, "v9")},
+		"a video expired":                 {input: frameAt("v1", 1, 1, 1), atFirst: expire, want: fmt.Sprintf(lookupGone, "v1")},
+		"a database error":                {input: frameAt("v1", 1, 1, 1), atFirst: closeTheDB, want: fmt.Sprintf(lookupGone, "v1")},
+		"a video out of the turn's scope": {input: frameAt("v1", 1, 1, 1), readsNothing: true, want: fmt.Sprintf(lookupNotRecent, "v1")},
+		"its message deleted before":      {input: frameAt("v1", 1, 1, 1), atFirst: func(_ *testing.T, b *Bot, v Video) { bury(b, v) }, want: fmt.Sprintf(lookupGone, "v1")},
+		"its message deleted during":      {input: frameAt("v1", 1, 1, 1), inRender: bury, want: fmt.Sprintf(lookupGone, "v1")},
+		"no frame at that time":           {input: frameAt("v1", 1, 1, 1), sheetErr: fmt.Errorf("%w (%w)", errNoFrame, errUnsupportedMedia), want: fmt.Sprintf(lookupNoFrame, "0:01.0", "v1")},
+		"a render that failed":            {input: frameAt("v1", 1, 1, 1), sheetErr: toolFailed, want: fmt.Sprintf(lookupCouldNot, "v1")},
+		"its file gone at the render":     {input: frameAt("v1", 1, 1, 1), probeErr: fmt.Errorf("ffprobe: %w", fs.ErrNotExist), want: fmt.Sprintf(lookupGone, "v1")},
+		"a success, lookups left":         {input: frameAt("v1", 1, 1, 1), want: "frame at 0:01.0, lookups left: 5"},
+		"past the budget (the contrast)":  {input: frameAt("v1", 1, 1, 1), noLookups: true, want: fmt.Sprintf(lookupBudgetUsed, 0), off: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var b *Bot
+			var v Video
+			api := &thinkingAPI{streams: [][]string{callsOf("toolu_a", viewFramesToolName, c.input), answer("Seen."), answer("never asked")}}
+			if c.atFirst != nil {
+				api.hooks = map[int]func(){0: func() { c.atFirst(t, b, v) }}
+			}
+			b = lookupBot(t, nil)
+			b.anthropicClient = api.client(t)
+			if c.noLookups {
+				b.video.MaxLookups = 0
+			}
+			_ = captureInfoLocked(t)
+			_ = captureErrors(t)
+			tools := standInLookupTools(t)
+			b.getOrCreateChatMemory(shopChat)
+			v, _ = standInVideo(t, b, shopChat, 10)
+			var inRender func(context.Context, string, sheetSpec) error
+			if c.inRender != nil {
+				inRender = func(context.Context, string, sheetSpec) error { c.inRender(b, v); return nil }
+			}
+			tools.set(c.probeErr, c.sheetErr, inRender)
+			ctx := inTurnReadingAll(t.Context(), t, b)
+			if c.readsNothing {
+				ctx = context.WithValue(t.Context(), turnKey{}, &chatTurn{lookupScope: lookupScopeOf(nil)})
+			}
+			messages := []anthropic.BetaMessageParam{anthropic.NewBetaUserMessage(anthropic.NewBetaTextBlock("look"))}
+			markTrailingCacheBreakpoint(messages)
+
+			reply, err := b.getAnthropicResponse(ctx, shopChat, messages, false, "alice", "Alice", "", false, "en", 0, replySinks{})
+
+			require.NoError(t, err)
+			assert.Equal(t, "Seen.", reply)
+			require.Equal(t, 2, api.count(), "the step, and the request after it")
+			result, _ := api.result(t, 1, "toolu_a_1")
+			assert.Equal(t, c.want, result.text())
+			assert.Equal(t, c.want != "frame at 0:01.0, lookups left: 5", result.IsError)
+			var req requestView
+			require.NoError(t, json.Unmarshal(api.body(t, 1), &req))
+			if c.off {
+				assert.JSONEq(t, `{"type":"none"}`, string(req.ToolChoice), "a lookup past the budget: the tools off")
+			} else {
+				assert.Empty(t, req.ToolChoice, "a lookup that came to %q: the tools on", c.want)
+			}
 		})
 	}
 }

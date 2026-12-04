@@ -1,6 +1,9 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -252,4 +255,210 @@ func TestDeadLookups_AVideoFoundDeadStaysDeadForTheCall(t *testing.T) { //NOSONA
 	require.True(t, live, "its record would read live again")
 
 	assert.Equal(t, []deadLookup{{i: 0, at: 0}}, b.deadLookups(chatKey(42), budget, steps), "dead once, dead for the call")
+}
+
+// R2-3 (scoped hc2b2a, points 3 and 8: its probe AResendAfterARollbackIs
+// NotStoppedForADroppedStepsFrame, adopted): the request a rollback
+// builds, resent by the SDK, is checked against the frames it holds, not
+// against those of the steps the rollback dropped. v1 (step 1) and v2
+// (step 2) die while step 3 renders; the call rolls back to step 1 (v2's
+// lookup, carried and dead, is left in a dropped step). The request after
+// it is answered 529: its resend goes out unchanged, not stopped, as no
+// frame it holds died.
+func TestGetAnthropicResponse_AResendAfterARollbackIsNotStoppedForADroppedStepsFrame(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	var b *Bot
+	videos := map[string]Video{}
+	api := &thinkingAPI{
+		streams: [][]string{
+			thinkingStep("look at v1", "toolu_a_1", frameAt("v1", 1, 1, 1)),
+			thinkingStep("now v2", "toolu_b_1", frameAt("v2", 1, 1, 1)),
+			thinkingStep("", "toolu_c_1", frameAt("v3", 1, 1, 1)),
+			nil,
+			answer("Seen."),
+		},
+		busy: map[int]time.Duration{3: 20 * time.Millisecond},
+	}
+	b = lookupBot(t, nil)
+	b.anthropicClient = api.client(t, resendsAsTheSDKDoes)
+	logged := captureInfoLocked(t)
+	_ = captureErrors(t)
+	tools := standInLookupTools(t)
+	b.getOrCreateChatMemory(shopChat)
+	for i, ref := range []string{"v1", "v2", "v3"} {
+		videos[ref], _ = standInVideo(t, b, shopChat, 10+i)
+	}
+	tools.set(nil, nil, func(_ context.Context, path string, _ sheetSpec) error {
+		if path == videos["v3"].Path {
+			b.buryMessages(shopChat, []int{videos["v1"].TelegramMessageID, videos["v2"].TelegramMessageID})
+		}
+		return nil
+	})
+
+	reply, record, err := askWithHistory(t, b, shopChat, "look")
+
+	require.NoError(t, err)
+	assert.Equal(t, "Seen.", reply)
+	require.Equal(t, 5, api.count(), "three steps, the rolled-back request refused 529, and its resend")
+	assert.Empty(t, api.refusals())
+	assert.Equal(t, string(api.body(t, 3)), string(api.body(t, 4)), "the resend, unchanged")
+	assert.NotContains(t, logged.String(), "stopped before it went", "no frame the request holds died")
+	assert.Equal(t, 1, strings.Count(logged.String(), "the call rolls back"))
+	assert.Equal(t, "v1 0:01.0 (1 frame); v2 0:01.0 (1 frame)", record)
+}
+
+// R2-3 (scoped hc2b2a, points 8 and 11: its probe AStopAfterTheToolsWent
+// OffKeepsThemOff, adopted): a stop after the tools went off. With
+// max_lookups 1, step 1's second call is refused, so request 1 has
+// tool_choice none; it is answered 529, v1 dies in the wait, the resend is
+// stopped, and the request built again, which follows the step that
+// turned the tools off too, still has them off and no breakpoint on its
+// messages.
+func TestGetAnthropicResponse_AStopAfterTheToolsWentOffKeepsThemOff(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	var b *Bot
+	var v1 Video
+	api := &thinkingAPI{
+		streams: [][]string{callsOf("toolu_a", viewFramesToolName, frameAt("v1", 1, 1, 1), frameAt("v1", 2, 2, 1)), nil, answer("Seen.")},
+		busy:    map[int]time.Duration{1: 20 * time.Millisecond},
+		hooks:   map[int]func(){1: func() { b.buryMessages(shopChat, []int{v1.TelegramMessageID}) }},
+	}
+	b = lookupBot(t, nil)
+	b.anthropicClient = api.client(t, resendsAsTheSDKDoes)
+	b.video.MaxLookups = 1
+	logged := captureInfoLocked(t)
+	_ = captureErrors(t)
+	standInLookupTools(t)
+	b.getOrCreateChatMemory(shopChat)
+	v1, _ = standInVideo(t, b, shopChat, 10)
+
+	reply, record, err := askWithHistory(t, b, shopChat, "look")
+
+	require.NoError(t, err)
+	assert.Equal(t, "Seen.", reply)
+	require.Equal(t, 3, api.count())
+	for i := 1; i <= 2; i++ {
+		var req requestView
+		require.NoError(t, json.Unmarshal(api.body(t, i), &req))
+		assert.JSONEq(t, `{"type":"none"}`, string(req.ToolChoice), "request %d: tools off", i)
+		assert.Zero(t, cacheBreakpointsIn(t, api.body(t, i), "messages"), "request %d: no breakpoint on its messages", i)
+	}
+	carried, _ := api.result(t, 1, "toolu_a_1")
+	require.NotNil(t, carried.jpeg(t))
+	again, _ := api.result(t, 2, "toolu_a_1")
+	assert.Nil(t, again.jpeg(t), "the rebuilt request carries no frame of v1")
+	refused, _ := api.result(t, 2, "toolu_a_2")
+	assert.Equal(t, fmt.Sprintf(lookupBudgetUsed, 1), refused.text())
+	assert.Equal(t, 1, strings.Count(logged.String(), "stopped before it went"))
+	assert.Empty(t, record, "no accepted request carried v1's frame")
+}
+
+// R2-3 (scoped hc2b2a, point 8: its probe AStopCountsAsNoHeal, adopted): a
+// history with one file may be healed once (selfHealBound 1). A stopped
+// resend comes first, then the file's 404: the heal is still allowed.
+func TestGetAnthropicResponse_AStopCountsAsNoHeal(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	var b *Bot
+	var v1 Video
+	api := &thinkingAPI{
+		streams: [][]string{thinkingStep("", "toolu_a_1", frameAt("v1", 1, 1, 1)), nil, nil, answer("Seen.")},
+		busy:    map[int]time.Duration{1: 20 * time.Millisecond},
+		dead:    map[int]string{2: "file_dead"},
+		hooks:   map[int]func(){1: func() { b.buryMessages(shopChat, []int{v1.TelegramMessageID}) }},
+	}
+	b = lookupBot(t, nil)
+	b.anthropicClient = api.client(t, resendsAsTheSDKDoes)
+	logged := captureInfoLocked(t)
+	errs := captureErrors(t)
+	standInLookupTools(t)
+	b.getOrCreateChatMemory(shopChat)
+	v1, _ = standInVideo(t, b, shopChat, 10)
+
+	reply, _, err := askAboutPhoto(t, b, shopChat, "look")
+
+	require.NoError(t, err)
+	assert.Equal(t, "Seen.", reply)
+	require.Equal(t, 4, api.count(), "the step, the 529, the 404, the healed retry")
+	assert.Equal(t, 1, strings.Count(logged.String(), "stopped before it went"))
+	assert.Contains(t, errs.String(), "self-heal: replaced dead file_id file_dead")
+	assert.Contains(t, errs.String(), "(attempt 1/1)")
+}
+
+// R2-3 (scoped hc2b2a, point 8: its probe AStopCountsAsNoPauseContinuation,
+// adopted): after a stopped resend, the call may still continue a paused
+// response five times (maxPauseTurnContinuations).
+func TestGetAnthropicResponse_AStopCountsAsNoPauseContinuation(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	var b *Bot
+	var v1 Video
+	streams := [][]string{thinkingStep("", "toolu_a_1", frameAt("v1", 1, 1, 1)), nil}
+	for range maxPauseTurnContinuations {
+		streams = append(streams, pausedStep(""))
+	}
+	api := &thinkingAPI{
+		streams: append(streams, answer("Seen.")),
+		busy:    map[int]time.Duration{1: 20 * time.Millisecond},
+		hooks:   map[int]func(){1: func() { b.buryMessages(shopChat, []int{v1.TelegramMessageID}) }},
+	}
+	b = lookupBot(t, nil)
+	b.anthropicClient = api.client(t, resendsAsTheSDKDoes)
+	logged := captureInfoLocked(t)
+	errs := captureErrors(t)
+	standInLookupTools(t)
+	b.getOrCreateChatMemory(shopChat)
+	v1, _ = standInVideo(t, b, shopChat, 10)
+
+	reply, _, err := askWithHistory(t, b, shopChat, "look")
+
+	require.NoError(t, err)
+	assert.Equal(t, "Seen.", reply)
+	require.Equal(t, 3+maxPauseTurnContinuations, api.count())
+	assert.Equal(t, 1, strings.Count(logged.String(), "stopped before it went"))
+	assert.NotContains(t, errs.String(), "pause_turn continuations exceeded")
+}
+
+// R2-3 (scoped hc2b2a, point 8: its probe ATurnCancelledInAResendsWait
+// EndsTheCall, adopted): the turn is cancelled (a Stop, a /clear, a
+// restart) as the SDK is about to wait for a resend, and a video the
+// request carries died. The cancel wins: the SDK returns the caller's
+// context error before the resend begins, nothing is stopped or built
+// again, no request more goes, and the call ends with the context's error.
+func TestGetAnthropicResponse_ATurnCancelledInAResendsWaitEndsTheCall(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	var b *Bot
+	var v1 Video
+	var cancel context.CancelFunc
+	api := &thinkingAPI{
+		streams: [][]string{thinkingStep("", "toolu_a_1", frameAt("v1", 1, 1, 1)), nil, answer("never asked")},
+		busy:    map[int]time.Duration{1: 200 * time.Millisecond},
+	}
+	answered := 0
+	cancelTurn := option.WithMiddleware(func(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+		res, err := next(req)
+		if answered++; answered == 2 { // request 1's first attempt, answered 529
+			b.buryMessages(shopChat, []int{v1.TelegramMessageID})
+			cancel()
+		}
+		return res, err
+	})
+	b = lookupBot(t, nil)
+	b.anthropicClient = api.client(t, resendsAsTheSDKDoes, cancelTurn)
+	logged := captureInfoLocked(t)
+	_ = captureErrors(t)
+	standInLookupTools(t)
+	b.getOrCreateChatMemory(shopChat)
+	v1, _ = standInVideo(t, b, shopChat, 10)
+	var ctx context.Context
+	ctx, cancel = context.WithCancel(inTurnReadingAll(t.Context(), t, b))
+	defer cancel()
+	messages := []anthropic.BetaMessageParam{anthropic.NewBetaUserMessage(anthropic.NewBetaTextBlock("look"))}
+	markTrailingCacheBreakpoint(messages)
+	record := "unset"
+	began := time.Now()
+
+	reply, err := b.getAnthropicResponse(ctx, shopChat, messages, false, "alice", "Alice", "", false, "en", 0,
+		replySinks{onLookups: func(r string) { record = r }})
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled, "the call's error is the cancel's")
+	assert.Empty(t, reply)
+	assert.Equal(t, 2, api.count(), "no resend, no request built again")
+	assert.NotContains(t, logged.String(), "stopped before it went")
+	assert.Empty(t, record, "no accepted request carried v1's frame")
+	assert.Less(t, time.Since(began), 10*time.Second)
 }
