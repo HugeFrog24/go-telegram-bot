@@ -1410,7 +1410,7 @@ func TestMediaSandbox_ExecFailsCleanly(t *testing.T) { //NOSONAR go:S100 -- unde
 	require.NoError(t, err)
 	dir := t.TempDir()
 	notATool := writeFake(t, t.TempDir(), "not-a-tool", "plain text, mode 0600") // execve: EACCES
-	spec := sandboxSpec{InputDir: dir, Tool: notATool, MemoryLimit: toolMemoryLimit, CPUSeconds: 60, AllowUnsandboxed: true}
+	spec := sandboxSpec{InputDir: dir, Tool: notATool, MemoryLimit: toolMemoryLimit, CPUSeconds: 60, Nice: toolNice, AllowUnsandboxed: true}
 	want := fmt.Sprintf("media sandbox: execve %s failed: errno %d\n", notATool, int(unix.EACCES))
 	for i := range 50 {
 		cmd := exec.Command(exe, mediaSandboxArg, spec.String(), "--", notATool) // #nosec G204 -- the test binary
@@ -1484,7 +1484,7 @@ func TestMediaSandbox_HardLimitBelowTheCap(t *testing.T) { //NOSONAR go:S100 -- 
 	exe, err := os.Executable()
 	require.NoError(t, err)
 	const capBytes, hardBytes = 3 << 30, 5 << 29
-	spec := sandboxSpec{InputDir: t.TempDir(), Tool: echo, MemoryLimit: capBytes, CPUSeconds: 60, AllowUnsandboxed: true}
+	spec := sandboxSpec{InputDir: t.TempDir(), Tool: echo, MemoryLimit: capBytes, CPUSeconds: 60, Nice: toolNice, AllowUnsandboxed: true}
 	cmd := exec.Command("/bin/sh", "-c", fmt.Sprintf(`ulimit -v %d && exec "$0" "$@"`, hardBytes>>10), // #nosec G204 -- the test binary
 		exe, mediaSandboxArg, spec.String(), "--", echo, "ran")
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
