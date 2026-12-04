@@ -46,7 +46,9 @@ func TestToolRuns_ALookupsRunsHaveTheHighestNiceLevel(t *testing.T) { //NOSONAR 
 	ebml := append([]byte{0x1A, 0x45, 0xDF, 0xA3}, make([]byte, 28)...) // Matroska's first bytes, as probeDemuxer reads them
 	require.NoError(t, os.WriteFile(path, ebml, 0o600))
 	p := mediaProbe{Format: "matroska,webm", Codec: "vp9", Duration: 3, Width: 512, Height: 512}
-	v := Video{Path: path, Kind: "video"}
+	row := b.createMessage(chatKey(1), 1, "u", "user", "", true)
+	require.NoError(t, b.storeMessage(&row))
+	v := Video{Path: path, Kind: "video", MessageID: row.ID} // its message's row: a lookup reads its video's sender there (R2-1)
 	v.ID = 7
 	spec := sheetSpec{Start: 0, End: 3, Frames: 6, MaxEdge: maxImageEdge}
 	for _, tc := range []struct {

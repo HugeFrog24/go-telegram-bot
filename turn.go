@@ -433,12 +433,13 @@ func (b *Bot) turnLookupScope(ctx context.Context) *lookupScope {
 	return turn.lookupScope
 }
 
-// turnLookupPerson is whose share of the lookup slot the lookups of the
-// turn whose own context ctx is are charged to (HC2-7; lookupShares),
-// under turnsMu: the sender of the message the turn answers, as the turn
-// has it on record (a media turn's message's, mediaFrom; any other turn's
-// request's, req.userID, which a rerun carries with its request), keyed
-// as a video's sender is (lookupPerson). It rides the turn's own context
+// turnLookupPerson is the asker of the lookups of the turn whose own
+// context ctx is: whose share of the lookup slot they are charged to
+// (HC2-7; lookupShares), beside the share of each one's video's sender
+// (videoSender; R2-1). Under turnsMu: the sender of the message the turn
+// answers, as the turn has it on record (a media turn's message's,
+// mediaFrom; any other turn's request's, req.userID, which a rerun
+// carries with its request), keyed as a video's sender is (lookupPerson). It rides the turn's own context
 // with the turn's lookupScope (turnKey), so no caller hands it on. A turn
 // that answers several people's messages at once (a group's burst) is
 // its request's sender's: the newest message's (pendingIntake). A context

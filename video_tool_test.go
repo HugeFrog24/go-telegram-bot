@@ -143,11 +143,19 @@ func lookupBot(t *testing.T, stub *anthropicStub) *Bot {
 }
 
 // lookupVideo saves data, probed as probe, as conversation k's video of
-// Telegram message tgID, linked to a user row of its own, which it returns
-// too.
+// Telegram message tgID, linked to a user row of its own, the customer's,
+// which it returns too.
 func lookupVideo(t *testing.T, b *Bot, k convKey, tgID int, data []byte, probe mediaProbe) (Video, Message) {
 	t.Helper()
-	row := b.createMessage(k, customer.ID, "customer", "user", "", true)
+	return lookupVideoFrom(t, b, k, tgID, customer.ID, data, probe)
+}
+
+// lookupVideoFrom is lookupVideo with the video's message's row the sender
+// with id's: whose share its lookups are charged to, beside the asker's
+// (videoSender).
+func lookupVideoFrom(t *testing.T, b *Bot, k convKey, tgID int, sender int64, data []byte, probe mediaProbe) (Video, Message) {
+	t.Helper()
+	row := b.createMessage(k, sender, "customer", "user", "", true) // the name as ever: only the id tells the sender
 	row.TelegramMessageID = tgID
 	require.NoError(t, b.storeMessage(&row))
 	v, err := b.saveVideo(k, tgID, "video", data, probe)
@@ -157,12 +165,19 @@ func lookupVideo(t *testing.T, b *Bot, k convKey, tgID int, data []byte, probe m
 	return v, row
 }
 
-// standInVideo is lookupVideo of a 5 s stand-in video.
+// standInVideo is lookupVideo of a 5 s stand-in video: the customer's.
 func standInVideo(t *testing.T, b *Bot, k convKey, tgID int) (Video, Message) {
+	t.Helper()
+	return standInVideoFrom(t, b, k, tgID, customer.ID)
+}
+
+// standInVideoFrom is a 5 s stand-in video the sender with id sent
+// (lookupVideoFrom).
+func standInVideoFrom(t *testing.T, b *Bot, k convKey, tgID int, sender int64) (Video, Message) {
 	t.Helper()
 	probe := mp4Probe()
 	probe.Width, probe.Height = 320, 240
-	return lookupVideo(t, b, k, tgID, standInClip, probe)
+	return lookupVideoFrom(t, b, k, tgID, sender, standInClip, probe)
 }
 
 // realVideo is lookupVideo of a real seconds-long clip (videoClip), probed
@@ -927,6 +942,7 @@ func TestRunClientTools_FixedTexts(t *testing.T) { //NOSONAR go:S100 -- undersco
 		"a DB error":             {input: frameAt("v1", 1, 1, 1), want: "video v1 is no longer available", setUp: closeTheDB},
 		"the person's share used": {input: frameAt("v1", 1, 1, 1), setUp: useUpShare,
 			want: "frame lookups are not available just now; answer from what you have already seen"},
+		"the video's sender's share used": {input: frameAt("v1", 1, 1, 1), setUp: useUpSendersShare, want: "video v1 could not be looked at just now"},
 		"its keyframes too far apart": {input: frameAt("v1", 1, 1, 1), setUp: func(t *testing.T, b *Bot, v Video) { withKeyframeGap(t, b, v, 21.0) },
 			want: "video v1 cannot be looked at frame by frame; answer from its sheet"},
 	} {
@@ -1926,9 +1942,9 @@ func TestGetAnthropicResponse_AnUnknownToolTurnsToolsOffOnlyPastTheBudget(t *tes
 // (the first live check) or during it (the second), no frame at that
 // time, a render that failed, its file gone at the render, an image over
 // its byte cap at both qualities, a video whose keyframes lie too far
-// apart (HC2-9), a lookup refused for its person's share of the lookup
-// slot (HC2-7; batch B2b round 2, R2-2), and a success with lookups left,
-// of one frame or of a sheet. Only the budget's refusal, a lookup past
+// apart (HC2-9), a lookup refused for its asker's share of the lookup
+// slot or for its video's sender's (HC2-7; batch B2b round 2, R2-2 and
+// R2-1), and a success with lookups left, of one frame or of a sheet. Only the budget's refusal, a lookup past
 // it, turns them off. The changes the rows make come as the call's first
 // request does (hooks[0]).
 func TestGetAnthropicResponse_WhichLookupOutcomesTurnTheToolsOff(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
@@ -1942,6 +1958,7 @@ func TestGetAnthropicResponse_WhichLookupOutcomesTurnTheToolsOff(t *testing.T) {
 		readsNothing       bool // the turn read none of the video's rows
 		noLookups          bool // max_lookups 0
 		want               string
+		outcome            string // when set: the outcome the lookup's log line names
 		off                bool
 	}{
 		"a bad argument":                  {input: frameAt("v1", -1, 1, 1), want: fmt.Sprintf(lookupInvalid, invalidTimes)},
@@ -1953,14 +1970,15 @@ func TestGetAnthropicResponse_WhichLookupOutcomesTurnTheToolsOff(t *testing.T) {
 		"its message deleted before":      {input: frameAt("v1", 1, 1, 1), atFirst: func(_ *testing.T, b *Bot, v Video) { bury(b, v) }, want: fmt.Sprintf(lookupGone, "v1")},
 		"its message deleted during":      {input: frameAt("v1", 1, 1, 1), inRender: bury, want: fmt.Sprintf(lookupGone, "v1")},
 		"no frame at that time":           {input: frameAt("v1", 1, 1, 1), sheetErr: fmt.Errorf("%w (%w)", errNoFrame, errUnsupportedMedia), want: fmt.Sprintf(lookupNoFrame, "0:01.0", "v1")},
-		"a render that failed":            {input: frameAt("v1", 1, 1, 1), sheetErr: toolFailed, want: fmt.Sprintf(lookupCouldNot, "v1")},
+		"a render that failed":            {input: frameAt("v1", 1, 1, 1), sheetErr: toolFailed, want: fmt.Sprintf(lookupCouldNot, "v1"), outcome: outcomeCouldNot},
 		"its file gone at the render":     {input: frameAt("v1", 1, 1, 1), probeErr: fmt.Errorf("ffprobe: %w", fs.ErrNotExist), want: fmt.Sprintf(lookupGone, "v1")},
 		"its image over the cap twice":    {input: frameAt("v1", 1, 1, 1), sheetErr: fmt.Errorf("ffmpeg: %w", errToolOutputTooLarge), want: fmt.Sprintf(lookupCouldNot, "v1")},
 		"its keyframes too far apart":     {input: frameAt("v1", 1, 1, 1), atFirst: func(t *testing.T, b *Bot, v Video) { withKeyframeGap(t, b, v, 20.5) }, want: fmt.Sprintf(lookupNoSeeking, "v1")},
 		"a success, lookups left":         {input: frameAt("v1", 1, 1, 1), want: "frame at 0:01.0, lookups left: 5"},
 		"a sheet's success, lookups left": {input: frameAt("v1", 0, 4, 3), want: "frames at 0:00.0–0:02.7, lookups left: 5"},
 		"past the budget":                 {input: frameAt("v1", 1, 1, 1), noLookups: true, want: fmt.Sprintf(lookupBudgetUsed, 0), off: true},
-		"its person's share used up":      {input: frameAt("v1", 1, 1, 1), atFirst: useUpShare, want: lookupShareUsed},
+		"its person's share used up":      {input: frameAt("v1", 1, 1, 1), atFirst: useUpShare, want: lookupShareUsed, outcome: outcomeShare},
+		"its video's sender's share used": {input: frameAt("v1", 1, 1, 1), atFirst: useUpSendersShare, want: fmt.Sprintf(lookupCouldNot, "v1"), outcome: outcomeSenderShare},
 	} {
 		t.Run(name, func(t *testing.T) {
 			freshLookupShares(t)
@@ -1975,7 +1993,7 @@ func TestGetAnthropicResponse_WhichLookupOutcomesTurnTheToolsOff(t *testing.T) {
 			if c.noLookups {
 				b.video.MaxLookups = 0
 			}
-			_ = captureInfoLocked(t)
+			logged := captureInfoLocked(t)
 			_ = captureErrors(t)
 			tools := standInLookupTools(t)
 			b.getOrCreateChatMemory(shopChat)
@@ -2000,6 +2018,9 @@ func TestGetAnthropicResponse_WhichLookupOutcomesTurnTheToolsOff(t *testing.T) {
 			result, _ := api.result(t, 1, "toolu_a_1")
 			assert.Equal(t, c.want, result.text())
 			assert.Equal(t, !gaveFrames(c.want), result.IsError)
+			if c.outcome != "" {
+				assert.Contains(t, logged.String(), ": "+c.outcome+" (", "the log names the outcome")
+			}
 			var req requestView
 			require.NoError(t, json.Unmarshal(api.body(t, 1), &req))
 			if c.off {

@@ -110,7 +110,11 @@ const (
 	outcomeNoSeeking = "keyframe gap"
 	outcomeBudget    = "budget"
 	outcomeShare     = "share used"
-	outcomeInvalid   = "invalid"
+	// outcomeSenderShare: the share of the video's sender is used up (R2-1).
+	// The model reads lookupCouldNot, as after a failed render; the log
+	// tells the two apart.
+	outcomeSenderShare = "video sender's share used"
+	outcomeInvalid     = "invalid"
 )
 
 // The details of an invalid input (R7-2).
@@ -440,10 +444,13 @@ func (b *Bot) viewFrames(ctx context.Context, k convKey, in viewFramesInput, bud
 // maxLookupKeyframeGap is refused here, before the slot, whatever frames
 // are asked of it, and one whose record holds none, stored before the
 // column was, is let through), the frames asked of it, the render
-// (renderLookup, which first refuses a lookup whose person's share of the
+// (renderLookup, which first refuses a lookup whose asker's share of the
 // lookup slot is used up, errLookupShareUsed: the model reads
-// lookupShareUsed, which names no person, and the call's tools stay on,
-// as after every refusal here but the budget's), and lookupLive again: a
+// lookupShareUsed, or whose video's sender's is, errSenderShareUsed: it
+// reads lookupCouldNot, as after a failed render, and the log names the
+// outcome, outcomeSenderShare; neither text names a person, and the
+// call's tools stay on, as after every refusal here but the budget's;
+// R2-1, R2-2), and lookupLive again: a
 // video whose message was deleted, cleared or set aside, or whose record
 // expired, was deleted or lost its file, while the lookup waited for its
 // slot or rendered is no longer available, and its frames are dropped
@@ -485,10 +492,12 @@ func (b *Bot) lookup(ctx context.Context, k convKey, in viewFramesInput, budget 
 		return lookupResult{text: fmt.Sprintf(lookupInvalid, bad), outcome: outcomeInvalid}
 	}
 	shot, times, err := b.renderLookup(ctx, v, spec, budget)
-	if errors.Is(err, errLookupShareUsed) {
+	switch {
+	case errors.Is(err, errLookupShareUsed):
 		return lookupResult{text: lookupShareUsed, outcome: outcomeShare} // no refuse: the tools stay on (R2-2)
-	}
-	if err != nil {
+	case errors.Is(err, errSenderShareUsed):
+		return lookupResult{text: fmt.Sprintf(lookupCouldNot, ref), outcome: outcomeSenderShare} // nor here
+	case err != nil:
 		text, outcome := lookupFailure(ref, spec.Start, err)
 		return lookupResult{text: text, outcome: outcome, err: err}
 	}
@@ -523,18 +532,24 @@ func (b *Bot) lookup(ctx context.Context, k convKey, in viewFramesInput, budget 
 // (lookupRun: lookupNice, above every other run's toolNice; HC2-6), so on
 // a busy host they yield the CPU to a video's render.
 //
-// Before it asks for the slot it refuses, with errLookupShareUsed, a
-// lookup whose person's share of the slot is used up (lookupShares; the
-// person is the turn's, turnLookupPerson), and as it frees the slot it
-// charges that share the time it held it, by the process's monotonic
+// A lookup is charged to two people (lookupShares; R2-1): its asker, the
+// person whose turn asks for it (turnLookupPerson), and its video's
+// sender (videoSender, read here from the video's message's row, before
+// the slot). Before it asks for the slot it refuses a lookup whose
+// asker's share of the slot is used up (errLookupShareUsed), then one
+// whose video's sender's is (errSenderShareUsed); a failed read of the
+// sender fails the lookup there too, so none runs uncharged. As it frees
+// the slot it charges the time it held it, by the process's monotonic
 // clock (lookupShareClock): the probe and the render, never the wait
-// (HC2-7).
+// (HC2-7); in full to the asker's bucket and, when the video's sender's
+// is another (shareKey), in full to that one too, so a lookup of one's
+// own video is charged once.
 //
 // Its runs may write lookupOutputLimit at most (outputLimit), so a render
 // whose image comes out heavier is killed (errToolOutputTooLarge). It is
 // then run once more, at lookupRetryQuality, a coarser JPEG, and
 // otherwise the same: in the same hold of the slot and within the same
-// deadline, so its time is charged to the share with the rest. An image
+// deadline, so its time is charged to the shares with the rest. An image
 // over the limit again leaves the lookup "could not be looked at just
 // now" (lookupFailure), as any other failure of either render does
 // (HC2-9).
@@ -546,9 +561,16 @@ func (b *Bot) lookup(ctx context.Context, k convKey, in viewFramesInput, budget 
 // not arise). The turn's context's end (a restart, a Stop, a Business
 // stand-down) kills a running tool, as any run's context does.
 func (b *Bot) renderLookup(ctx context.Context, v Video, spec sheetSpec, budget *lookupBudget) ([]byte, []float64, error) {
-	person := b.turnLookupPerson(ctx)
-	if !lookupShares.has(person, lookupShareClock()) {
+	asker := b.turnLookupPerson(ctx)
+	if !lookupShares.has(asker, lookupShareClock()) {
 		return nil, nil, errLookupShareUsed
+	}
+	sender, err := b.videoSender(v)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !lookupShares.has(sender, lookupShareClock()) {
+		return nil, nil, errSenderShareUsed
 	}
 	ctx, cancel := context.WithTimeout(lookupRun(ctx), lookupDeadline)
 	defer cancel()
@@ -560,7 +582,10 @@ func (b *Bot) renderLookup(ctx context.Context, v Video, spec sheetSpec, budget 
 	granted := lookupShareClock()
 	defer func() {
 		now := lookupShareClock()
-		lookupShares.charge(person, now-granted, now)
+		lookupShares.charge(asker, now-granted, now)
+		if shareKey(sender) != shareKey(asker) {
+			lookupShares.charge(sender, now-granted, now)
+		}
 		<-lookupSlots
 	}()
 	if err := ctx.Err(); err != nil {
@@ -568,7 +593,6 @@ func (b *Bot) renderLookup(ctx context.Context, v Video, spec sheetSpec, budget 
 	}
 	probe, ok := budget.probes[v.ID]
 	if !ok {
-		var err error
 		if probe, err = videoProbe(ctx, v.Path, v.Kind); err != nil {
 			return nil, nil, fmt.Errorf("probing: %w", err)
 		}
@@ -598,8 +622,40 @@ func (b *Bot) renderLookup(ctx context.Context, v Video, spec sheetSpec, budget 
 const maxLookupKeyframeGap = 20.0
 
 // errLookupShareUsed is a lookup refused before it asked for the slot: its
-// person's share of the lookup slot is used up for now (lookupShares).
-var errLookupShareUsed = errors.New("the person's share of the lookup slot is used up")
+// asker's share of the lookup slot is used up for now (lookupShares).
+var errLookupShareUsed = errors.New("the asker's share of the lookup slot is used up")
+
+// errSenderShareUsed is a lookup refused before it asked for the slot: the
+// share of the lookup slot of its video's sender is used up for now
+// (R2-1), whoever asks.
+var errSenderShareUsed = errors.New("the video's sender's share of the lookup slot is used up")
+
+// errNoVideoSender is a video whose message's row was not there to read
+// its sender from (videoSender).
+var errNoVideoSender = errors.New("its message's row is gone")
+
+// videoSender is whose share a lookup of video v is charged to beside its
+// asker's (R2-1): the sender of the message v came in. It is read here,
+// from the database: the user_id of the stored row of that message
+// (Video.MessageID; Message.UserID is senderOf's id, a sender chat's own
+// for a post made as a group or channel), keyed as a turn's sender is
+// (lookupPerson), so every sender chat's videos are charged to the sender
+// chats' one bucket (shareKey). Not from the turn: its scope keeps the IDs
+// of the rows it read, not the rows, and need not hold the video's own row
+// at all, which a reply's record can stand in for (lookupScope.records).
+// A read that fails, or finds no row (the message deleted since
+// lookupLive read it), is an error: the lookup then could not be looked
+// at (lookupFailure), and none runs uncharged.
+func (b *Bot) videoSender(v Video) (videoPerson, error) {
+	var rows []Message
+	if err := b.db.Select("user_id").Where("id = ?", v.MessageID).Limit(1).Find(&rows).Error; err != nil {
+		return videoPerson{}, fmt.Errorf("reading the sender of video %s: %w", v.Ref, err)
+	}
+	if len(rows) == 0 {
+		return videoPerson{}, fmt.Errorf("reading the sender of video %s: %w", v.Ref, errNoVideoSender)
+	}
+	return lookupPerson(rows[0].UserID), nil
+}
 
 // lookupFailure is the text and outcome of a lookup of ref at time at that
 // failed with err in its render (renderLookup), by R7-6: no frame near that
@@ -608,7 +664,8 @@ var errLookupShareUsed = errors.New("the person's share of the lookup slot is us
 // is now, or its directory refused by the sandbox's input-directory guard,
 // errInputDirRefused: the directory is not as the store made it); or it
 // could not be looked at just now (a tool failure, a timeout, the slot's
-// wait, an invalid sheet, no sandbox, no tool binary). An error nothing
+// wait, an invalid sheet, no sandbox, no tool binary, a failed read of the
+// video's sender: videoSender). An error nothing
 // classifies (a tool path that is empty, "no tool", among them) could not be
 // looked at either: it never claims the video is gone. errToolFailed is
 // never held against the video: the next lookup runs it again, once (C20).

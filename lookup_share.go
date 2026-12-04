@@ -12,19 +12,36 @@ import (
 // videos could hold that slot most of an hour, and with it every other
 // chat's and bot's lookups (blind Task 7 r1 #1). Each person therefore has
 // a bucket of slot-seconds: lookupShareSize of them at most, refilling at
-// lookupSharePerHour an hour, continuously. A lookup is charged, as it
-// frees the slot, the time it held it, from the slot's grant to its
-// release: its probe, its render and a second render at a lower quality
-// (HC2-9) included; its wait for the slot is not charged. A lookup is
-// refused before it asks for the slot when its person's balance is 0 or
-// less (errLookupShareUsed); one that starts with a little left may take
-// the balance below 0, and the bucket then refills from there. The balance
-// is read once, before the wait: a lookup let through runs whatever others
-// of its person's are charged meanwhile, so lookups of one person's in
-// several chats at once can each start on the same last slot-second. Each
-// holds the slot within its own lookupDeadline, its wait included, so
-// those let through before the balance reached 0 are all done within one
-// deadline of that: the balance goes about two deadlines below 0 at most.
+// lookupSharePerHour an hour, continuously.
+//
+// A lookup has two causes, and both pay (batch B2b round 2, R2-1; blind
+// hc2b2b #2): the person whose turn asks for it, its asker
+// (turnLookupPerson), and the person whose video it decodes, the video's
+// sender (videoSender). As it frees the slot, a lookup is charged the time
+// it held it, from the slot's grant to its release: its probe, its render
+// and a second render at a lower quality (HC2-9) included; its wait for
+// the slot is not charged. The hold is charged in full to the asker's
+// bucket and, when the video's sender's is another bucket (shareKey), in
+// full to that one too: a lookup of one's own video is charged once. So
+// the lookups into one account's videos, whoever asks for them, hold the
+// slot no longer than that account's own share lasts, and take no more
+// than that from all the askers' shares together. What stays open: whoever
+// asks for many lookups of another person's video spends that person's
+// share too, second for second with their own.
+//
+// A lookup is refused before it asks for the slot when its asker's balance
+// is 0 or less (errLookupShareUsed), or its video's sender's
+// (errSenderShareUsed); one that starts with a little left may take a
+// balance below 0, and the bucket then refills from there. The balances
+// are read once, before the wait: a lookup let through runs whatever is
+// charged to its buckets meanwhile, so lookups in several chats at once,
+// one person's own or several askers' into one person's videos, can each
+// start on the same last slot-second. Each holds the slot within its own
+// lookupDeadline, its wait included, and the slot is one, so the holds
+// never overlap: those let through before a balance reached 0 are all
+// done within one deadline of that. A balance so goes about two deadlines
+// below 0 at most, the video's sender's as the asker's, however many
+// askers start lookups of one sender's videos at once.
 //
 // The numbers are constants, not configuration: the slot is the process's,
 // so no one bot's config can size a share of it.
@@ -72,16 +89,17 @@ type lookupShareLedger struct {
 // chat and every bot of the process, as the slot is: keyed as a video's
 // place in line is (videoPerson, takeVideoPlace; shareKey), never by a
 // bot's own limits' key. It is in memory alone: a restart starts everyone
-// with a full share. No one is exempt, an admin, an owner or a Business
-// account's own turns included. lookupShares.mu is a leaf: held for the
+// with a full share. No one is exempt, as an asker or as a video's
+// sender: an admin, an owner or a Business account's own turns and videos
+// included. lookupShares.mu is a leaf: held for the
 // map's read and write alone.
 var lookupShares = &lookupShareLedger{of: map[videoPerson]lookupShare{}}
 
-// shareKey is the bucket person's lookups are charged to: their own, by
-// id, or, for a sender chat's post, the one bucket every sender chat
-// shares, as they share their place in the video line
-// (maxSenderChatPlaces): whoever makes a few groups or channels gets no
-// share for each.
+// shareKey is the bucket person's lookups are charged to, as an asker or
+// as a video's sender: their own, by id, or, for a sender chat's post, the
+// one bucket every sender chat shares, as they share their place in the
+// video line (maxSenderChatPlaces): whoever makes a few groups or channels
+// gets no share for each.
 func shareKey(person videoPerson) videoPerson {
 	if person.senderChat {
 		person.id = 0
@@ -115,8 +133,9 @@ func (l *lookupShareLedger) left(person videoPerson, now time.Duration) float64 
 	return s.left
 }
 
-// charge takes held, the time a lookup of person's held the slot, off
-// their share at the monotonic reading now, the slot's release. Nothing
+// charge takes held, the time a lookup held the slot that person asked
+// for or whose video is person's, off their share at the monotonic
+// reading now, the slot's release. Nothing
 // hands it back: a lookup whose frames the call later drops (a rollback,
 // a stopped resend, a video that died meanwhile) held the slot all the
 // same. It then drops every share that is full again.
