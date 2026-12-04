@@ -110,7 +110,8 @@ const (
 	outcomeNoSeeking = "keyframe gap"
 	outcomeBudget    = "budget"
 	outcomeShare     = "share used"
-	// outcomeSenderShare: the share of the video's sender is used up (R2-1).
+	// outcomeSenderShare: the videos' share of the video's sender is used
+	// up, and the video is another bucket's than the asker's (R2-1; R3-1).
 	// The model reads lookupCouldNot, as after a failed render; the log
 	// tells the two apart.
 	outcomeSenderShare = "video sender's share used"
@@ -447,11 +448,12 @@ func (b *Bot) viewFrames(ctx context.Context, k convKey, in viewFramesInput, bud
 // the frames asked of it, the render
 // (renderLookup, which first refuses a lookup whose asker's share of the
 // lookup slot is used up, errLookupShareUsed: the model reads
-// lookupShareUsed, or whose video's sender's is, errSenderShareUsed: it
-// reads lookupCouldNot, as after a failed render, and the log names the
-// outcome, outcomeSenderShare; neither text names a person, and the
-// call's tools stay on, as after every refusal here but the budget's;
-// R2-1, R2-2), and lookupLive again: a
+// lookupShareUsed, or, when the video is another bucket's, whose video's
+// sender's videos' share is, errSenderShareUsed: it reads lookupCouldNot,
+// as after a failed render, and the log names the outcome,
+// outcomeSenderShare; neither text names a person, and the call's tools
+// stay on, as after every refusal here but the budget's; R2-1, R2-2,
+// R3-1), and lookupLive again: a
 // video whose message was deleted, cleared or set aside, or whose record
 // expired, was deleted or lost its file, while the lookup waited for its
 // slot or rendered is no longer available, and its frames are dropped
@@ -641,8 +643,9 @@ func (b *Bot) renderLookup(ctx context.Context, v Video, spec sheetSpec, budget 
 //
 // What bounds every lookup, such a file's included: lookupDeadline, its
 // one decode thread (lookupThreads), its CPU priority (lookupNice), the
-// call's max_lookups (lookupBudget) and the two shares it is charged to
-// (lookupShares).
+// call's max_lookups (lookupBudget) and the shares it is charged to: its
+// asker's share (lookupShares) and, when the video is another bucket's,
+// its video's sender's videos' share (lookupVideoShares).
 const maxLookupKeyframeGap = 20.0
 
 // errLookupShareUsed is a lookup refused before it asked for the slot: its
@@ -650,21 +653,23 @@ const maxLookupKeyframeGap = 20.0
 var errLookupShareUsed = errors.New("the asker's share of the lookup slot is used up")
 
 // errSenderShareUsed is a lookup refused before it asked for the slot: the
-// share of the lookup slot of its video's sender is used up for now
-// (R2-1), whoever asks.
+// video is another bucket's than its asker's, and the videos' share of the
+// lookup slot of that video's sender is used up for now (lookupVideoShares;
+// R2-1, R3-1). The sender's own turns are never refused for it.
 var errSenderShareUsed = errors.New("the video's sender's share of the lookup slot is used up")
 
 // errNoVideoSender is a video whose message's row was not there to read
 // its sender from (videoSender).
 var errNoVideoSender = errors.New("its message's row is gone")
 
-// videoSender is whose share a lookup of video v is charged to beside its
-// asker's (R2-1): the sender of the message v came in. It is read here,
+// videoSender is whose videos' share a lookup of video v is charged to
+// beside its asker's own share, unless they are one bucket (R2-1; R3-1):
+// the sender of the message v came in. It is read here,
 // from the database: the user_id of the stored row of that message
 // (Video.MessageID; Message.UserID is senderOf's id, a sender chat's own
 // for a post made as a group or channel), keyed as a turn's sender is
-// (lookupPerson), so every sender chat's videos are charged to the sender
-// chats' one bucket (shareKey). Not from the turn: its scope keeps the IDs
+// (lookupPerson), so every sender chat's videos are the sender chats' one
+// bucket's (shareKey). Not from the turn: its scope keeps the IDs
 // of the rows it read, not the rows, and need not hold the video's own row
 // at all, which a reply's record can stand in for (lookupScope.records).
 // A read that fails, or finds no row (the message deleted since

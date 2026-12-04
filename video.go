@@ -184,8 +184,9 @@ type videoPerson struct {
 
 // lookupPerson is the videoPerson of the sender with id, as a turn has its
 // sender on record (turnLookupPerson) and a video's message's row its own
-// (videoSender): for a frame lookup's shares of the lookup slot (HC2-7,
-// R2-1), keyed as a video's place in line is. The id is
+// (videoSender): for a frame lookup's shares of the lookup slot, its
+// asker's and its video's sender's videos' share (HC2-7, R2-1, R3-1),
+// keyed as a video's place in line is. The id is
 // senderOf's: a sender chat's post has its chat's, which is negative, as
 // every group's, supergroup's and channel's id is, and a person's own is
 // positive (privateWithBot reads an id the same way). A watched video

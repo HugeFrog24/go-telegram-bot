@@ -6,13 +6,13 @@ import (
 	"time"
 )
 
-// A person's share of the lookup slot (H-C2 batch B2b, HC2-7; option A,
+// A person's shares of the lookup slot (H-C2 batch B2b, HC2-7; option A,
 // the controller's ruling). Only one frame lookup runs at a time in the
 // process (lookupSlots), so one person asking for lookups into heavy
 // videos could hold that slot most of an hour, and with it every other
-// chat's and bot's lookups (blind Task 7 r1 #1). Each person therefore has
-// a bucket of slot-seconds: lookupShareSize of them at most, refilling at
-// lookupSharePerHour an hour, continuously.
+// chat's and bot's lookups (blind Task 7 r1 #1). A share of the slot is
+// therefore a bucket of slot-seconds: lookupShareSize of them at most,
+// refilling at lookupSharePerHour an hour, continuously.
 //
 // A lookup has two causes (batch B2b round 2, R2-1; blind hc2b2b #2): the
 // person whose turn asks for it, its asker (turnLookupPerson), and the
@@ -55,6 +55,20 @@ import (
 // about two deadlines below 0 at most, either share's: an asker's share,
 // however many chats that person asks in at once, and a videos' share,
 // however many askers start lookups of one sender's videos at once.
+//
+// Who pays: the asker always does. Someone whose text makes other
+// people's turns ask for lookups pays nothing: the bot cannot tell whose
+// text moved the model (the blind re-check of round 2, R2-A). What that
+// can cost the askers: their own asker's shares, by at most each video's
+// sender's videos' share for that sender's videos. What it can cost a
+// video's sender: other people's lookups of their videos, which are
+// refused in every chat and bot for as long as it is kept up, and about
+// one account's share an hour keeps it up (lookups that hold the slot
+// lookupSharePerHour seconds an hour, what one asker's share refills).
+// Their own lookups go on. And a refusal for a videos' share comes at
+// once, so whoever can ask for a lookup of someone's video can learn from
+// it, for one of the call's lookups, that other people's lookups have
+// used that person's videos' share up (R2-C).
 //
 // The numbers are constants, not configuration: the slot is the process's,
 // so no one bot's config can size a share of it.
@@ -107,8 +121,11 @@ type lookupShareLedger struct {
 // process, as the slot is: keyed as a video's place in line is
 // (videoPerson, takeVideoPlace; shareKey), never by a bot's own limits'
 // key. It is in memory alone: a restart starts everyone with a full
-// share. No one is exempt, as an asker or as a video's sender: an admin,
-// an owner or a Business account's own turns and videos included.
+// share. No one is exempt, as an asker or as a video's sender: an admin
+// and an owner included. In a Business chat both are the customer, whose
+// message the turn answers and whose videos are watched: the account's
+// own messages start no turn, and its own video is never watched
+// (recordOwnerMessage).
 // lookupShares.mu is a leaf: held for the map's read and write alone.
 var lookupShares = &lookupShareLedger{of: map[videoPerson]lookupShare{}}
 
@@ -123,15 +140,22 @@ var lookupShares = &lookupShareLedger{of: map[videoPerson]lookupShare{}}
 // together.
 var lookupVideoShares = &lookupShareLedger{of: map[videoPerson]lookupShare{}}
 
-// shareKey is the bucket person's lookups are charged to, as an asker or
-// as a video's sender: their own, by id, or, for a sender chat's post, the
+// shareKey is the bucket person's lookups are charged to in either
+// ledger, as an asker (lookupShares) or as a video's sender
+// (lookupVideoShares): their own, by id, or, for a sender chat's post, the
 // one bucket every sender chat shares, as they share their place in the
 // video line (maxSenderChatPlaces): whoever makes a few groups or channels
-// gets no share for each. What follows from the one bucket (blind hc2b2b
-// #3): one group or channel can use it up for every other's, and until it
-// refills every turn that answers a sender chat's post is refused its
-// lookups, and every lookup of a video posted as a group or channel is
-// refused, whoever asks.
+// gets no shares for each. All sender chats so have one asker's share and
+// one videos' share between them, and a sender chat's turn looks at any
+// sender chat's video as at its own: on their asker's share alone
+// (renderLookup). What follows from the one bucket (blind hc2b2b #3; the
+// re-check of round 2, R2-B): their asker's share only their own turns'
+// lookups use up, but one group or channel can use it up for every
+// other's, and until it refills every turn that answers a sender chat's
+// post is refused its lookups. Their videos' share anyone draws on who
+// asks for lookups of a video posted as a group or channel: once it is
+// used up, every lookup of such a video is refused to everyone but a
+// sender chat's own turn.
 func shareKey(person videoPerson) videoPerson {
 	if person.senderChat {
 		person.id = 0
@@ -165,12 +189,14 @@ func (l *lookupShareLedger) left(person videoPerson, now time.Duration) float64 
 	return s.left
 }
 
-// charge takes held, the time a lookup held the slot that person asked
-// for or whose video is person's, off their share at the monotonic
-// reading now, the slot's release. Nothing
-// hands it back: a lookup whose frames the call later drops (a rollback,
-// a stopped resend, a video that died meanwhile) held the slot all the
-// same. It then drops every share that is full again.
+// charge takes held, the time a lookup held the slot, off person's share
+// in this ledger at the monotonic reading now, the slot's release: in the
+// askers' ledger the share of the person whose turn asked for it, in the
+// videos' ledger that of the sender of another bucket's video it looked
+// into (renderLookup). Nothing hands it back: a lookup whose frames the
+// call later drops (a rollback, a stopped resend, a video that died
+// meanwhile) held the slot all the same. It then drops every share that
+// is full again.
 func (l *lookupShareLedger) charge(person videoPerson, held, now time.Duration) {
 	key := shareKey(person)
 	l.mu.Lock()

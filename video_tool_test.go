@@ -151,8 +151,8 @@ func lookupVideo(t *testing.T, b *Bot, k convKey, tgID int, data []byte, probe m
 }
 
 // lookupVideoFrom is lookupVideo with the video's message's row the sender
-// with id's: whose share its lookups are charged to, beside the asker's
-// (videoSender).
+// with id's: whose videos' share another person's lookups of it are
+// charged to, beside the asker's own share (videoSender).
 func lookupVideoFrom(t *testing.T, b *Bot, k convKey, tgID int, sender int64, data []byte, probe mediaProbe) (Video, Message) {
 	t.Helper()
 	row := b.createMessage(k, sender, "customer", "user", "", true) // the name as ever: only the id tells the sender
