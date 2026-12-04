@@ -33,8 +33,10 @@ const (
 )
 
 // keyframeTimeout bounds the keyframe scan of a video's intake
-// (keyframeGap), as probeTimeout bounds its probe.
-const keyframeTimeout = 10 * time.Second
+// (keyframeGap), as probeTimeout bounds its probe: the scan's only
+// wall-clock bound, since a video job's context has none. A variable, so a
+// test can shorten it.
+var keyframeTimeout = 10 * time.Second
 
 // Limits on every ffprobe/ffmpeg run. They implement the binding Task 2
 // section of docs/superpowers/research/2026-11-16-untrusted-video-parsing-decisions.md

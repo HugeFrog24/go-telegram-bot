@@ -1115,11 +1115,20 @@ func tcpBindDenied() error {
 	return fmt.Errorf("a TCP bind on the loopback was not denied (%v)", err)
 }
 
+// selfCheckSpec is the spec of the helper's check run on dir
+// (sandboxSelfCheck): no font and no tool, a run's memory and CPU limits,
+// and the nice level toolNice, as a run's that is no lookup's, so the
+// report's Nice says whether that level, the one the log line quotes
+// (logSandbox), could be set.
+func selfCheckSpec(ctx context.Context, dir string) (sandboxSpec, error) {
+	return newSandboxSpec(dir, "", "", cpuTimeLimit(ctx), toolNice, toolMemoryLimit)
+}
+
 // sandboxSelfCheck runs the helper in check mode on dir, the self-test's
 // input directory, with inside its file, through the production runner. It
 // returns the helper's report: the Landlock ABI it applied (0 for none),
-// whether oom_score_adj and the nice level (toolNice, as a run's that is no
-// lookup's) took, and the rest (sandboxReport).
+// whether oom_score_adj and the nice level (selfCheckSpec's: toolNice) took,
+// and the rest (sandboxReport).
 func sandboxSelfCheck(ctx context.Context, dir, inside string) (sandboxReport, error) {
 	outsideDir, err := os.MkdirTemp("", "video-selftest-outside-")
 	if err != nil {
@@ -1130,7 +1139,7 @@ func sandboxSelfCheck(ctx context.Context, dir, inside string) (sandboxReport, e
 	if err := os.WriteFile(outside, []byte("outside the input directory"), 0o600); err != nil {
 		return sandboxReport{}, err
 	}
-	spec, err := newSandboxSpec(dir, "", "", cpuTimeLimit(ctx), toolNice, toolMemoryLimit)
+	spec, err := selfCheckSpec(ctx, dir)
 	if err != nil {
 		return sandboxReport{}, err
 	}

@@ -2066,6 +2066,85 @@ func TestSandboxSelfCheck_Report(t *testing.T) { //NOSONAR go:S100 -- underscore
 	assert.Equal(t, !taskCapUnbound(t), report.TaskCap, "the task cap binds every user but root")
 }
 
+// The check run's spec asks for toolNice, the level of every run that is
+// no lookup's and the one the log line quotes when it could not be set
+// (logSandbox; HC2-6), and is otherwise a run's spec with no font and no
+// tool (R2-5; the scoped reviewer's s_check_run_asks_19).
+func TestSelfCheckSpec_AsksForARunsNiceLevel(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	allowUnsandboxedWhereNeeded(t)
+	dir := inputDir(t)
+	want, err := newSandboxSpec(dir, "", "", cpuTimeLimit(context.Background()), toolNice, toolMemoryLimit)
+	require.NoError(t, err)
+
+	spec, err := selfCheckSpec(context.Background(), dir)
+
+	require.NoError(t, err)
+	assert.Equal(t, toolNice, spec.Nice, "the level the log line quotes, not a lookup's")
+	assert.NotEqual(t, lookupNice, spec.Nice)
+	assert.Equal(t, want, spec)
+}
+
+// What the level asked is for: the report's Nice says whether a run's
+// level, toolNice, can be set here. It is read where it cannot be. The
+// helper starts at the level of the thread that started it, so a check
+// run from a thread above toolNice, in a process that may not lower a
+// level (no CAP_SYS_NICE, RLIMIT_NICE 0), cannot be given toolNice, as no
+// run started there could be, and the report must say so. A check that
+// asked for lookupNice, the highest level, which any process may be
+// given, would report it set (by the scoped reviewer's reading, no test
+// could tell the two while the test process is at nice 0). From a thread
+// at exactly toolNice the level is set, though a run is then no lower
+// than its bot (README).
+func TestSandboxSelfCheck_ReportsWhetherARunsNiceLevelCanBeSet(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	allowUnsandboxedWhereNeeded(t)
+	in := t.TempDir()
+	inside := writeFake(t, in, "media", "inside")
+	type result struct {
+		report sandboxReport
+		err    error
+		skip   string
+	}
+	checkFrom := func(t *testing.T, nice int) result {
+		t.Helper()
+		done := make(chan result, 1)
+		go func() {
+			// The thread's level is raised for good, so the thread is never
+			// handed back: locked, it ends with this goroutine.
+			runtime.LockOSThread()
+			if err := unix.Setpriority(unix.PRIO_PROCESS, 0, nice); err != nil {
+				done <- result{skip: fmt.Sprintf("this thread's level cannot be set to %d: %v", nice, err)}
+				return
+			}
+			if unix.Setpriority(unix.PRIO_PROCESS, 0, nice-1) == nil {
+				done <- result{skip: "this process may lower a nice level"}
+				return
+			}
+			report, err := sandboxSelfCheck(context.Background(), in, inside)
+			done <- result{report: report, err: err}
+		}()
+		return await(t, done, "the check run")
+	}
+	for _, c := range []struct {
+		name string
+		nice int
+		want bool
+	}{
+		{"a bot between the two levels", toolNice + 5, false},
+		{"a bot at a lookup's level", lookupNice, false},
+		{"a bot at exactly a run's level", toolNice, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := checkFrom(t, c.nice)
+			if got.skip != "" {
+				t.Skip(got.skip)
+			}
+			require.NoError(t, got.err, "%q", toolStderr(got.err))
+			assert.Equal(t, c.want, got.report.Nice, "whether toolNice (%d) could be set from nice %d", toolNice, c.nice)
+			assert.True(t, got.report.OOMScoreAdj, "the rest of the report is as ever")
+		})
+	}
+}
+
 // On Linux, newToolCmd runs the tool through the helper: the bot's own binary
 // with the spec, then the tool. The child keeps Pdeathsig, leads its own
 // process group, and a timeout kills that group.
