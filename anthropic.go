@@ -176,26 +176,42 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 				b.config.ID, k, len(history))
 			return "", errHistoryNotUserLast
 		}
-		// The frames of an earlier step's lookups whose video died since
-		// come out before the request (HC2-5); the newest step's were
-		// checked as it ended (runClientTools). By the rule for thinking
-		// blocks (lastThinking), one after resumed's last thinking block
-		// comes out in place. One at or before it cannot (the edit would
-		// void the blocks after it), so the call restarts from history
-		// without resumed (R2-1), as a self-heal ahead of a thinking block
-		// does (HC2-12, below): its lookups stay spent and its tool steps
-		// counted, and those no accepted request carried leave its record
-		// (forget). A restart sends no request of its own, the one about to
-		// go carrying history alone, and the restarted call holds no frame,
-		// while a dead video's later lookups are refused before their
-		// render: a call restarts so at most once per successful lookup,
-		// and sends no more requests than one that never restarts. What
-		// stays: a video that dies after this check (or, for the newest
-		// step's, after runClientTools') and before the request is sent,
-		// or while the SDK retries a request it already built (its default
-		// retries, which the bot's client keeps: NewBot's
-		// anthropic.NewClient), reaches the model in that request; nothing
-		// of a frame is stored.
+		// The frames of every step's lookups whose video died since come
+		// out before each request (HC2-5): toolResultBlocks hands every step
+		// to dropDeadFrames, the newest included, whose lookups
+		// runClientTools checked as it ended too (checked twice, taken out
+		// and logged once). By the rule for thinking blocks (lastThinking),
+		// one after resumed's last thinking block comes out in place. One at
+		// or before it cannot (the edit would void the blocks after it), so
+		// the call restarts from history without resumed (R2-1), as a
+		// self-heal ahead of a thinking block does (HC2-12, below). All of
+		// resumed goes, not only its lookups' results: its server tools'
+		// blocks (web search, web fetch, code execution) and its MCP calls
+		// and their results go too, and the restarted call may run them
+		// again (a search billed again, an MCP tool with side effects run
+		// again). Its lookups stay spent (it may have none left for a video
+		// still there) and its tool steps counted, and those no accepted
+		// request carried leave its record (forget). A restart sends no
+		// request of its own, the one about to go carrying history alone,
+		// and the restarted call holds no frame, while a dead video's later
+		// lookups are refused before their render: a call restarts so at
+		// most once per successful lookup, and sends no more requests than
+		// one that never restarts. A video can die mid-call through its own
+		// chat (its message deleted or cleared), its expiry, or a video
+		// saved in any other chat of the bot: the store's cap is per bot,
+		// the oldest video evicted first (evictForLocked). What stays, for
+		// every step alike: a video that dies after this check and before
+		// the request is sent, or while the SDK resends a request it
+		// already built, reaches the model in that request. The SDK
+		// (anthropic-sdk-go v2.9.0: requestconfig's Execute and retryDelay)
+		// resends one twice at most (MaxRetries 2, which NewBot's
+		// anthropic.NewClient keeps: anthropicOptions sets none), after a
+		// 408, 409, 429 or 5xx or a lost connection, each time after the
+		// wait the API names (Retry-After-Ms or Retry-After), which it does
+		// not cap (with none, a second at most): that window lasts as long
+		// as the API asks, and only the turn's context, cancelled, cuts it
+		// short (idleTimeout's timer runs only while a body is read).
+		// Nothing of a frame is stored.
 		steps, fixed := toolResultBlocks(resumed)
 		if ref := b.dropDeadFrames(k, budget, sent, fixed, steps...); ref != "" {
 			InfoLogger.Printf("[%s] [video] video %s in chat %v no longer available ahead of a thinking block: the call restarts from its history, %d tool step(s) and %d lookup(s) used kept",
@@ -247,19 +263,23 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 				// The heal edited history, which lies before every thinking
 				// block resumed replays, and the API refuses a request so
 				// changed (lastThinking): the call restarts from the healed
-				// history without resumed (HC2-12). Its lookups stay spent
-				// and its tool steps counted, so it makes no more of either
-				// than a call that never restarted; the lookups no accepted
-				// request carried leave its record, their results left
-				// behind (forget). The assembler goes on: reply text that a
-				// response before the restart committed stays in the reply,
-				// and the restarted call, which no longer sees it, may write
-				// it again. A response commits text ahead of a tool call
-				// with notes off (every text block is answer), and with
-				// notes on too when the text is longer than a note
-				// (maxTextNoteRunes); nothing takes it back, as it may be on
-				// the user's screen or sent already. The same holds for the
-				// restart for a dead frame (R2-1, above).
+				// history without resumed (HC2-12). All of resumed goes, its
+				// server tools' blocks (web search, web fetch, code
+				// execution) and its MCP calls and their results with it,
+				// and the restarted call may run them again. Its lookups
+				// stay spent (it may have none left) and its tool steps
+				// counted, so it makes no more of either than a call that
+				// never restarted; the lookups no accepted request carried
+				// leave its record, their results left behind (forget). The
+				// assembler goes on: reply text that a response before the
+				// restart committed stays in the reply, and the restarted
+				// call, which no longer sees it, may write it again. A
+				// response commits text ahead of a tool call with notes off
+				// (every text block is answer), and with notes on too when
+				// the text is longer than a note (maxTextNoteRunes); nothing
+				// takes it back, as it may be on the user's screen or sent
+				// already. The same holds for the restart for a dead frame
+				// (R2-1, above).
 				ErrorLogger.Printf("[%s] self-heal ahead of a thinking block in chat %v: the call restarts from its healed history, %d tool step(s) and %d lookup(s) used kept",
 					b.config.ID, k, toolSteps, budget.used)
 				budget.forget(sent)
@@ -336,8 +356,11 @@ func resumePaused(params *anthropic.BetaMessageNewParams, resumed []anthropic.Be
 //     user message of resumed before lastThinking), an edit the call needs
 //     restarts it from history without resumed, as HC2-12 began it: a
 //     self-heal's (holdsThinking) and a dead frame's (dropDeadFrames,
-//     R2-1). The call's lookups stay spent and its tool steps counted, and
-//     those no accepted request carried leave its record (forget);
+//     R2-1). All of resumed goes, its server tools' blocks (web search,
+//     web fetch, code execution) and its MCP calls and their results with
+//     it, which the restarted call may run again. The call's lookups stay
+//     spent and its tool steps counted, and those no accepted request
+//     carried leave its record (forget);
 //   - with none, any edit is allowed.
 func lastThinking(resumed []anthropic.BetaMessageParam) int {
 	for i := len(resumed) - 1; i >= 0; i-- {

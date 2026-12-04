@@ -638,12 +638,14 @@ func (b *Bot) runClientTools(ctx context.Context, k convKey, msg anthropic.BetaM
 // metadata line logged; but one among the first fixed is left as it is,
 // and its video's ref returned at once, for the call to restart without
 // resumed (getAnthropicResponse): an edit there would void the thinking
-// blocks after it. "" when none is. A failed check counts as dead, as a
-// lookup's does. sent is how many of the lookups a request the API
-// accepted carried: a lookup at or past it whose frames come out loses its
-// place in the call's record too (unsent). A lookup whose result no step
-// holds (one a restart left behind, or of another step than the steps
-// given) is not checked, and nothing is logged of it.
+// blocks after it. "" when none is. A failed check (a database error,
+// logged) counts as dead, as a lookup's does: one among the first fixed
+// restarts the call too, as a dead video's frame there does. sent is how
+// many of the lookups a request the API accepted carried: a lookup at or
+// past it whose frames come out loses its place in the call's record too
+// (unsent). A lookup whose result no step holds (one a restart left
+// behind, or of another step than the steps given) is not checked, and
+// nothing is logged of it.
 func (b *Bot) dropDeadFrames(k convKey, budget *lookupBudget, sent, fixed int, steps ...[]anthropic.BetaContentBlockParamUnion) (restartFor string) {
 	for i := range budget.seen {
 		s := &budget.seen[i]
