@@ -111,8 +111,8 @@ func overTheCap(tools *lookupTools, over func(sheetSpec) bool) *capRenders {
 // A lookup whose image is over the cap at the first quality is rendered
 // once more, at lookupRetryQuality and otherwise as before: in the same
 // hold of the slot, within the same deadline, with no second probe; its
-// person's share is charged both renders; the model gets the second
-// image, and the log says so.
+// asker's share is charged both renders, and its video's sender's with
+// it (R2-1); the model gets the second image, and the log says so.
 func TestViewFrames_AnImageOverTheCapIsRenderedOnceMoreCoarser(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	freshLookupShares(t)
 	logged := captureInfoLocked(t)
@@ -135,7 +135,8 @@ func TestViewFrames_AnImageOverTheCapIsRenderedOnceMoreCoarser(t *testing.T) { /
 	assert.Equal(t, []bool{true, true}, renders.slotHeld, "both in the lookup's hold of the slot")
 	require.False(t, renders.deadlines[0].IsZero())
 	assert.Equal(t, renders.deadlines[0], renders.deadlines[1], "and within the same deadline")
-	assert.Equal(t, 300.0-6, shareLeft(lookupPerson(alice.ID)), "both renders' time is charged to the share")
+	assert.Equal(t, 300.0-6, shareLeft(lookupPerson(alice.ID)), "both renders' time is charged to the asker's share")
+	assert.Equal(t, 300.0-6, shareLeft(lookupPerson(customer.ID)), "and to the video's sender's")
 	assert.Equal(t, 1, budget.used, "one lookup")
 	assert.Contains(t, logged.String(), "its image was over 512 KiB; rendered once more at a lower quality")
 	assert.Zero(t, len(lookupSlots))
