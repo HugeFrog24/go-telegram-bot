@@ -305,6 +305,7 @@ func TestViewFrames_AVideoWithAKeyframeGapOverTheBoundIsRefusedBeforeTheSlot(t *
 				assert.Less(t, time.Since(start), 2*time.Second, "and at once: a lookup that waited for the slot would wait its deadline out")
 				assert.Zero(t, tools.probes.Load()+tools.renders.Load(), "nothing probed or rendered")
 				assert.Equal(t, lookupShareSize, shareLeft(lookupPerson(alice.ID)), "and no share charged")
+				assert.Zero(t, sharesHeld()+videoSharesHeld(), "the asker's or the videos'")
 				assert.Equal(t, 2, strings.Count(logged.String(), ": keyframe gap ("), "each call's log line names the outcome")
 			} else {
 				assert.Equal(t, int32(2), tools.renders.Load())

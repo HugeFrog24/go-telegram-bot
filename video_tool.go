@@ -533,18 +533,23 @@ func (b *Bot) lookup(ctx context.Context, k convKey, in viewFramesInput, budget 
 // (lookupRun: lookupNice, above every other run's toolNice; HC2-6), so on
 // a busy host they yield the CPU to a video's render.
 //
-// A lookup is charged to two people (lookupShares; R2-1): its asker, the
-// person whose turn asks for it (turnLookupPerson), and its video's
-// sender (videoSender, read here from the video's message's row, before
-// the slot). Before it asks for the slot it refuses a lookup whose
-// asker's share of the slot is used up (errLookupShareUsed), then one
-// whose video's sender's is (errSenderShareUsed); a failed read of the
-// sender fails the lookup there too, so none runs uncharged. As it frees
-// the slot it charges the time it held it, by the process's monotonic
-// clock (lookupShareClock): the probe and the render, never the wait
-// (HC2-7); in full to the asker's bucket and, when the video's sender's
-// is another (shareKey), in full to that one too, so a lookup of one's
-// own video is charged once.
+// A lookup draws on two shares of the slot (R2-1; batch B2b round 3,
+// R3-1): the asker's share (lookupShares) of its asker, the person whose
+// turn asks for it (turnLookupPerson), and, when the video is another
+// bucket's (shareKey), the videos' share (lookupVideoShares) of its
+// video's sender (videoSender, read here from the video's message's row,
+// before the slot). Before it asks for the slot it refuses a lookup
+// whose asker's share is used up (errLookupShareUsed), then one of
+// another bucket's video whose sender's videos' share is
+// (errSenderShareUsed); a failed read of the sender fails the lookup
+// there too, so none runs uncharged. As it frees the slot it charges the
+// time it held it, by the process's monotonic clock (lookupShareClock):
+// the probe and the render, never the wait (HC2-7); in full to the
+// asker's share and, for another bucket's video, in full to its sender's
+// videos' share too. A lookup of one's own video is charged to the
+// asker's share alone: it neither reads nor charges the videos' share,
+// so a person whose videos' share other people's lookups have used up
+// still looks at their own videos.
 //
 // Its runs may write lookupOutputLimit at most (outputLimit), so a render
 // whose image comes out heavier is killed (errToolOutputTooLarge). It is
@@ -570,7 +575,8 @@ func (b *Bot) renderLookup(ctx context.Context, v Video, spec sheetSpec, budget 
 	if err != nil {
 		return nil, nil, err
 	}
-	if !lookupShares.has(sender, lookupShareClock()) {
+	others := shareKey(sender) != shareKey(asker) // another bucket's video, not the asker's own
+	if others && !lookupVideoShares.has(sender, lookupShareClock()) {
 		return nil, nil, errSenderShareUsed
 	}
 	ctx, cancel := context.WithTimeout(lookupRun(ctx), lookupDeadline)
@@ -584,8 +590,8 @@ func (b *Bot) renderLookup(ctx context.Context, v Video, spec sheetSpec, budget 
 	defer func() {
 		now := lookupShareClock()
 		lookupShares.charge(asker, now-granted, now)
-		if shareKey(sender) != shareKey(asker) {
-			lookupShares.charge(sender, now-granted, now)
+		if others {
+			lookupVideoShares.charge(sender, now-granted, now)
 		}
 		<-lookupSlots
 	}()

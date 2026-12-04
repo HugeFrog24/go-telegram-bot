@@ -1,12 +1,14 @@
 package main
 
-// H-C2 batch B2b, HC2-7: a person's share of the one lookup slot
-// (lookupShares): 300 slot-seconds, refilling at 300 an hour; charged the
-// time a lookup held the slot, never its wait, to its asker and to its
-// video's sender (batch B2b round 2, R2-1); refused before the slot
-// once it is used up, with a text that names no person, the call's tools
-// left on (batch B2b round 2, R2-2); keyed across every bot as a video's
-// place in line is.
+// H-C2 batch B2b, HC2-7: a person's shares of the one lookup slot: 300
+// slot-seconds each, refilling at 300 an hour; a lookup is charged the
+// time it held the slot, never its wait, to its asker's share
+// (lookupShares) and, when the video is another bucket's, to the videos'
+// share of its video's sender (lookupVideoShares; batch B2b round 2,
+// R2-1, and round 3, R3-1); refused before the slot once either is used
+// up, with a text that names no person, the call's tools left on (batch
+// B2b round 2, R2-2); keyed across every bot as a video's place in line
+// is.
 
 import (
 	"context"
@@ -33,42 +35,58 @@ var processShareClock = lookupShareClock
 
 func init() { lookupShareClock = shareClock.Monotonic }
 
-// freshLookupShares gives the test every person's share full, and leaves
-// them so.
+// freshLookupShares gives the test every person's two shares full, the
+// asker's and the videos', and leaves them so.
 func freshLookupShares(t *testing.T) {
 	t.Helper()
 	reset := func() {
-		lookupShares.mu.Lock()
-		defer lookupShares.mu.Unlock()
-		clear(lookupShares.of)
+		for _, l := range []*lookupShareLedger{lookupShares, lookupVideoShares} {
+			l.mu.Lock()
+			clear(l.of)
+			l.mu.Unlock()
+		}
 	}
 	reset()
 	t.Cleanup(reset)
 }
 
-// useUpShare leaves the person with id 0, whose share the lookups of a
-// turn with no sender on record are charged to (inTurnReadingAll's), none
-// of it, for a test that began with freshLookupShares.
+// useUpShare leaves the person with id 0, whose asker's share the lookups
+// of a turn with no sender on record are charged to (inTurnReadingAll's),
+// none of it, for a test that began with freshLookupShares.
 func useUpShare(*testing.T, *Bot, Video) {
 	lookupShares.charge(lookupPerson(0), lookupShareSize*time.Second, lookupShareClock())
 }
 
 // useUpSendersShare leaves the customer, whose message a stand-in video's
-// is (lookupVideo), none of their share: the video's sender's.
+// is (lookupVideo), none of their videos' share: the video's sender's.
 func useUpSendersShare(*testing.T, *Bot, Video) {
-	lookupShares.charge(lookupPerson(customer.ID), lookupShareSize*time.Second, lookupShareClock())
+	lookupVideoShares.charge(lookupPerson(customer.ID), lookupShareSize*time.Second, lookupShareClock())
 }
 
-// shareLeft is person's balance now, in slot-seconds.
+// shareLeft is person's asker's share now, in slot-seconds.
 func shareLeft(person videoPerson) float64 {
 	return lookupShares.left(person, lookupShareClock())
 }
 
-// sharesHeld is how many shares the ledger holds: those not full.
+// videoShareLeft is person's videos' share now, in slot-seconds.
+func videoShareLeft(person videoPerson) float64 {
+	return lookupVideoShares.left(person, lookupShareClock())
+}
+
+// sharesHeld is how many askers' shares their ledger holds: those not
+// full.
 func sharesHeld() int {
 	lookupShares.mu.Lock()
 	defer lookupShares.mu.Unlock()
 	return len(lookupShares.of)
+}
+
+// videoSharesHeld is how many videos' shares their ledger holds: those
+// not full.
+func videoSharesHeld() int {
+	lookupVideoShares.mu.Lock()
+	defer lookupVideoShares.mu.Unlock()
+	return len(lookupVideoShares.of)
 }
 
 // inTurnOf is ctx as the context of a turn that answers the sender with id
@@ -106,6 +124,23 @@ func lookAt(t *testing.T, b *Bot, k convKey, id int64, ref string) (string, *loo
 }
 
 const lookedAt = "frame at 0:01.0, lookups left: 5"
+
+// lookUntilRefused looks at v1 of conversation k as a turn of the sender
+// with id, through b, until a lookup is refused, 40 times at most. It
+// returns how many ran and the refusal's text; no refusal here turns the
+// tools off.
+func lookUntilRefused(t *testing.T, b *Bot, k convKey, id int64) (ran int, refusal string) {
+	t.Helper()
+	for range 40 {
+		text, budget := lookAs(t, b, k, id)
+		if text != lookedAt {
+			require.False(t, budget.refused, "a share refusal leaves the tools on")
+			return ran, text
+		}
+		ran++
+	}
+	return ran, ""
+}
 
 // The ruling's numbers, and the ledger's arithmetic on a clock of its own:
 // a full share for a person never charged; a charge of what a lookup held;
@@ -207,7 +242,8 @@ func TestTurnLookupPerson(t *testing.T) {
 
 // Two people and two bots of the process, one clock, each person looking
 // at a video of their own (v1 Alice's, v2 Bob's), so each lookup is
-// charged once (R2-1). Alice's lookups through the first bot each hold the
+// charged once, to its asker's share, and no videos' share is touched
+// (R2-1, R3-1). Alice's lookups through the first bot each hold the
 // slot 150 s: the third starts with a little left and takes her balance
 // below 0. Her next is refused, at once, before the slot (which the test
 // holds, so a lookup that asked for it would wait), with the fixed text;
@@ -273,15 +309,18 @@ func TestViewFrames_APersonsShareOfTheLookupSlot(t *testing.T) { //NOSONAR go:S1
 	assert.Equal(t, lookupShareSize, shareLeft(a), "full again")
 	assert.Equal(t, lookupShareSize, shareLeft(lookupPerson(ben)))
 	assert.Zero(t, sharesHeld(), "and off the ledger")
+	assert.Zero(t, videoSharesHeld(), "their own videos: no videos' share was charged")
 	requireJobsFree(t, first)
 }
 
-// Every sender chat's lookups are charged to the one share they all have:
-// one channel's turn, into its own post, uses it up, and another
-// channel's, and a group's anonymous admins', are refused, while a person
-// is served for a video of her own; and with the bucket used up, a lookup
-// of a video posted as a channel is refused for a person too (R2-1: the
-// video's sender's share).
+// Every sender chat's lookups are charged to the one asker's share they
+// all have: one channel's turn, into its own post, uses it up, and
+// another channel's, and a group's anonymous admins', are refused. A
+// person is served all the while, for the channel's video as for a video
+// of her own: the sender chats' asker's share is drawn on by their own
+// turns alone, and a person's lookup of a video posted as a channel draws
+// on their one videos' share, which is another (R3-1; round 2 had one
+// bucket for both, and refused her the channel's video).
 func TestViewFrames_SenderChatsShareOneShare(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	freshLookupShares(t)
 	_ = captureInfoLocked(t)
@@ -295,25 +334,30 @@ func TestViewFrames_SenderChatsShareOneShare(t *testing.T) { //NOSONAR go:S100 -
 	text, _ := lookAs(t, b, k, channelA.ID)
 	assert.Equal(t, lookedAt, text)
 	assert.Equal(t, 0.0, shareLeft(videoPerson{senderChat: true}))
+	assert.Zero(t, videoSharesHeld(), "its own bucket's video: no videos' share charged")
 	for name, id := range map[string]int64{"the same channel": channelA.ID, "another channel": channelB.ID, "the group's anonymous admins": groupChatID} {
 		text, _ = lookAs(t, b, k, id)
 		assert.Equal(t, lookupShareUsed, text, name)
 	}
+	holdsSlot(tools, 30*time.Second)
 	text, _ = lookAs(t, b, k, alice.ID)
-	assert.Equal(t, "video v1 could not be looked at just now", text, "a channel's video, whoever asks: its sender's share is the sender chats'")
+	assert.Equal(t, lookedAt, text, "a channel's video, asked for by a person: the sender chats' videos' share is another than their asker's")
+	assert.Equal(t, 270.0, videoShareLeft(videoPerson{senderChat: true}), "charged to the sender chats' videos' share")
+	assert.InDelta(t, 2.5, shareLeft(videoPerson{senderChat: true}), 1e-9, "their asker's share only refilled")
 	text, _ = lookAt(t, b, k, alice.ID, "v2")
 	assert.Equal(t, lookedAt, text, "a person's share is their own")
-	assert.Equal(t, int32(2), tools.renders.Load())
+	assert.Equal(t, int32(3), tools.renders.Load())
 }
 
 // The wait for the slot is not charged: Alice's lookup holds the slot for
-// a minute while Bob's waits for it; Bob's then renders in no time. Alice
-// is charged her minute, and so is the video's sender (the customer;
-// R2-1); Bob nothing, and the sender nothing for Bob's wait. The shares'
-// clock tells the test each time it is read, so the minute passes only
-// once Bob's lookup has read both shares, the step before its wait: a
-// lookup reads the clock three times before its render (its asker's
-// share, its video's sender's, then the slot's grant).
+// a minute while Bob's waits for it; Bob's then renders in no time. Alice's
+// asker's share is charged her minute, and so is the videos' share of the
+// video's sender (the customer; R2-1, R3-1); Bob's nothing, and the
+// sender's nothing for Bob's wait. The shares' clock tells the test each
+// time it is read, so the minute passes only once Bob's lookup has read
+// both shares, the step before its wait: a lookup of another person's
+// video reads the clock three times before its render (its asker's
+// share, its video's sender's videos' share, then the slot's grant).
 func TestViewFrames_TheWaitForTheSlotIsNotCharged(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	freshLookupShares(t)
 	_ = captureInfoLocked(t)
@@ -348,11 +392,11 @@ func TestViewFrames_TheWaitForTheSlotIsNotCharged(t *testing.T) { //NOSONAR go:S
 	hers := look(alice.ID)
 	await(t, entered, "Alice's render")
 	await(t, reads, "the reading of Alice's share")
-	await(t, reads, "the reading of the video's sender's share")
+	await(t, reads, "the reading of the video's sender's videos' share")
 	await(t, reads, "the reading at her slot's grant")
 	his := look(mallory.ID)
 	await(t, reads, "the reading of Bob's share")
-	await(t, reads, "the reading of the video's sender's share, before his wait")
+	await(t, reads, "the reading of the video's sender's videos' share, before his wait")
 	require.Equal(t, int32(1), tools.renders.Load())
 	shareClock.Advance(time.Minute)
 	close(gate)
@@ -361,8 +405,9 @@ func TestViewFrames_TheWaitForTheSlotIsNotCharged(t *testing.T) { //NOSONAR go:S
 	assert.Equal(t, lookedAt, await(t, his, "Bob's lookup"))
 	assert.Equal(t, 240.0, shareLeft(lookupPerson(alice.ID)), "the hold is charged")
 	assert.Equal(t, lookupShareSize, shareLeft(lookupPerson(mallory.ID)), "the wait is not")
-	assert.Equal(t, 240.0, shareLeft(lookupPerson(customer.ID)), "the video's sender: Alice's hold, nothing for Bob's wait")
-	assert.Equal(t, 2, sharesHeld())
+	assert.Equal(t, 240.0, videoShareLeft(lookupPerson(customer.ID)), "the video's sender's videos' share: Alice's hold, nothing for Bob's wait")
+	assert.Equal(t, 1, sharesHeld(), "Alice's asker's share alone")
+	assert.Equal(t, 1, videoSharesHeld(), "the sender's videos' share alone")
 	requireJobsFree(t, b)
 }
 
@@ -391,16 +436,18 @@ func TestViewFrames_AFailedLookupIsChargedItsHold(t *testing.T) { //NOSONAR go:S
 
 	assert.Equal(t, "video v1 could not be looked at just now", text)
 	assert.Equal(t, 300.0-18, shareLeft(lookupPerson(alice.ID)), "the probe's 6 s and the render's 12")
-	assert.Equal(t, 300.0-18, shareLeft(lookupPerson(customer.ID)), "and the video's sender's, the same")
+	assert.Equal(t, 300.0-18, videoShareLeft(lookupPerson(customer.ID)), "and the video's sender's videos' share, the same")
 }
 
 // Real turns (registerTurnLocked's context): a turn's lookups are charged
-// to the sender of the message it answers, their asker, and to the
-// sender of the video they look into (the customer here; R2-1). A text turn's to its request's
-// sender; a channel's post's to the sender chats' one share, not to
-// Telegram's stand-in user; a media turn's (a sticker's) to its message's
-// sender; and the one turn that answers two people's messages of one quiet
-// window to the newer message's sender. No third share is touched.
+// to the asker's share of the sender of the message it answers, their
+// asker, and to the videos' share of the sender of the video they look
+// into (the customer here; R2-1, R3-1). A text turn's to its request's
+// sender; a channel's post's to the sender chats' one asker's share, not
+// to Telegram's stand-in user; a media turn's (a sticker's) to its
+// message's sender; and the one turn that answers two people's messages of
+// one quiet window to the newer message's sender. No third share is
+// touched, in either ledger.
 func TestHandleUpdate_ATurnsLookupsAreChargedToItsSender(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	one := func(u *models.Update) []*models.Update { return []*models.Update{u} }
 	for name, c := range map[string]struct {
@@ -441,10 +488,9 @@ func TestHandleUpdate_ATurnsLookupsAreChargedToItsSender(t *testing.T) { //NOSON
 			require.Equal(t, int32(1), tools.renders.Load())
 			assert.Equal(t, 264.0, shareLeft(c.person))
 			sender := videoPerson{id: customer.ID}
-			assert.Equal(t, 264.0, shareLeft(sender), "the video's sender's")
-			lookupShares.mu.Lock()
-			defer lookupShares.mu.Unlock()
-			assert.Equal(t, map[videoPerson]lookupShare{c.person: lookupShares.of[c.person], sender: lookupShares.of[sender]}, lookupShares.of, "those two alone")
+			assert.Equal(t, 264.0, videoShareLeft(sender), "the video's sender's videos' share")
+			assert.Equal(t, 1, sharesHeld(), "the asker's share alone in its ledger")
+			assert.Equal(t, 1, videoSharesHeld(), "and the video's sender's alone in the videos'")
 		})
 	}
 }
@@ -570,7 +616,7 @@ func TestGetAnthropicResponse_ARollbackHandsBackNoShare(t *testing.T) { //NOSONA
 	require.Contains(t, logged.String(), "the call rolls back")
 	assert.NotContains(t, string(api.body(t, 2)), "toolu_b_1", "step 2 dropped")
 	assert.Equal(t, 300.0-12+1-12, shareLeft(lookupPerson(0)), "both lookups' holds, the dropped step's too")
-	assert.Equal(t, 300.0-12+1-12, shareLeft(lookupPerson(customer.ID)), "and the videos' sender's, the same")
+	assert.Equal(t, 300.0-12+1-12, videoShareLeft(lookupPerson(customer.ID)), "and the videos' sender's videos' share, the same")
 }
 
 // A stopped resend hands back no share: v1's lookup holds the slot 12 s;
@@ -601,5 +647,5 @@ func TestGetAnthropicResponse_AStoppedResendHandsBackNoShare(t *testing.T) { //N
 	assert.Equal(t, "Seen.", reply)
 	require.Equal(t, 1, strings.Count(logged.String(), "stopped before it went"))
 	assert.Equal(t, 288.0, shareLeft(lookupPerson(0)), "the lookup's hold")
-	assert.Equal(t, 288.0, shareLeft(lookupPerson(customer.ID)), "and the video's sender's, the same")
+	assert.Equal(t, 288.0, videoShareLeft(lookupPerson(customer.ID)), "and the video's sender's videos' share, the same")
 }
