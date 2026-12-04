@@ -36,6 +36,7 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
 	"github.com/anthropics/anthropic-sdk-go/v2/option"
+	"github.com/anthropics/anthropic-sdk-go/v2/packages/param"
 	"github.com/go-telegram/bot/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -660,10 +661,10 @@ func TestRunClientTools_UnknownTool(t *testing.T) { //NOSONAR go:S100 -- undersc
 // The plan's test, with R7-7: a model that never stops calling makes
 // exactly maxToolSteps+2 requests: maxToolSteps round trips, then the calls
 // of the next response answered "no more lookups this turn" with none run,
-// and one last request with tool_choice none; that one still calling ends
-// the call with what it has (here nothing, the usual empty reply). The
-// budget (max_lookups 20) is large enough that the cap, not the budget,
-// turns the tools off.
+// and one last request with tool_choice none, no cache breakpoint on its
+// messages (HC2-8); that one still calling ends the call with what it has
+// (here nothing, the usual empty reply). The budget (max_lookups 20) is
+// large enough that the cap, not the budget, turns the tools off.
 func TestGetAnthropicResponse_ToolStepCap(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	stub := newAnthropicStub(t, lookupCall(frameAt("v1", 1, 1, 1)))
 	b := lookupBot(t, stub)
@@ -682,6 +683,8 @@ func TestGetAnthropicResponse_ToolStepCap(t *testing.T) { //NOSONAR go:S100 -- u
 	last := requestOf(t, stub, maxToolSteps+1)
 	assert.JSONEq(t, `{"type":"none"}`, string(last.ToolChoice), "the last request asks for an answer without tools")
 	assert.Len(t, last.Tools, 1, "the tools stay as they were: only tool_choice changes")
+	assert.Equal(t, 1, cacheBreakpointsIn(t, stub.body(t, maxToolSteps), "messages"), "the request before it: the newest result's")
+	assert.Zero(t, cacheBreakpointsIn(t, stub.body(t, maxToolSteps+1), "messages"), "none on its messages (HC2-8)")
 	capped := toolResultsOf(t, stub, maxToolSteps+1)
 	require.Len(t, capped, 1)
 	assert.True(t, capped[0].IsError)
@@ -1299,6 +1302,18 @@ func cacheBreakpoints(t *testing.T, body []byte) int {
 	return n
 }
 
+// cacheBreakpointsIn is how many cache_control breakpoints field
+// (messages, system or tools) of a request body holds.
+func cacheBreakpointsIn(t *testing.T, body []byte, field string) int {
+	t.Helper()
+	var doc map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(body, &doc))
+	if doc[field] == nil {
+		return 0
+	}
+	return cacheBreakpoints(t, doc[field])
+}
+
 // Preserved thinking: the round trip sends the response that called the
 // tool back as it was, its thinking block (a progress note here) and its
 // signature unchanged, before its tool call; the note is shown once.
@@ -1687,23 +1702,33 @@ func TestViewFrames_ARefusedSheetNeverWaitsForTheSlot(t *testing.T) { //NOSONAR 
 	assert.Zero(t, tools.probes.Load()+tools.renders.Load(), "nothing probed or rendered")
 }
 
-// K (the user's decision of 2026-12-01): once a step leaves the budget
-// used up, the next request has tool_choice none, its tools kept, as the
-// step cap's last one has. With max_lookups 2 and one call a step, request
-// 3 has the tools off; its answer is the reply, and a response that asks
-// for tools all the same ends the call with what it has: no 4th request.
-func TestGetAnthropicResponse_ToolsGoOffOnceTheBudgetIsUsedUp(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+// HC2-8 (the user's "Both", which replaced K, the decision of 2026-12-01):
+// a step that uses the budget up leaves the tools on. With max_lookups 2
+// and one call a step, request 3 keeps tool_choice as it was and the
+// newest result's breakpoint, so it reads the cache: a model that answers
+// then makes no tools-off request at all. One that asks for a lookup more
+// is refused ("lookup budget used up"), and the request after that step,
+// the 4th, has tool_choice none, its tools kept, and no cache breakpoint
+// on its messages, the system prompt's kept; its answer is the reply, and
+// a response that asks for tools all the same ends the call with what it
+// has: no 5th request.
+func TestGetAnthropicResponse_ToolsStayOnTillALookupPastTheBudget(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	refused := fmt.Sprintf(lookupBudgetUsed, 2)
 	for name, c := range map[string]struct {
-		third []string
-		reply string
+		more     [][]string
+		reply    string
+		requests int
 	}{
-		"it answers":     {answer("From what I saw: a cat."), "From what I saw: a cat."},
-		"it calls again": {callsOf("toolu_c", viewFramesToolName, frameAt("v1", 3, 3, 1)), ""},
+		"it answers":                   {[][]string{answer("From what I saw: a cat.")}, "From what I saw: a cat.", 3},
+		"it calls again, then answers": {[][]string{callsOf("toolu_c", viewFramesToolName, frameAt("v1", 3, 3, 1)), answer("From what I saw: a cat.")}, "From what I saw: a cat.", 4},
+		"it calls again twice":         {[][]string{callsOf("toolu_c", viewFramesToolName, frameAt("v1", 3, 3, 1)), callsOf("toolu_d", viewFramesToolName, frameAt("v1", 4, 4, 1))}, "", 4},
 	} {
 		t.Run(name, func(t *testing.T) {
-			stub := newAnthropicStub(t, callsOf("toolu_a", viewFramesToolName, frameAt("v1", 1, 1, 1)),
-				callsOf("toolu_b", viewFramesToolName, frameAt("v1", 2, 2, 1)), c.third, answer("never asked"))
+			streams := append([][]string{callsOf("toolu_a", viewFramesToolName, frameAt("v1", 1, 1, 1)),
+				callsOf("toolu_b", viewFramesToolName, frameAt("v1", 2, 2, 1))}, c.more...)
+			stub := newAnthropicStub(t, append(streams, answer("never asked"))...)
 			b := lookupBot(t, stub)
+			b.config.SystemPrompts = map[string]string{"custom_instructions": "be helpful"}
 			b.video.MaxLookups = 2
 			_ = captureErrors(t)
 			tools := standInLookupTools(t)
@@ -1717,25 +1742,122 @@ func TestGetAnthropicResponse_ToolsGoOffOnceTheBudgetIsUsedUp(t *testing.T) { //
 				require.NoError(t, err)
 			}
 			assert.Equal(t, c.reply, reply)
-			require.Len(t, stub.requestBetas(), 3, "no 4th request")
-			assert.Empty(t, requestOf(t, stub, 0).ToolChoice)
-			assert.Empty(t, requestOf(t, stub, 1).ToolChoice, "a lookup was left")
-			last := requestOf(t, stub, 2)
-			assert.JSONEq(t, `{"type":"none"}`, string(last.ToolChoice), "the budget used up: tools off")
+			require.Len(t, stub.requestBetas(), c.requests, "no request more")
+			for i := range 3 {
+				assert.Empty(t, requestOf(t, stub, i).ToolChoice, "request %d: the tools on", i)
+			}
+			usedUp := toolResultsOf(t, stub, 2)
+			require.Len(t, usedUp, 1)
+			assert.Equal(t, "frame at 0:02.0, lookups left: 0", usedUp[0].text(), "the budget used up, the tools on all the same")
+			assert.Equal(t, 1, cacheBreakpointsIn(t, stub.body(t, 2), "messages"), "it reads the cache: the newest result's breakpoint")
+			assert.Equal(t, int32(2), tools.renders.Load(), "no lookup past the budget run")
+			if c.requests == 3 {
+				return
+			}
+			last := requestOf(t, stub, 3)
+			assert.JSONEq(t, `{"type":"none"}`, string(last.ToolChoice), "a lookup refused: tools off")
 			assert.Equal(t, requestOf(t, stub, 0).Tools, last.Tools, "the tools kept")
-			results := toolResultsOf(t, stub, 2)
+			results := toolResultsOf(t, stub, 3)
 			require.Len(t, results, 1)
-			assert.Equal(t, "frame at 0:02.0, lookups left: 0", results[0].text())
-			assert.Equal(t, int32(2), tools.renders.Load())
+			assert.True(t, results[0].IsError)
+			assert.Equal(t, refused, results[0].text())
+			assert.Zero(t, cacheBreakpointsIn(t, stub.body(t, 3), "messages"), "no breakpoint on its messages")
+			assert.Equal(t, 1, cacheBreakpointsIn(t, stub.body(t, 3), "system"), "the system prompt's kept")
+			checkToolExchange(t, stub.body(t, 3))
 		})
 	}
 }
 
+// HC2-8: a tools-off request in a call whose responses thought replays
+// their thinking blocks as they were. With max_lookups 1, step 2's lookup
+// is refused and request 3 has the tools off: its messages, cache_control
+// aside, are request 2's and step 2's exchange after them; none holds a
+// breakpoint, and the thinking check (the stand-in's) takes it, both
+// thinking blocks in it. The caller's history keeps its breakpoint.
+func TestGetAnthropicResponse_AToolsOffRequestDropsItsMessagesBreakpointsAlone(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	api := &thinkingAPI{streams: [][]string{
+		thinkingStep("look at v1", "toolu_a_1", frameAt("v1", 1, 1, 1)),
+		thinkingStep("again, at 2 s", "toolu_b_1", frameAt("v1", 2, 2, 1)),
+		answer("Seen."),
+	}}
+	b := lookupBot(t, nil)
+	b.anthropicClient = api.client(t)
+	b.config.SystemPrompts = map[string]string{"custom_instructions": "be helpful"}
+	b.video.MaxLookups = 1
+	_ = captureErrors(t)
+	tools := standInLookupTools(t)
+	standInVideo(t, b, chatKey(42), 10)
+	history := []anthropic.BetaMessageParam{anthropic.NewBetaUserMessage(anthropic.NewBetaTextBlock("look"))}
+	markTrailingCacheBreakpoint(history)
+	ctx, cancel := context.WithTimeout(inTurnReadingAll(t.Context(), t, b), 60*time.Second)
+	defer cancel()
+
+	reply, err := b.getAnthropicResponse(ctx, chatKey(42), history, false, "alice", "Alice", "", false, "en", 0, replySinks{})
+
+	require.NoError(t, err)
+	assert.Equal(t, "Seen.", reply)
+	require.Equal(t, 3, api.count())
+	assert.Empty(t, api.refusals(), "the thinking check takes every request")
+	var off requestView
+	require.NoError(t, json.Unmarshal(api.body(t, 2), &off))
+	assert.JSONEq(t, `{"type":"none"}`, string(off.ToolChoice), "step 2's lookup refused: tools off")
+	result, _ := api.result(t, 2, "toolu_b_1")
+	assert.Equal(t, fmt.Sprintf(lookupBudgetUsed, 1), result.text())
+	before, ok := carriedMessages(t, api.body(t, 1))
+	require.True(t, ok)
+	after, ok := carriedMessages(t, api.body(t, 2))
+	require.True(t, ok)
+	require.Len(t, after, len(before)+2, "step 2's response and its results")
+	assert.Equal(t, canonical(t, before), canonical(t, after[:len(before)]), "the messages before, as they were")
+	assert.Equal(t, 2, strings.Count(string(api.body(t, 2)), `"type":"thinking"`), "both thinking blocks replayed")
+	assert.Equal(t, 2, cacheBreakpointsIn(t, api.body(t, 1), "messages"), "request 2: the history's and the newest result's")
+	assert.Zero(t, cacheBreakpointsIn(t, api.body(t, 2), "messages"), "request 3: none on its messages")
+	assert.Equal(t, 1, cacheBreakpointsIn(t, api.body(t, 2), "system"), "the system prompt's kept")
+	assert.False(t, param.IsOmitted(history[0].OfUser.Content[0].OfText.CacheControl), "the caller's history keeps its breakpoint")
+	assert.Equal(t, int32(1), tools.renders.Load())
+}
+
+// HC2-8: withoutBreakpoints takes the breakpoint off each kind of block
+// the bot puts one on (a text, an image, a tool_result), in a user or an
+// assistant message, on a copy: the messages it was given keep theirs,
+// and every other field of a block is kept.
+func TestWithoutBreakpoints_TakesEveryBreakpointOffACopy(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	cached := anthropic.NewBetaCacheControlEphemeralParam()
+	text := anthropic.NewBetaTextBlock("look")
+	text.OfText.CacheControl = cached
+	image := anthropic.NewBetaImageBlock(anthropic.BetaFileImageSourceParam{FileID: "file_1"})
+	image.OfImage.CacheControl = cached
+	result := anthropic.BetaContentBlockParamUnion{OfToolResult: &anthropic.BetaToolResultBlockParam{ToolUseID: "toolu_1",
+		IsError: anthropic.Bool(true), CacheControl: cached}}
+	said := anthropic.NewBetaTextBlock("I looked.")
+	said.OfText.CacheControl = cached
+	plain := anthropic.NewBetaTextBlock("and?")
+	messages := []anthropic.BetaMessageParam{anthropic.NewBetaUserMessage(text, image),
+		{OfAssistant: &anthropic.BetaAssistantMessageParam{Content: []anthropic.BetaContentBlockParamUnion{said}}},
+		anthropic.NewBetaUserMessage(result, plain)}
+	before, err := json.Marshal(messages)
+	require.NoError(t, err)
+
+	out := withoutBreakpoints(messages)
+
+	raw, err := json.Marshal(out)
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "cache_control")
+	after, err := json.Marshal(messages)
+	require.NoError(t, err)
+	assert.Equal(t, string(before), string(after), "the messages it was given keep their breakpoints")
+	assert.Equal(t, 4, strings.Count(string(after), "cache_control"))
+	assert.Equal(t, canonical(t, uncached(t, before)), canonical(t, uncached(t, raw)), "every other field kept")
+	assert.Same(t, plain.OfText, out[2].OfUser.Content[1].OfText, "a block with no breakpoint is not copied")
+}
+
 // sr1K (scoped r1 F1): a pause_turn after the tools went off keeps them
-// off. With max_lookups 1, request 2 has tool_choice none; its response
-// pauses (a server tool's turn), and the continuation, request 3, has
-// tool_choice none too: its answer is the reply, and a response that asks
-// for tools all the same ends the call: no 4th request.
+// off. With max_lookups 1 and two calls in step 1, the second refused
+// (HC2-8: only a refusal turns them off), request 2 has tool_choice none;
+// its response pauses (a server tool's turn), and the continuation,
+// request 3, has tool_choice none too, and no cache breakpoint on its
+// messages either: its answer is the reply, and a response that asks for
+// tools all the same ends the call: no 4th request.
 func TestGetAnthropicResponse_APauseAfterToolsOffKeepsThemOff(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	for name, c := range map[string]struct {
 		third []string
@@ -1746,7 +1868,7 @@ func TestGetAnthropicResponse_APauseAfterToolsOffKeepsThemOff(t *testing.T) { //
 	} {
 		t.Run(name, func(t *testing.T) {
 			paused := evStream(evServerToolBlock(0), evMessageEnd("pause_turn"))
-			stub := newAnthropicStub(t, callsOf("toolu_a", viewFramesToolName, frameAt("v1", 1, 1, 1)), paused, c.third, answer("never asked"))
+			stub := newAnthropicStub(t, callsOf("toolu_a", viewFramesToolName, frameAt("v1", 1, 1, 1), frameAt("v1", 2, 2, 1)), paused, c.third, answer("never asked"))
 			b := lookupBot(t, stub)
 			b.video.MaxLookups = 1
 			_ = captureErrors(t)
@@ -1763,10 +1885,13 @@ func TestGetAnthropicResponse_APauseAfterToolsOffKeepsThemOff(t *testing.T) { //
 			assert.Equal(t, c.reply, reply)
 			require.Len(t, stub.requestBetas(), 3, "no 4th request")
 			assert.Empty(t, requestOf(t, stub, 0).ToolChoice)
-			assert.JSONEq(t, `{"type":"none"}`, string(requestOf(t, stub, 1).ToolChoice), "the budget used up: tools off")
+			assert.JSONEq(t, `{"type":"none"}`, string(requestOf(t, stub, 1).ToolChoice), "a lookup refused: tools off")
 			last := requestOf(t, stub, 2)
 			assert.JSONEq(t, `{"type":"none"}`, string(last.ToolChoice), "the pause's continuation: tools still off")
 			assert.Equal(t, requestOf(t, stub, 0).Tools, last.Tools, "the tools kept")
+			for i := 1; i <= 2; i++ {
+				assert.Zero(t, cacheBreakpointsIn(t, stub.body(t, i), "messages"), "request %d: none on its messages", i+1)
+			}
 			assert.Equal(t, int32(1), tools.renders.Load())
 		})
 	}

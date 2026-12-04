@@ -77,8 +77,9 @@ func TestGetAnthropicResponse_ASelfHealAheadOfAThinkingBlockRestartsTheCall(t *t
 
 // HC2-12: the restart keeps the call's lookup budget spent. With
 // max_lookups 2, the lookup before the restart still counts: the one after
-// it leaves none ("lookups left: 0"), and the next request has the tools
-// off. The record names the second alone, the one a request carried.
+// it leaves none ("lookups left: 0"); the next request keeps the tools on,
+// since no lookup was refused (HC2-8). The record names the second alone,
+// the one a request carried.
 func TestGetAnthropicResponse_ARestartKeepsTheLookupBudgetSpent(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	api := &thinkingAPI{dead: map[int]string{1: "file_dead"}, streams: [][]string{
 		thinkingStep("look at v1", "toolu_a_1", frameAt("v1", 1, 1, 1)),
@@ -105,7 +106,7 @@ func TestGetAnthropicResponse_ARestartKeepsTheLookupBudgetSpent(t *testing.T) { 
 	assert.Equal(t, "frame at 0:02.0, lookups left: 0", result.text(), "the lookup before the restart still counts")
 	var last requestView
 	require.NoError(t, json.Unmarshal(api.body(t, 3), &last))
-	assert.JSONEq(t, `{"type":"none"}`, string(last.ToolChoice), "the budget used up: tools off")
+	assert.Empty(t, last.ToolChoice, "the budget used up, no lookup refused: tools on (HC2-8)")
 	assert.Equal(t, int32(2), tools.renders.Load())
 	assert.Equal(t, "v1 0:02.0 (1 frame)", record)
 }

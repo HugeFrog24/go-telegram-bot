@@ -257,6 +257,16 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 			budget.forget(sent)
 		}
 		params.Messages = append(slices.Clip(history), resumed...)
+		if params.ToolChoice.OfNone != nil {
+			// A tools-off request (the step cap's, a refusal's, and the
+			// pause continuations, heals and records retry after either)
+			// carries no cache breakpoint on its messages (HC2-8): its
+			// changed tool_choice voids the cached message blocks, so one
+			// would write them, at the write premium, for no request to
+			// read. On a copy: history, which a self-heal edits in place,
+			// and resumed keep theirs.
+			params.Messages = withoutBreakpoints(params.Messages)
+		}
 		carried := len(budget.seen)
 		held, _ := toolResultBlocks(resumed)
 		InfoLogger.Printf("Sending %d messages to Anthropic", len(params.Messages))
@@ -484,6 +494,55 @@ func rollBackTo(resumed []anthropic.BetaMessageParam, step int) (kept []anthropi
 		}
 	}
 	return withBreakpoint(slices.Clip(resumed[:cut])), later, responses - later
+}
+
+// withoutBreakpoints is a copy of messages with no cache breakpoint on any
+// of their blocks, for a request with the tools off (HC2-8): each message
+// copied, and each text, image or tool_result block that holds a
+// breakpoint (markTrailingCacheBreakpoint, replaceDeadImage,
+// withBreakpoint: the bot puts one on no other kind), its other fields as
+// they are. messages and their blocks stay as they were. The system
+// prompt's breakpoint is not in messages, and stays (the bot puts none on
+// the tools). The API's thinking check does not compare cache_control, so
+// the copy changes nothing ahead of a thinking block.
+func withoutBreakpoints(messages []anthropic.BetaMessageParam) []anthropic.BetaMessageParam {
+	out := slices.Clone(messages)
+	for i, m := range out {
+		switch {
+		case m.OfUser != nil:
+			u := *m.OfUser
+			u.Content = uncachedBlocks(u.Content)
+			out[i].OfUser = &u
+		case m.OfAssistant != nil:
+			a := *m.OfAssistant
+			a.Content = uncachedBlocks(a.Content)
+			out[i].OfAssistant = &a
+		}
+	}
+	return out
+}
+
+// uncachedBlocks is a copy of blocks, each text, image or tool_result block
+// in it that holds a cache breakpoint copied without it.
+func uncachedBlocks(blocks []anthropic.BetaContentBlockParamUnion) []anthropic.BetaContentBlockParamUnion {
+	out := slices.Clone(blocks)
+	for i, c := range out {
+		switch {
+		case c.OfText != nil && !param.IsOmitted(c.OfText.CacheControl):
+			t := *c.OfText
+			t.CacheControl = anthropic.BetaCacheControlEphemeralParam{}
+			out[i].OfText = &t
+		case c.OfImage != nil && !param.IsOmitted(c.OfImage.CacheControl):
+			image := *c.OfImage
+			image.CacheControl = anthropic.BetaCacheControlEphemeralParam{}
+			out[i].OfImage = &image
+		case c.OfToolResult != nil && !param.IsOmitted(c.OfToolResult.CacheControl):
+			r := *c.OfToolResult
+			r.CacheControl = anthropic.BetaCacheControlEphemeralParam{}
+			out[i].OfToolResult = &r
+		}
+	}
+	return out
 }
 
 // selfHealBound is how many times the request of history may be healed

@@ -818,9 +818,9 @@ func TestGetAnthropicResponse_ADeadFrameAfterTheLastThinkingBlockComesOutInPlace
 // before request 2, which carries step 1, v1's frame taken out, and not
 // step 2.
 //   - budget: with max_lookups 3, step 3's lookup is the third ("lookups
-//     left: 0") and the next request has the tools off; the record names
-//     v1 (request 1 carried it) and step 3's lookup (request 3), not step
-//     2's, which no request carried.
+//     left: 0"), and the next request keeps the tools on, no lookup
+//     refused (HC2-8); the record names v1 (request 1 carried it) and step
+//     3's lookup (request 3), not step 2's, which no request carried.
 //   - steps: then a model that never stops asking; step 9 is answered "no
 //     more lookups this turn" and the next request, the last, has
 //     tool_choice none: maxToolSteps+2 requests in all, as a call that
@@ -868,7 +868,7 @@ func TestGetAnthropicResponse_ARollbackForADeadFrameKeepsTheBudgetAndTheSteps(t 
 		assert.Equal(t, "frame at 0:02.0, lookups left: 0", result.text(), "the lookups before the rollback still count")
 		var last requestView
 		require.NoError(t, json.Unmarshal(api.body(t, 3), &last))
-		assert.JSONEq(t, `{"type":"none"}`, string(last.ToolChoice), "the budget used up: tools off")
+		assert.Empty(t, last.ToolChoice, "the budget used up, no lookup refused: tools on (HC2-8)")
 		assert.Equal(t, int32(3), tools.renders.Load())
 		assert.Equal(t, "v1 0:01.0 (1 frame); v2 0:02.0 (1 frame)", record, "the lookups accepted requests carried")
 		assert.Contains(t, logged.String(), "video v1 in chat")

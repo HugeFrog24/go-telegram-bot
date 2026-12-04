@@ -177,12 +177,14 @@ func viewFramesDescription(maxFrames int) string {
 // restart of the turn calls the model again, with a budget of its own (Q14,
 // accepted); a call that restarts itself after a self-heal, or rolls back
 // after a dead frame ahead of a thinking block (lastThinking), keeps its
-// own (HC2-12, B1R2-B).
+// own (HC2-12, B1R2-B). refused: a lookup of the call was refused for
+// good (refuse), which turns the call's tools off (clientToolStep).
 type lookupBudget struct {
 	max, used int
 	frames    int // max_frames_per_lookup
 	probes    map[uint]mediaProbe
 	seen      []seenLookup
+	refused   bool
 }
 
 // seenLookup is a successful lookup of the call: its entry in the call's
@@ -217,6 +219,15 @@ func (l *lookupBudget) take() bool {
 	}
 	l.used++
 	return true
+}
+
+// refuse notes a lookup of the call refused for good: one past the budget
+// (lookup, outcomeBudget). The request after the step it was refused in has
+// the call's tools off, and is its last (clientToolStep, HC2-8). This is
+// the one place a refusal turns the tools off: batch B2b's refusal for a
+// person's share of the lookups (HC2-7) calls it too.
+func (l *lookupBudget) refuse() {
+	l.refused = true
 }
 
 // saw notes a successful lookup of the call, of video v, its frames in the
@@ -423,6 +434,7 @@ func (b *Bot) viewFrames(ctx context.Context, k convKey, in viewFramesInput, bud
 // dropDeadFrames (saw).
 func (b *Bot) lookup(ctx context.Context, k convKey, in viewFramesInput, budget *lookupBudget) lookupResult {
 	if !budget.take() {
+		budget.refuse()
 		return lookupResult{text: fmt.Sprintf(lookupBudgetUsed, budget.max), outcome: outcomeBudget}
 	}
 	if bad := in.check(budget.frames); bad != "" {
@@ -802,13 +814,19 @@ func capResults(msg anthropic.BetaMessage) []anthropic.BetaContentBlockParamUnio
 // maxToolSteps they run (runClientTools); at maxToolSteps+1 none runs:
 // each is answered "no more lookups this turn", and the next request, the
 // last, has tool_choice none, so the model answers from what it has. So
-// does the request after a step that leaves the budget used up, whether it
-// ran out in that response or before: the tools stay, but tool_choice is
-// none, so no web search either. A response that still asks for tools
-// after a request with tool_choice none, whichever rule set it, ends the
-// call with what it has. So a model that never stops asking makes
-// maxToolSteps+2 requests at most. A response that stopped for tool use
-// with no client call in it ends the call too.
+// does the request after a step in which a lookup was refused for good
+// (HC2-8, the user's "Both", which replaced K; lookupBudget.refuse): one
+// past the budget. The tools stay, but tool_choice is none, so no web
+// search either. A step that only uses the budget up leaves them on: the
+// next request keeps tool_choice as it was, and so reads the history's
+// cache, and a lookup the model asks for then is refused, which turns them
+// off. A response that still asks for tools after a request with
+// tool_choice none, whichever rule set it, ends the call with what it has,
+// so one request at most follows the step that turned them off (its own
+// pause continuations, self-heals and records retry aside), and a model
+// that never stops asking still makes maxToolSteps+2 requests at most. A
+// response that stopped for tool use with no client call in it ends the
+// call too.
 func (b *Bot) clientToolStep(ctx context.Context, k convKey, msg anthropic.BetaMessage, budget *lookupBudget, step int,
 	params *anthropic.BetaMessageNewParams) ([]anthropic.BetaContentBlockParamUnion, bool) {
 	if params.ToolChoice.OfNone != nil {
@@ -827,7 +845,7 @@ func (b *Bot) clientToolStep(ctx context.Context, k convKey, msg anthropic.BetaM
 		ErrorLogger.Printf("[%s] chat %v: a response stopped for tool use with no client tool call; returning partial answer", b.config.ID, k)
 		return nil, false
 	}
-	if step > maxToolSteps || budget.used >= budget.max {
+	if step > maxToolSteps || budget.refused {
 		params.ToolChoice = anthropic.BetaToolChoiceUnionParam{OfNone: &anthropic.BetaToolChoiceNoneParam{}}
 	}
 	return results, true
