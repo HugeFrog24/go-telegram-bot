@@ -177,8 +177,10 @@ func viewFramesDescription(maxFrames int) string {
 // restart of the turn calls the model again, with a budget of its own (Q14,
 // accepted); a call that restarts itself after a self-heal, or rolls back
 // after a dead frame ahead of a thinking block (lastThinking), keeps its
-// own (HC2-12, B1R2-B). refused: a lookup of the call was refused for
-// good (refuse), which turns the call's tools off (clientToolStep).
+// own (HC2-12, B1R2-B). refused: a client call of the call was refused
+// for good (refuse): a lookup past the budget, or a call of an unknown
+// tool once it is used up; that turns the call's tools off
+// (clientToolStep).
 type lookupBudget struct {
 	max, used int
 	frames    int // max_frames_per_lookup
@@ -221,11 +223,13 @@ func (l *lookupBudget) take() bool {
 	return true
 }
 
-// refuse notes a lookup of the call refused for good: one past the budget
-// (lookup, outcomeBudget). The request after the step it was refused in has
-// the call's tools off, and is its last (clientToolStep, HC2-8). This is
-// the one place a refusal turns the tools off: batch B2b's refusal for a
-// person's share of the lookups (HC2-7) calls it too.
+// refuse notes a client call of the call refused for good: a lookup past
+// the budget (lookup, outcomeBudget), or a call of an unknown tool once the
+// budget is used up (runClientTools, R2-1). The request after the step it
+// was refused in has the call's tools off, and is its last
+// (clientToolStep, HC2-8). These are the only refusals that turn the tools
+// off: batch B2b's refusal for a person's share of the lookups (HC2-7)
+// calls it too.
 func (l *lookupBudget) refuse() {
 	l.refused = true
 }
@@ -611,15 +615,18 @@ func (b *Bot) lookupLive(k convKey, v Video) (bool, error) {
 // blocks), one tool_result each, in their order, against budget, for
 // conversation k: a view_frames call's success holds its text and its
 // image, a failure is is_error with its text alone, and a call of any
-// other tool is is_error "unknown tool <name>", counted against no budget.
-// The calls run one after another; once ctx has ended (a restart, a Stop,
-// a Business stand-down) none runs: each left is is_error, and the loop
-// sends nothing more (getAnthropicResponse). Once the last has run, each
-// of the response's successful lookups is checked again (dropDeadFrames):
-// one whose video died while a later call of it waited or rendered loses
-// its frames, before any request carries them. Its results become the
-// newest user message, after every thinking block, so they are edited in
-// place, thinking or not (lastThinking).
+// other tool is is_error "unknown tool <name>", counted against no budget:
+// one made once the budget is used up is refused for good, as a lookup
+// past it is (refuse), which turns the call's tools off (clientToolStep);
+// one made before leaves them on. The calls run one after another; once
+// ctx has ended (a restart, a Stop, a Business stand-down) none runs:
+// each left is is_error, and the loop sends nothing more
+// (getAnthropicResponse). Once the last has run, each of the response's
+// successful lookups is checked again (dropDeadFrames): one whose video
+// died while a later call of it waited or rendered loses its frames,
+// before any request carries them. Its results become the newest user
+// message, after every thinking block, so they are edited in place,
+// thinking or not (lastThinking).
 func (b *Bot) runClientTools(ctx context.Context, k convKey, msg anthropic.BetaMessage, budget *lookupBudget) []anthropic.BetaContentBlockParamUnion {
 	var results []anthropic.BetaContentBlockParamUnion
 	step := len(budget.seen) // the step's lookups are those from here on
@@ -629,6 +636,9 @@ func (b *Bot) runClientTools(ctx context.Context, k convKey, msg anthropic.BetaM
 		}
 		if block.Name != viewFramesToolName {
 			InfoLogger.Printf("[%s] [video] a call of the unknown tool %q in chat %v", b.config.ID, clipName(block.Name), k)
+			if budget.used >= budget.max {
+				budget.refuse() // a client call past the budget, whatever its name (R2-1)
+			}
 			results = append(results, toolResult(block.ID, fmt.Sprintf(lookupUnknownTool, block.Name), nil, true))
 			continue
 		}
@@ -814,19 +824,20 @@ func capResults(msg anthropic.BetaMessage) []anthropic.BetaContentBlockParamUnio
 // maxToolSteps they run (runClientTools); at maxToolSteps+1 none runs:
 // each is answered "no more lookups this turn", and the next request, the
 // last, has tool_choice none, so the model answers from what it has. So
-// does the request after a step in which a lookup was refused for good
-// (HC2-8, the user's "Both", which replaced K; lookupBudget.refuse): one
-// past the budget. The tools stay, but tool_choice is none, so no web
+// does the request after a step in which a client call was refused for
+// good (HC2-8, the user's "Both", which replaced K; lookupBudget.refuse):
+// a lookup past the budget, or a call of an unknown tool once the budget
+// is used up (R2-1). The tools stay, but tool_choice is none, so no web
 // search either. A step that only uses the budget up leaves them on: the
 // next request keeps tool_choice as it was, and so reads the history's
-// cache, and a lookup the model asks for then is refused, which turns them
-// off. A response that still asks for tools after a request with
-// tool_choice none, whichever rule set it, ends the call with what it has,
-// so one request at most follows the step that turned them off (its own
-// pause continuations, self-heals and records retry aside), and a model
-// that never stops asking still makes maxToolSteps+2 requests at most. A
-// response that stopped for tool use with no client call in it ends the
-// call too.
+// cache, and a lookup or a call of an unknown tool the model asks for then
+// is refused, which turns them off. A response that still asks for tools
+// after a request with tool_choice none, whichever rule set it, ends the
+// call with what it has, so one request at most follows the step that
+// turned them off (its own pause continuations, self-heals and records
+// retry aside), and a model that never stops asking still makes
+// maxToolSteps+2 requests at most. A response that stopped for tool use
+// with no client call in it ends the call too.
 func (b *Bot) clientToolStep(ctx context.Context, k convKey, msg anthropic.BetaMessage, budget *lookupBudget, step int,
 	params *anthropic.BetaMessageNewParams) ([]anthropic.BetaContentBlockParamUnion, bool) {
 	if params.ToolChoice.OfNone != nil {

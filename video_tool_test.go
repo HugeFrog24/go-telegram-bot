@@ -1768,6 +1768,141 @@ func TestGetAnthropicResponse_ToolsStayOnTillALookupPastTheBudget(t *testing.T) 
 	}
 }
 
+// R2-1 (blind hc2b2a #1; its probe P4, adopted): the requests a call makes
+// with the tools on once its budget is used up (max_lookups 1, used by the
+// first step). Paused responses keep them on, five continuations of them,
+// and so does the request after those, whose lookup more is refused and
+// turns them off: the next request, the call's last, answers. A call of a
+// tool the bot does not have, once the budget is used up, is a client call
+// past it, refused for good as that lookup is: the request after it has
+// tool_choice none and no cache breakpoint on its messages, and is the
+// call's last, a response that asks for tools then ending the call with
+// what it has. Before R2-1, every round up to the step cap had the tools
+// on.
+func TestGetAnthropicResponse_ToolsOnRequestsAfterTheBudgetIsUsedUp(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	t.Run("paused responses, then a lookup more", func(t *testing.T) {
+		streams := [][]string{callsOf("toolu_a", viewFramesToolName, frameAt("v1", 1, 1, 1))}
+		for range maxPauseTurnContinuations {
+			streams = append(streams, pausedStep(""))
+		}
+		stub := newAnthropicStub(t, append(streams, callsOf("toolu_z", viewFramesToolName, frameAt("v1", 2, 2, 1)), answer("Seen."), answer("never asked"))...)
+		b := lookupBot(t, stub)
+		b.video.MaxLookups = 1
+		_ = captureErrors(t)
+		tools := standInLookupTools(t)
+		standInVideo(t, b, chatKey(42), 10)
+
+		reply, _, err := askWithHistory(t, b, chatKey(42), "look")
+
+		require.NoError(t, err)
+		assert.Equal(t, "Seen.", reply)
+		last := 2 + maxPauseTurnContinuations
+		require.Len(t, stub.requestBetas(), last+1)
+		for i := 1; i < last; i++ {
+			assert.Empty(t, requestOf(t, stub, i).ToolChoice, "request %d: the tools on", i)
+		}
+		results := toolResultsOf(t, stub, last)
+		require.Len(t, results, 1)
+		assert.Equal(t, fmt.Sprintf(lookupBudgetUsed, 1), results[0].text())
+		assert.JSONEq(t, `{"type":"none"}`, string(requestOf(t, stub, last).ToolChoice), "the lookup more refused: the tools off")
+		assert.Equal(t, int32(1), tools.renders.Load(), "no lookup past the budget ran")
+	})
+	t.Run("a tool the bot does not have", func(t *testing.T) {
+		streams := [][]string{callsOf("toolu_a", viewFramesToolName, frameAt("v1", 1, 1, 1))}
+		for i := range maxToolSteps + 2 {
+			streams = append(streams, callsOf(fmt.Sprintf("toolu_u%d", i), "other_tool", `{}`))
+		}
+		stub := newAnthropicStub(t, streams...)
+		b := lookupBot(t, stub)
+		b.video.MaxLookups = 1
+		_ = captureErrors(t)
+		tools := standInLookupTools(t)
+		standInVideo(t, b, chatKey(42), 10)
+
+		reply, _, err := askWithHistory(t, b, chatKey(42), "look")
+
+		assert.EqualError(t, err, emptyStreamError("tool_use", "", 0, defaultMaxTokens).Error(), "nothing written: the usual empty reply")
+		assert.Empty(t, reply)
+		require.Len(t, stub.requestBetas(), 3, "the request after the unknown tool's step is the last")
+		assert.Empty(t, requestOf(t, stub, 1).ToolChoice, "the budget used up: the tools on")
+		assert.Equal(t, 2, cacheBreakpointsIn(t, stub.body(t, 1), "messages"), "it reads the cache: the history's breakpoint and the newest result's")
+		results := toolResultsOf(t, stub, 2)
+		require.Len(t, results, 1)
+		assert.True(t, results[0].IsError)
+		assert.Equal(t, "unknown tool other_tool", results[0].text(), "the text as it was")
+		last := requestOf(t, stub, 2)
+		assert.JSONEq(t, `{"type":"none"}`, string(last.ToolChoice), "a client call past the budget: the tools off")
+		assert.Equal(t, requestOf(t, stub, 0).Tools, last.Tools, "the tools kept")
+		assert.Zero(t, cacheBreakpointsIn(t, stub.body(t, 2), "messages"), "no breakpoint on its messages")
+		checkToolExchange(t, stub.body(t, 2))
+		assert.Equal(t, int32(1), tools.renders.Load())
+	})
+}
+
+// R2-1: a call of a tool the bot does not have turns the tools off only
+// once the budget is used up, as a lookup past it does; one made before
+// leaves them on, as before batch B2a, and counts against no budget.
+// Within one response, the calls run in order: an unknown tool's call
+// ahead of the lookup that uses the budget up finds a lookup left, one
+// after it finds none. A budget of none (max 0; a bot's config allows 1
+// at least, and a bot with video off, whose budget is 0, offers no client
+// tool) finds none from the first call: the tools go off after it, as
+// they did before batch B2a.
+func TestGetAnthropicResponse_AnUnknownToolTurnsToolsOffOnlyPastTheBudget(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	unknown := [2]string{"other_tool", `{}`}
+	look := func(at float64) [2]string { return [2]string{viewFramesToolName, frameAt("v1", at, at, 1)} }
+	step := func(prefix string, calls ...[2]string) []string {
+		parts := make([][]string, 0, len(calls)+1)
+		for i, c := range calls {
+			parts = append(parts, evToolUseBlock(i, fmt.Sprintf("%s_%d", prefix, i+1), c[0], c[1]))
+		}
+		return evStream(append(parts, evMessageEnd("tool_use"))...)
+	}
+	for name, c := range map[string]struct {
+		max     int
+		steps   [][]string
+		off     []bool // per request after the first: tool_choice none
+		renders int32
+	}{
+		"before any lookup":                  {1, [][]string{step("toolu_a", unknown), step("toolu_b", look(1))}, []bool{false, false}, 1},
+		"between two lookups":                {2, [][]string{step("toolu_a", look(1)), step("toolu_b", unknown), step("toolu_c", look(2))}, []bool{false, false, false}, 2},
+		"ahead of the last lookup, one step": {1, [][]string{step("toolu_a", unknown, look(1))}, []bool{false}, 1},
+		"after the last lookup, one step":    {1, [][]string{step("toolu_a", look(1), unknown)}, []bool{true}, 1},
+		"with a budget of none":              {0, [][]string{step("toolu_a", unknown)}, []bool{true}, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stub := newAnthropicStub(t, append(c.steps, answer("Seen."), answer("never asked"))...)
+			b := lookupBot(t, stub)
+			b.video.MaxLookups = c.max
+			_ = captureErrors(t)
+			tools := standInLookupTools(t)
+			standInVideo(t, b, chatKey(42), 10)
+
+			reply, _, err := askWithHistory(t, b, chatKey(42), "look")
+
+			require.NoError(t, err)
+			assert.Equal(t, "Seen.", reply)
+			require.Len(t, stub.requestBetas(), len(c.steps)+1)
+			for i, off := range c.off {
+				if off {
+					assert.JSONEq(t, `{"type":"none"}`, string(requestOf(t, stub, i+1).ToolChoice), "request %d: the tools off", i+1)
+				} else {
+					assert.Empty(t, requestOf(t, stub, i+1).ToolChoice, "request %d: the tools on", i+1)
+				}
+			}
+			for i := range c.steps {
+				for _, r := range toolResultsOf(t, stub, i+1) {
+					if strings.Contains(r.text(), "other_tool") {
+						assert.True(t, r.IsError)
+						assert.Equal(t, "unknown tool other_tool", r.text())
+					}
+				}
+			}
+			assert.Equal(t, c.renders, tools.renders.Load(), "the unknown tool took no lookup")
+		})
+	}
+}
+
 // HC2-8: a tools-off request in a call whose responses thought replays
 // their thinking blocks as they were. With max_lookups 1, step 2's lookup
 // is refused and request 3 has the tools off: its messages, cache_control
