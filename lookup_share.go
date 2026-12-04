@@ -59,8 +59,13 @@ import (
 // Who pays: the asker always does. Someone whose text makes other
 // people's turns ask for lookups pays nothing: the bot cannot tell whose
 // text moved the model (the blind re-check of round 2, R2-A). What that
-// can cost the askers: their own asker's shares, by at most each video's
-// sender's videos' share for that sender's videos. What it can cost a
+// can cost the askers: their own asker's shares, for other people's
+// videos by at most each video's sender's videos' share for that
+// sender's videos. Lookups that a person's own turns make into that
+// person's own videos have no videos' share over them: text that
+// moves the model there can cost that person their whole asker's
+// share, again as it refills, and each member of a group separately
+// (the blind re-check of round 3, R3-B). What it can cost a
 // video's sender: other people's lookups of their videos, which are
 // refused in every chat and bot for as long as it is kept up, and about
 // one account's share an hour keeps it up (lookups that hold the slot
