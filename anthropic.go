@@ -79,9 +79,10 @@ var errResendStopped = errors.New("a resend stopped before it went: a frame it c
 // which ends the SDK's resends of it. The first attempt is not asked
 // about: the loop's check came just before it. It runs once per attempt
 // of the SDK's: the resends Go's HTTP transport makes by itself within an
-// attempt (over HTTP/2, after a refused stream, a GOAWAY or a connection
-// no longer usable: up to 7, with 63 to 67 s of waits in all) do not pass
-// through it, so a frame whose video dies then still goes
+// attempt (over HTTP/2: up to 7 on a connection that stays, 63 to 67 s of
+// waits in all; after a GOAWAY or an unusable connection, on a new
+// connection, the 7 starting over there, with no limit on how often) do
+// not pass through it, so a frame whose video dies then still goes
 // (getAnthropicResponse).
 func recheckOnResend(died func() bool, cancel context.CancelCauseFunc) option.RequestOption {
 	attempt := 0
@@ -254,12 +255,15 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 		// check and the attempt going out reaches the model in that
 		// attempt. So does one that dies while Go's HTTP transport, below
 		// the SDK's middleware and so unseen by recheckOnResend, sends an
-		// attempt again by itself (Go 1.27.4's HTTP/2 RoundTripOpt: after a
-		// refused stream, a GOAWAY or a connection no longer usable, up to
-		// 7 times, the first at once, then after 1, 2, 4, 8, 16 and 32 s,
+		// attempt again by itself (Go 1.27.4). HTTP/2's RoundTripOpt tries
+		// again on a connection that stays (a refused stream) up to 7
+		// times, the first at once, then after 1, 2, 4, 8, 16 and 32 s,
 		// each with up to 10% more, cut to whole seconds: 63 to 67 s of
-		// waits in all), which only the turn's cancel cuts short. Nothing of
-		// a frame is stored.
+		// waits in all. Once a GOAWAY or an unusable connection leaves it
+		// none to use, net/http's roundTrip sends its next try on a new
+		// connection, where the 7 start over, with no limit on how often.
+		// Only the turn's cancel ends this early. Nothing of a frame is
+		// stored.
 		steps, fixed := toolResultBlocks(resumed)
 		if step, ref := b.dropDeadFrames(k, budget, sent, fixed, steps...); step >= 0 {
 			var later, paused int
