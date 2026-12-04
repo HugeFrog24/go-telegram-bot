@@ -25,6 +25,11 @@ package main
 // line of their own (stickerPlaces) with the same rule, and still take no
 // place in the video line, so a sticker beside its sender's video is
 // watched (video_sticker_line_test.go has the sticker line's own tests).
+//
+// H-C2 batch C1, HC2-16: the scoped review of Task 6 r6's two tests,
+// adopted for the rule as HC2-14 left it: R1
+// (TestVideoPlace_APersonsVideoIsNextWhileOneHumansOtherSenderChatsWait)
+// and R2 (TestVideoPlace_EveryKindOfPostTakesThePlaceOfWhoPostedIt).
 
 import (
 	"context"
@@ -563,30 +568,48 @@ func allClosed(chs []<-chan struct{}) bool {
 	return true
 }
 
-// S, the blind review's P1 shapes (TestBlindT6R5_SenderChatsGiveOneHuman
-// ManyPlaces, its expectation inverted), on a "2-CPU" sizing (one video
-// job), the slot wait's deadline 1 s: one human posting as K sender chats
-// (an anonymous admin of K groups they made; K channels of theirs, each in
-// a topic of one forum) holds one place in all. While the first identity's
-// video renders, the others' wait for the shared place (HC2-14), nothing of
-// them fetched, and are busy once their deadline ran out there; another
-// person's video (the victim's), sent after that, then waits for the first
-// alone, and is watched.
+// senderChatShape is one way one human posts as many sender chats: post is
+// identity i's video id.
+type senderChatShape struct {
+	name string
+	post func(i, id int) *models.Update
+}
+
+// oneHumansSenderChats are the blind review's P1 shapes
+// (TestBlindT6R5_SenderChatsGiveOneHumanManyPlaces) of one human posting as
+// K sender chats: an anonymous admin of K groups they made, each group a
+// sender chat; K channels of theirs, each in a topic of its own of one
+// forum.
+func oneHumansSenderChats() []senderChatShape {
+	forum := models.Chat{ID: -1009700, Type: models.ChatTypeSupergroup, IsForum: true}
+	return []senderChatShape{
+		{"an anonymous admin of K groups", func(i, id int) *models.Update {
+			return anonymousVideoIn(models.Chat{ID: int64(-1009710 - i), Type: models.ChatTypeSupergroup}, id)
+		}},
+		{"K channels in K topics of one forum", func(i, id int) *models.Update {
+			return channelVideoIn(forum, 10+i, &models.Chat{ID: int64(-1009720 - i), Type: models.ChatTypeChannel}, id)
+		}},
+	}
+}
+
+// S, the blind review's P1 shapes (oneHumansSenderChats, their expectation
+// inverted), on a "2-CPU" sizing (one video job), the slot wait's deadline
+// 1 s: one human posting as K sender chats holds one place in all. While
+// the first identity's video renders, the others' wait for the shared place
+// (HC2-14), nothing of them fetched, and are busy once their deadline ran
+// out there; another person's video (the victim's), sent after that, then
+// waits for the first alone, and is watched.
+//
+// What it shows is the one place, and what becomes of the human's other
+// posts. It does not show that the victim is spared them (the scoped review
+// of Task 6 r6, F-1): the victim is sent only once the others' updates
+// ended, so it never stands in a line with them, and is watched whichever
+// way the place is keyed. A victim sent while the others still wait is
+// TestVideoPlace_APersonsVideoIsNextWhileOneHumansOtherSenderChatsWait's.
 func TestVideoPlace_OneHumanAsManySenderChatsHoldsOnePlace(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	const k = 3
-	forum := models.Chat{ID: -1009700, Type: models.ChatTypeSupergroup, IsForum: true}
 	victim := &models.User{ID: 9709, Username: "victim"}
-	for _, shape := range []struct {
-		name string
-		post func(i int) *models.Update
-	}{
-		{"an anonymous admin of K groups", func(i int) *models.Update {
-			return anonymousVideoIn(models.Chat{ID: int64(-1009710 - i), Type: models.ChatTypeSupergroup}, 300+i)
-		}},
-		{"K channels in K topics of one forum", func(i int) *models.Update {
-			return channelVideoIn(forum, 10+i, &models.Chat{ID: int64(-1009720 - i), Type: models.ChatTypeChannel}, 300+i)
-		}},
-	} {
+	for _, shape := range oneHumansSenderChats() {
 		t.Run(shape.name, func(t *testing.T) {
 			hostSizedFor(t, 2)
 			require.Equal(t, 1, cap(videoJobSlots), "2 CPUs: one video job")
@@ -598,7 +621,7 @@ func TestVideoPlace_OneHumanAsManySenderChatsHoldsOnePlace(t *testing.T) { //NOS
 			tools.inRender = holdFirst
 			ups := make([]*models.Update, k)
 			for i := range ups {
-				ups[i] = shape.post(i)
+				ups[i] = shape.post(i, 300+i)
 				files.put(fmt.Sprintf("v%d", 300+i), standInClip)
 			}
 			files.put("v399", standInClip)
@@ -633,6 +656,74 @@ func TestVideoPlace_OneHumanAsManySenderChatsHoldsOnePlace(t *testing.T) { //NOS
 				assert.Zero(t, files.gotten(fmt.Sprintf("v%d", id)), "nothing of it fetched")
 				assert.Contains(t, logged.String(), fmt.Sprintf("video message %d in chat %v not watched: %s%v", r.ID, convIn(u), sharedPlaceWords, time.Second))
 			}
+			requireJobsFree(t, b)
+		})
+	}
+}
+
+// R1 (the scoped review of Task 6 r6, F-1, adopted; HC2-16), for the rule as
+// HC2-14 left it: the same shapes, K identities of one human, on a "2-CPU"
+// sizing (one video job), the slot wait's deadline 2 s, every render held
+// until the test lets it go. The victim, a person, sends a video once the
+// first identity's video holds the video job, while the human's other
+// identities' videos still wait: for the shared place, one place held for
+// all K, and not for the job. So the victim's video, with its own place, is
+// alone in waiting for the job: it is the next one rendered once the first
+// identity's ended, and is watched. With a place for each sender chat
+// (round 5's keying) the K-1 others wait for the job ahead of the victim's,
+// which is then busy at its deadline. What becomes of the others after the
+// victim (each watched in its turn, or busy at its deadline) is not this
+// test's: TestVideoPlace_SenderChatsPostsAreServedInTheOrderTheyCame has
+// their order.
+func TestVideoPlace_APersonsVideoIsNextWhileOneHumansOtherSenderChatsWait(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const k, victims = 4, 599
+	victim := &models.User{ID: 9769, Username: "victim"}
+	for _, shape := range oneHumansSenderChats() {
+		t.Run(shape.name, func(t *testing.T) {
+			hostSizedFor(t, 2)
+			require.Equal(t, 1, cap(videoJobSlots), "2 CPUs: one video job")
+			shortSlotWait(t, 2*time.Second)
+			b, _, _, files := videoTurnBot(t)
+			_ = captureInfo(t)
+			tools := standInVideoTools(t)
+			ids := []int{victims}
+			for i := range k {
+				ids = append(ids, 500+i)
+			}
+			for _, id := range ids {
+				files.put(fmt.Sprintf("v%d", id), standInClip)
+			}
+			renders := holdRenders(t, tools, files, ids...)
+
+			first := shape.post(0, 500)
+			done := []<-chan struct{}{sendIn(context.Background(), b, first)}
+			require.Equal(t, 500, await(t, renders.began, "the first identity's render"))
+			for i := 1; i < k; i++ {
+				done = append(done, sendIn(context.Background(), b, shape.post(i, 500+i)))
+				// Counted so that its wait shows whichever way the place is
+				// keyed: at the shared place, or with a place of its own.
+				require.Eventually(t, func() bool { return heldVideoPlaces()+sharedPlaceWaiters() == 1+i }, 10*time.Second, time.Millisecond,
+					"identity %d's video waits", i)
+			}
+			assert.Equal(t, k-1, sharedPlaceWaiters(), "the human's other identities wait for the shared place")
+			assert.Equal(t, 1, heldVideoPlaces(), "one place in all for the human's %d identities", k)
+
+			victimDone := sendIn(context.Background(), b, videoIn(privateChatOf(victim), victim, victims))
+			require.Eventually(t, func() bool { return placeHeldBy(victim.ID) }, 10*time.Second, time.Millisecond, "the victim's video has its own place")
+			time.Sleep(100 * time.Millisecond) // and waits for the job
+			assert.Equal(t, k-1, sharedPlaceWaiters(), "the others still wait")
+			renders.next(t)
+			assert.Equal(t, victims, await(t, renders.began, "the next render"), "the victim's video is next: none of the human's others stood ahead of it")
+			renders.next(t)
+			await(t, victimDone, "the victim's update")
+			watchedNotBusy(t, b, chatKey(victim.ID), victims)
+
+			renders.rest()
+			for _, d := range done {
+				await(t, d, "an identity's update")
+			}
+			waitAllIdle(t, b)
+			watchedNotBusy(t, b, convIn(first), 500)
 			requireJobsFree(t, b)
 		})
 	}
@@ -680,6 +771,120 @@ func TestVideoPlace_APersonAndASenderChatsPostEachHoldAPlace(t *testing.T) { //N
 		assert.Nil(t, r.MediaNotes, "message %d is not busy", r.TelegramMessageID)
 	}
 	requireJobsFree(t, b)
+}
+
+// R2 (the scoped review of Task 6 r6, F-2, adopted; HC2-16): every kind of
+// post carries whether a sender chat posted it (watchable.SenderChat, which
+// watched sets from the message's sender_chat alone, whatever its kind),
+// and its job takes the place that says. On the sender chats' shared place:
+// a channel's GIF, round video and video file; a channel's and an anonymous
+// admin's video in a forum topic; a linked channel's automatic forward,
+// single and as an album; an anonymous admin's album. On a place of its
+// sender's own: a user's video in a topic of their private chat, a Business
+// customer's, a user's in a group and in a channel's direct-messages topic,
+// and a user's album. Each is posted alone, its first render held: it holds
+// one place, the one named, and is then watched.
+func TestVideoPlace_EveryKindOfPostTakesThePlaceOfWhoPostedIt(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const id = 600 // the post's message; an album's two items are id and id+1
+	user := &models.User{ID: 9781, Username: "u"}
+	group := models.Chat{ID: -1009781, Type: models.ChatTypeSupergroup}
+	forum := models.Chat{ID: -1009782, Type: models.ChatTypeSupergroup, IsForum: true}
+	direct := models.Chat{ID: channelDMChatID, Type: models.ChatTypeSupergroup, IsDirectMessages: true}
+	channel := &models.Chat{ID: -1009783, Type: models.ChatTypeChannel, Title: "c"}
+	file := fmt.Sprintf("v%d", id)
+	video := &models.Video{FileID: file, Duration: 5}
+	one := func(chat models.Chat, from *models.User, m models.Message) []*models.Update {
+		m.ID, m.Chat, m.From = id, chat, from
+		return []*models.Update{{Message: &m}}
+	}
+	album := func(chat models.Chat, from *models.User) []*models.Update {
+		var items []*models.Update
+		for i := range 2 {
+			items = append(items, albumIn(chat, from, id+i, videoMedia(id+i, "", models.Video{Duration: 5})))
+		}
+		return items
+	}
+	each := func(post []*models.Update, as func(*models.Message)) []*models.Update {
+		for _, u := range post {
+			as(u.Message)
+		}
+		return post
+	}
+	asChannelPost := func(m *models.Message) { m.From, m.SenderChat = channelBot, channel }
+	asAnonymous := func(m *models.Message) {
+		m.From, m.SenderChat = anonymousAdmin, &models.Chat{ID: m.Chat.ID, Type: m.Chat.Type}
+	}
+	asForward := func(m *models.Message) { asChannelPost(m); m.IsAutomaticForward = true }
+	inTopic := func(thread int) func(*models.Message) {
+		return func(m *models.Message) { m.IsTopicMessage, m.MessageThreadID = true, thread }
+	}
+	for _, c := range []struct {
+		name   string
+		kind   string
+		post   []*models.Update
+		shared bool
+		person int64 // whose own place it takes, when not the shared one
+	}{
+		{"a channel's GIF", "animation", each(one(group, channelBot, models.Message{Animation: &models.Animation{FileID: file, Duration: 5},
+			Document: &models.Document{FileID: file, MimeType: "video/mp4"}}), asChannelPost), true, 0},
+		{"a channel's round video", "video_note", each(one(group, channelBot, models.Message{VideoNote: &models.VideoNote{FileID: file, Length: 240, Duration: 5}}), asChannelPost), true, 0},
+		{"a channel's video file", "document", each(one(group, channelBot, models.Message{Document: &models.Document{FileID: file, MimeType: "video/mp4"}}), asChannelPost), true, 0},
+		{"a channel's video in a forum topic", "video", each(each(one(forum, channelBot, models.Message{Video: video}), asChannelPost), inTopic(12)), true, 0},
+		{"an anonymous admin's video in a forum topic", "video", each(each(one(forum, anonymousAdmin, models.Message{Video: video}), asAnonymous), inTopic(13)), true, 0},
+		{"an automatic forward", "video", each(one(group, channelBot, models.Message{Video: video}), asForward), true, 0},
+		{"an automatic forward as an album", "video", each(album(group, channelBot), asForward), true, 0},
+		{"an anonymous admin's album", "video", each(album(group, anonymousAdmin), asAnonymous), true, 0},
+		{"a user's video in a topic of their private chat", "video", each(one(privateChatOf(user), user, models.Message{Video: video}), inTopic(21)), false, user.ID},
+		{"a Business customer's video", "video", []*models.Update{{BusinessMessage: &models.Message{ID: id, Chat: privateChatOf(customer), From: customer,
+			BusinessConnectionID: "bc1", Video: video}}}, false, customer.ID},
+		{"a user's video in a group", "video", one(group, user, models.Message{Video: video}), false, user.ID},
+		{"a user's video in a channel's direct-messages topic", "video",
+			one(direct, user, models.Message{DirectMessagesTopic: &models.DirectMessagesTopic{TopicID: 71, User: user}, Video: video}), false, user.ID},
+		{"a user's album", "video", album(group, user), false, user.ID},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b, _, _, files, tools := albumBot(t)
+			hold, entered, release := blockOnce(t)
+			tools.inRender = hold
+			msg, connection := c.post[0].Message, ""
+			if msg == nil {
+				msg = c.post[0].BusinessMessage
+				connection = msg.BusinessConnectionID
+			}
+			w, ok := b.watched(msg)
+			require.True(t, ok, "the bot watches it")
+			assert.Equal(t, c.kind, w.Kind)
+			assert.Equal(t, c.shared, w.SenderChat, "whether a sender chat posted it")
+
+			var done []<-chan struct{}
+			for i, u := range c.post {
+				files.put(fmt.Sprintf("v%d", id+i), standInClip)
+				done = append(done, sendIn(context.Background(), b, u))
+			}
+			await(t, entered, "its render")
+			if c.shared {
+				assert.Equal(t, 1, heldSenderChatPlaces(), "it holds the sender chats' shared place")
+			} else {
+				assert.True(t, placeHeldBy(c.person), "it holds its sender's own place")
+				assert.Zero(t, heldSenderChatPlaces(), "not the sender chats' shared one")
+			}
+			assert.Equal(t, 1, heldVideoPlaces(), "one place in all")
+			release()
+			for _, d := range done {
+				await(t, d, "its update")
+			}
+			waitAlbumsDone(t, b)
+			conv := targetFor(msg, connection).conv()
+			if len(c.post) == 1 {
+				watchedNotBusy(t, b, conv, id)
+			} else {
+				row := albumRowOf(t, b, conv, id)
+				assert.Len(t, row.ImageLabels, len(c.post), "every item has its label")
+				assert.NotContains(t, row.ImageLabels, placeBusy, "and none is busy")
+			}
+			requireJobsFree(t, b)
+		})
+	}
 }
 
 // S, as HC2-14 left it: two sender chats' posts, on a "2-CPU" sizing (one

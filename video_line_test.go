@@ -164,14 +164,15 @@ func TestVideoPlace_AFreeWithNothingHeldIsRefusedAndLogged(t *testing.T) { //NOS
 // lets it go (holdRenders).
 type heldRenders struct {
 	began chan int      // each render's video's id, as it begins
-	gate  chan struct{} // a render goes on for each value sent; closed at the test's end
+	gate  chan struct{} // a render goes on for each value sent; closed by rest
+	open  sync.Once
 }
 
 // holdRenders makes every render of tools wait for the test. As a render
 // begins, began carries its video's id: the one of ids (the files "v<id>")
 // whose file was fetched and that no render was told of yet, one video job
 // rendering at a time on the hosts these tests size. next lets one render
-// go on; the test's end lets every one go.
+// go on; rest, and the test's end, every one.
 func holdRenders(t *testing.T, tools *standInTools, files *videoFiles, ids ...int) *heldRenders {
 	t.Helper()
 	h := &heldRenders{began: make(chan int, len(ids)), gate: make(chan struct{})}
@@ -189,10 +190,13 @@ func holdRenders(t *testing.T, tools *standInTools, files *videoFiles, ids ...in
 		mu.Unlock()
 		<-h.gate
 	}
-	var once sync.Once
-	t.Cleanup(func() { once.Do(func() { close(h.gate) }) })
+	t.Cleanup(h.rest)
 	return h
 }
+
+// rest lets every render go on, those that begin later too. No next after
+// it. The test's end calls it.
+func (h *heldRenders) rest() { h.open.Do(func() { close(h.gate) }) }
 
 // next lets the render that waits go on.
 func (h *heldRenders) next(t *testing.T) {
