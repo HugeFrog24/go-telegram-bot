@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -37,11 +38,14 @@ const thinkingCheckRefusal = `{"type":"error","error":{"type":"invalid_request_e
 // 400, from the block's first carry on, as is one that replays a block no
 // response of the API's produced. Request i (from 0) gets streams[i],
 // unless it is refused so, or dead names a file for it: then the Files
-// API's 404 for that file. hooks[i] runs as request i comes, before its
-// answer. A file's delete is answered as done.
+// API's 404 for that file; or busy gives it a wait: then a 529 (overloaded)
+// whose Retry-After-Ms names that wait. Each attempt of a request the SDK
+// resends counts as a request of its own. hooks[i] runs as request i comes,
+// before its answer. A file's delete is answered as done.
 type thinkingAPI struct {
 	streams [][]string
 	dead    map[int]string
+	busy    map[int]time.Duration
 	hooks   map[int]func()
 
 	mu       sync.Mutex
@@ -50,8 +54,9 @@ type thinkingAPI struct {
 	refused  []int
 }
 
-// client is an Anthropic client of api, with no retries of its own.
-func (api *thinkingAPI) client(t *testing.T) anthropic.Client {
+// client is an Anthropic client of api, with no retries of its own unless
+// opts, which come after its own, give some.
+func (api *thinkingAPI) client(t *testing.T, opts ...option.RequestOption) anthropic.Client {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -67,8 +72,8 @@ func (api *thinkingAPI) client(t *testing.T) anthropic.Client {
 		if !bound {
 			api.refused = append(api.refused, n)
 		}
-		hook, dead, stream := api.hooks[n], api.dead[n], api.streams[min(n, len(api.streams)-1)]
-		if bound && dead == "" {
+		hook, dead, busy, stream := api.hooks[n], api.dead[n], api.busy[n], api.streams[min(n, len(api.streams)-1)]
+		if bound && dead == "" && busy == 0 {
 			api.produce(t, body, stream)
 		}
 		api.mu.Unlock()
@@ -84,13 +89,18 @@ func (api *thinkingAPI) client(t *testing.T) anthropic.Client {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"not_found_error","message":"File not found: `+dead+`"},"request_id":"req_b1"}`)
+		case busy != 0:
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Retry-After-Ms", strconv.FormatInt(busy.Milliseconds(), 10))
+			w.WriteHeader(529)
+			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`)
 		default:
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = io.WriteString(w, sseFrames(stream))
 		}
 	}))
 	t.Cleanup(srv.Close)
-	return anthropic.NewClient(option.WithBaseURL(srv.URL), option.WithAPIKey("test"), option.WithMaxRetries(0))
+	return anthropic.NewClient(append([]option.RequestOption{option.WithBaseURL(srv.URL), option.WithAPIKey("test"), option.WithMaxRetries(0)}, opts...)...)
 }
 
 // carriedMessages is the messages of request body, each its role and its

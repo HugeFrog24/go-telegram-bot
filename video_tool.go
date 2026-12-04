@@ -191,11 +191,12 @@ type lookupBudget struct {
 // calls), and the video they are of. dropped: its frames were taken out of
 // the request (dropDeadFrames); unsent: before any request the API accepted
 // carried them (taken out, or left behind by a restart or a rollback:
-// forget), so the record leaves it out.
+// forget), so the record leaves it out. died: a check found its video no
+// longer available (deadLookups), which it stays for the call.
 type seenLookup struct {
-	entry, call     string
-	video           Video
-	dropped, unsent bool
+	entry, call           string
+	video                 Video
+	dropped, unsent, died bool
 }
 
 // newLookupBudget is a call's lookup budget: the bot's max_lookups, none
@@ -677,10 +678,13 @@ type deadLookup struct{ i, at int }
 // deadLookups is each successful lookup of budget whose frames a tool
 // result among steps still holds (holdsFrame) and whose video is no longer
 // available (lookupLive), in budget's order. A failed check (a database
-// error, logged) counts as dead, as a lookup's does. A lookup whose frames
-// came out already (dropped), whose result a restart or a rollback left
-// behind (unsent, forget; or in no step given), or run outside a response's
-// calls is not checked, and nothing is logged of it.
+// error, logged) counts as dead, as a lookup's does. A video a check found
+// so stays so for the call (died), unchecked: a video dies once, so a
+// resend is stopped at most once for it (recheckOnResend), the loop's next
+// check finding it as the stop did. A lookup whose frames came out already
+// (dropped), whose result a restart or a rollback left behind (unsent,
+// forget; or in no step given), or run outside a response's calls is not
+// checked, and nothing is logged of it.
 func (b *Bot) deadLookups(k convKey, budget *lookupBudget, steps [][]anthropic.BetaContentBlockParamUnion) []deadLookup {
 	var dead []deadLookup
 	for i := range budget.seen {
@@ -692,11 +696,14 @@ func (b *Bot) deadLookups(k convKey, budget *lookupBudget, steps [][]anthropic.B
 		if at < 0 {
 			continue // its frames are in no request: left behind by a restart or a rollback, or of another step
 		}
-		live, err := b.lookupLive(k, s.video)
-		if err != nil {
-			ErrorLogger.Printf("[%s] checking video %s again in chat %v: %v", b.config.ID, s.video.Ref, k, err)
+		if !s.died {
+			live, err := b.lookupLive(k, s.video)
+			if err != nil {
+				ErrorLogger.Printf("[%s] checking video %s again in chat %v: %v", b.config.ID, s.video.Ref, k, err)
+			}
+			s.died = !live || err != nil
 		}
-		if !live || err != nil {
+		if s.died {
 			dead = append(dead, deadLookup{i: i, at: at})
 		}
 	}

@@ -64,6 +64,31 @@ func idleTimeout(idle time.Duration, cancel context.CancelCauseFunc) option.Requ
 	})
 }
 
+// errResendStopped ends a request the SDK was about to send again, a frame
+// it carries no longer available (recheckOnResend, B1R2-A): the call goes
+// round, and its check takes the frame out (getAnthropicResponse).
+var errResendStopped = errors.New("a resend stopped before it went: a frame it carries is no longer available")
+
+// recheckOnResend is a request option whose middleware runs as each attempt
+// of its request is about to go out, after the SDK's wait before a resend
+// (anthropic-sdk-go v2.9.0: requestconfig's send runs the middleware as
+// the attempt's handler, once retryDelay's wait is over), and from the
+// second attempt on asks died whether a frame the request carries is no
+// longer available. When one is, the attempt does not go, and the
+// request's context is cancelled with cause errResendStopped (cancel),
+// which ends the SDK's resends of it. The first attempt is not asked
+// about: the loop's check came just before it.
+func recheckOnResend(died func() bool, cancel context.CancelCauseFunc) option.RequestOption {
+	attempt := 0
+	return option.WithMiddleware(func(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+		if attempt++; attempt > 1 && died() {
+			cancel(errResendStopped)
+			return nil, errResendStopped
+		}
+		return next(req)
+	})
+}
+
 // newIdleBody is body with a timer that calls fire once a read of it waited
 // for idle.
 func newIdleBody(body io.ReadCloser, idle time.Duration, fire func()) *idleBody {
@@ -205,19 +230,24 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 		// than one that never rolls back. A video can die mid-call through
 		// its own chat (its message deleted or cleared), its expiry, or a
 		// video saved in any other chat of the bot: the store's cap is per
-		// bot, the oldest video evicted first (evictForLocked). What stays,
-		// for every step alike: a video that dies after this check and
-		// before the request is sent, or while the SDK resends a request it
-		// already built, reaches the model in that request. The SDK
-		// (anthropic-sdk-go v2.9.0: requestconfig's Execute and retryDelay)
-		// resends one twice at most (MaxRetries 2, which NewBot's
+		// bot, the oldest video evicted first (evictForLocked). The SDK
+		// (anthropic-sdk-go v2.9.0: requestconfig's send and retryDelay)
+		// resends a request twice at most (MaxRetries 2, which NewBot's
 		// anthropic.NewClient keeps: anthropicOptions sets none), after a
 		// 408, 409, 429 or 5xx or a lost connection, each time after the
 		// wait the API names (Retry-After-Ms or Retry-After), which it does
-		// not cap (with none, a second at most): that window lasts as long
-		// as the API asks, and only the turn's context, cancelled, cuts it
-		// short (idleTimeout's timer runs only while a body is read).
-		// Nothing of a frame is stored.
+		// not cap (with none, a second at most). Each resend checks the
+		// frames the request carries again as it is about to go, that wait
+		// over (recheckOnResend, B1R2-A): one whose video died since stops
+		// the request, which the API never got, and the call goes round, so
+		// this check takes the frame out or rolls back, and the request is
+		// built again, with the SDK's resends of its own. A video found
+		// dead stays so for the call (deadLookups), so a call is stopped so
+		// at most once per successful lookup; a stop counts as no tool step,
+		// no heal and no pause continuation. What stays, for every attempt
+		// alike, the first and each resend: a video that dies between its
+		// check and the attempt going out reaches the model in that
+		// attempt. Nothing of a frame is stored.
 		steps, fixed := toolResultBlocks(resumed)
 		if step, ref := b.dropDeadFrames(k, budget, sent, fixed, steps...); step >= 0 {
 			var later, paused int
@@ -228,8 +258,16 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 		}
 		params.Messages = append(slices.Clip(history), resumed...)
 		carried := len(budget.seen)
+		held, _ := toolResultBlocks(resumed)
 		InfoLogger.Printf("Sending %d messages to Anthropic", len(params.Messages))
-		msg, streamErr := b.streamMessages(ctx, params, a)
+		msg, streamErr := b.streamMessages(ctx, params, a, func() bool { return len(b.deadLookups(k, budget, held)) > 0 })
+		if errors.Is(streamErr, errResendStopped) {
+			// A resend stopped before it went (B1R2-A, above): the API never
+			// got it, so sent stays, and recordsRetry too, the request built
+			// again being the same retry.
+			InfoLogger.Printf("[%s] [video] a resend of the request in chat %v stopped before it went: a frame it carries is no longer available", b.config.ID, k)
+			continue
+		}
 		if msg.ID != "" {
 			sent = carried // the API accepted the request: its stream began
 			if slices.ContainsFunc(params.Messages, isSystemMessage) {
@@ -1127,11 +1165,14 @@ func thinkingParamFromConfig(mode, display string) (anthropic.BetaThinkingConfig
 // way.
 //
 // A response that goes silent for longer than b.streamIdle ends with
-// errStreamIdle (idleTimeout), the turn's usual error path.
-func (b *Bot) streamMessages(ctx context.Context, params anthropic.BetaMessageNewParams, a *replyAssembler) (anthropic.BetaMessage, error) {
+// errStreamIdle (idleTimeout), the turn's usual error path. A resend of the
+// request the SDK is about to make while died reports a frame of it no
+// longer available is not made, and the request ends with errResendStopped
+// (recheckOnResend).
+func (b *Bot) streamMessages(ctx context.Context, params anthropic.BetaMessageNewParams, a *replyAssembler, died func() bool) (anthropic.BetaMessage, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	stream := b.anthropicClient.Beta.Messages.NewStreaming(ctx, params, idleTimeout(b.streamIdle, cancel))
+	stream := b.anthropicClient.Beta.Messages.NewStreaming(ctx, params, idleTimeout(b.streamIdle, cancel), recheckOnResend(died, cancel))
 	defer func() {
 		if err := stream.Close(); err != nil {
 			ErrorLogger.Printf("[stream] close failed: %v", err)
@@ -1255,8 +1296,11 @@ func (b *Bot) streamMessages(ctx context.Context, params anthropic.BetaMessageNe
 	}
 
 	if err := stream.Err(); err != nil {
-		if errors.Is(context.Cause(ctx), errStreamIdle) {
+		switch cause := context.Cause(ctx); {
+		case errors.Is(cause, errStreamIdle):
 			return message, fmt.Errorf("%w for %v: %w", errStreamIdle, b.streamIdle, err)
+		case errors.Is(cause, errResendStopped):
+			return message, fmt.Errorf("%w: %w", errResendStopped, err)
 		}
 		return message, err
 	}
