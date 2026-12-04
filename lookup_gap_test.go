@@ -404,9 +404,10 @@ func TestKeyframeGap_AFailedScanIsAnError(t *testing.T) { //NOSONAR go:S100 -- u
 
 // Real intake, real lookups (the brief's Docker test; it runs wherever
 // ffmpeg is): blind R5's clip is watched, its record holds its whole
-// length as its gap, and a lookup into it is refused before the slot,
-// which the test holds; an ordinary clip of the same length holds 2 s,
-// and a lookup 21 s in shows its frame.
+// length as its gap, its label says it has no lookups (R2-4), and a
+// lookup into it is refused before the slot, which the test holds; an
+// ordinary clip of the same length holds 2 s, its label says until when
+// its lookups last, and a lookup 21 s in shows its frame.
 func TestHandleMediaMessage_ARealVideosKeyframeGapBoundsItsLookups(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	requireFFmpeg(t)
 	for name, c := range map[string]struct {
@@ -438,6 +439,11 @@ func TestHandleMediaMessage_ARealVideosKeyframeGapBoundsItsLookups(t *testing.T)
 			require.NotNil(t, videos[0].KeyframeGap)
 			assert.InDelta(t, c.gap, *videos[0].KeyframeGap, 0.15)
 			assert.NotContains(t, logged.String(), "could not be scanned")
+			label := withLookups("Video v1 (0:24, 320×240, 12 frames every 2.0 s)", videos[0].ExpiresAt)
+			if c.refused {
+				label = "Video v1 (0:24, 320×240, 12 frames every 2.0 s; no lookups)"
+			}
+			assert.Equal(t, []string{label}, rowOf(t, b, k, 40).ImageLabels, "the label says what its lookups get")
 			if c.refused {
 				lookupSlots <- struct{}{} // the slot is taken
 				t.Cleanup(func() { <-lookupSlots })

@@ -786,18 +786,29 @@ func videoNote(kind string, duration float64, size int64, reason string) string 
 }
 
 // videoLabel is the label of v's sheet of frames frames, from v as saved
-// alone (its kind, ref, probed duration and size, and expiry), never from
-// ffprobe's tags (Ruling 6): "<Kind> v<N> (<dur>, <W>×<H>, <n> frames every
-// <step> s)", and, when the bot offers lookups of a video's frames
-// (offersVideoLookups), "; lookups until <YYYY-MM-DD HH:MM> UTC" before the
-// closing parenthesis. Lookups end at v's own expiry, the one saveVideo
-// stored (G1), in UTC. The ref is there either way: a lookup names it.
+// alone (its kind, ref, probed duration and size, its keyframe gap and its
+// expiry), never from ffprobe's tags (Ruling 6): "<Kind> v<N> (<dur>,
+// <W>×<H>, <n> frames every <step> s)", and, when the bot offers lookups of
+// a video's frames (offersVideoLookups), "; lookups until <YYYY-MM-DD
+// HH:MM> UTC" before the closing parenthesis. Lookups end at v's own
+// expiry, the one saveVideo stored (G1), in UTC. A video whose recorded
+// keyframe gap is over maxLookupKeyframeGap gets none: every lookup of it
+// is refused (lookup, whose own check this one repeats), so its label
+// ends "; no lookups" instead, as a video sticker's does (stickerLabel),
+// and promises none (batch B2b round 2, R2-4). A video with no gap on
+// record, stored before the column was, keeps "lookups until": its
+// lookups are let through. The ref is there either way: a lookup names
+// it.
 func videoLabel(v Video, frames int, lookups bool) string {
 	step := v.Duration / float64(frames)
 	label := fmt.Sprintf("%s %s (%s, %d×%d, %d frames every %s s",
 		videoKindNames[v.Kind], v.Ref, videoDuration(v.Duration), v.Width, v.Height, frames,
 		strconv.FormatFloat(step, 'f', 1, 64))
-	if lookups {
+	switch {
+	case !lookups:
+	case v.KeyframeGap != nil && *v.KeyframeGap > maxLookupKeyframeGap:
+		label += "; no lookups"
+	default:
 		label += "; lookups until " + v.ExpiresAt.UTC().Format("2006-01-02 15:04") + " UTC"
 	}
 	return label + ")"
