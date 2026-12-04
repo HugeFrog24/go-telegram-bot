@@ -407,6 +407,33 @@ func freePersonsPlaceAs(id int64, take uint64) { videoPlaces.freePerson(id, take
 // chats' shared places, with no take behind it.
 func strayFreeOfASharedPlace() { videoPlaces.freeShared() }
 
+// sharedPlaceWaiters is how many sender chats' posts wait for a shared
+// place in the video line (videoPlaces.waiting).
+func sharedPlaceWaiters() int {
+	videoPlaces.mu.Lock()
+	defer videoPlaces.mu.Unlock()
+	return len(videoPlaces.waiting)
+}
+
+// takeSharedPlace takes one of the sender chats' shared places in the video
+// line as a sender chat's post's job does (videoLine.take): at once when one
+// is free, else waiting for it on ctx until deadline fires (nil: never).
+func takeSharedPlace(ctx context.Context, deadline <-chan time.Time) (free func(), err error) {
+	return videoPlaces.take(ctx, videoPerson{id: -1, senderChat: true}, deadline)
+}
+
+// lockVideoLine takes the video line's lock for the test, and
+// unlockVideoLine lets it go: while the test holds it no place is taken,
+// freed or handed on, and no waiter leaves the queue.
+func lockVideoLine() { videoPlaces.mu.Lock() }
+
+func unlockVideoLine() { videoPlaces.mu.Unlock() }
+
+// handOnSharedPlaceLocked is a holder's free of a shared place in the video
+// line, its part under the line's lock (videoLine.handOnShared), which the
+// test holds (lockVideoLine). It reports whether a place was held.
+func handOnSharedPlaceLocked() bool { return videoPlaces.handOnShared() }
+
 // freshVideoPlaces gives the test a video line of its own, with no place
 // held, and puts the process's back at the test's end: a test that frees a
 // place wrongly on purpose leaves nothing to the tests after it.
@@ -419,9 +446,10 @@ func freshVideoPlaces(t *testing.T) {
 
 // requireJobsFree checks that no video job holds a slot, its person's place
 // in the video line, a sender chats' shared place, or its conversation, nor
-// counts as at work for a shutdown's wait (videoJobsAtWork), which a job's
-// workDone leaves just after it frees its slot; and that no frame lookup
-// holds a slot of the lookups' pool (lookupSlots, R7-4).
+// waits for a shared place, nor counts as at work for a shutdown's wait
+// (videoJobsAtWork), which a job's workDone leaves just after it frees its
+// slot; and that no frame lookup holds a slot of the lookups' pool
+// (lookupSlots, R7-4).
 func requireJobsFree(t *testing.T, b *Bot) {
 	t.Helper()
 	assert.Zero(t, len(videoJobSlots), "no job slot is held")
@@ -429,6 +457,7 @@ func requireJobsFree(t *testing.T, b *Bot) {
 	assert.Zero(t, len(lookupSlots), "no lookup slot is held")
 	assert.Zero(t, heldVideoPlaces(), "no place in the video line is held")
 	assert.Zero(t, heldSenderChatPlaces(), "no sender chats' shared place is held")
+	assert.Zero(t, sharedPlaceWaiters(), "no sender chat's post waits for a shared place")
 	assert.Eventually(t, func() bool { return b.videoJobsAtWork.open() == 0 }, 10*time.Second, time.Millisecond,
 		"no job counts as at work")
 	b.videoJobsMu.Lock()

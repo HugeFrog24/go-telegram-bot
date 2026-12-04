@@ -107,15 +107,21 @@ func hostCPUs() int {
 // videoSlotWait is the longest a video job waits for a slot (takeVideoSlot)
 // before its video is not watched, as the bot was busy (decision 2 of
 // 2026-11-26): a single video gets its note, an album's item its
-// not-watched picture, and its turn goes ahead. A variable, so tests can
-// shorten it. The wait for the conversation's own earlier job has no such
-// deadline (Ruling 12), but that job's own steps are each bounded, this
-// wait among them.
+// not-watched picture, and its turn goes ahead. A sender chat's post's wait
+// for the sender chats' shared place in its line comes out of the same
+// deadline, before its wait for the slot (takeLineSlot; HC2-14, ruling 1).
+// A variable, so tests can shorten it. The wait for the conversation's own
+// earlier job has no such deadline (Ruling 12), but that job's own steps
+// are each bounded, this wait among them.
 var videoSlotWait = 5 * time.Minute
 
-// errVideoBusy is a video job that waited videoSlotWait for a slot and got
-// none (takeVideoSlot).
-var errVideoBusy = errors.New("no video job slot came free in time")
+// errVideoBusy is a video job whose wait ran out, videoSlotWait after it
+// began, with no slot (takeVideoSlot): its wait for a slot, and before that,
+// for a sender chat's post, its wait for the sender chats' shared place in
+// its line (videoLine.take), the two within the one deadline. What
+// takeVideoSlot returns is errVideoBusy to errors.Is, in the words of what
+// was waited for (videoLine.sharedBusy, videoLine.slotBusy).
+var errVideoBusy = errors.New("no job slot came free in time")
 
 // videoPlaces is the process's video line: the places of the people who
 // have one in it. A person has a place while a video job of theirs waits
@@ -140,8 +146,18 @@ var errVideoBusy = errors.New("no video job slot came free in time")
 // chats cost nothing to make, so keyed by their own IDs one human with K of
 // them (an anonymous admin of K groups they made, or K channels posting in
 // K topics of one forum) held K places, and on a small host's one slot kept
-// everyone else's videos busy. When every shared place is taken, its video
-// is busy at once, as a person's is (errSenderChatPlaceTaken).
+// everyone else's videos busy. When every shared place is taken, a sender
+// chat's post waits for one, first come, first served, on its update's
+// context and within its job's one deadline (videoSlotWait for the place and
+// the slot together, counted from when it began to wait for the place:
+// HC2-14, the controller's rulings 1 to 3; blind Task 6 r6 #1). Refused at
+// once, as a person's second video is, one group's or channel's post cost
+// every other's its video for as long as it was watched, and a few sender
+// chats posting in turn kept every one of them busy. A post whose deadline
+// runs out, at the place or at the slot, is not watched, as the bot was
+// busy (errVideoBusy). Sender chats wait at the place before they enter the
+// slot line, so together they still hold one position in it, and a person's
+// video waits no longer than before.
 //
 // What the rule costs a real user. A person's two videos in two chats at
 // the same moment: the one that reaches the slot line second is busy. A
@@ -152,30 +168,50 @@ var errVideoBusy = errors.New("no video job slot came free in time")
 // busy when its turn comes; likewise an album's items take and free theirs
 // one at a time, so their video elsewhere that arrives between two items
 // makes the album's later ones busy. A real anonymous admin's or channel's
-// video can be busy because of another group's or channel's post, anywhere
-// in the process, while K real accounts still hold K places. And a group
-// that two bots of the process are both in has its one video message
-// watched by one bot: the other bot's copy is busy at once, its sender's
-// place taken by that same message (accepted, the user's decision of
-// 2026-11-27 on scoped Task 6 r5 F-c). Video stickers take no place: they
-// keep their own pool.
+// video waits behind every other group's and channel's post, anywhere in
+// the process, that asked for the shared place before it, and is busy when
+// that takes longer than its deadline, while K real accounts still hold K
+// places. A post that waits holds its conversation's video job
+// (takeVideoJob), so its chat's later videos, people's included, queue
+// behind it for as long as it waits (accepted, the controller's brief for
+// HC2-14). And a group that two bots of the process are both in has its one
+// video message watched by one bot: a person's is busy at once for the
+// other bot, its sender's place taken by that same message (accepted, the
+// user's decision of 2026-11-27 on scoped Task 6 r5 F-c), and a sender
+// chat's waits for the first bot's copy to be watched and is then watched a
+// second time. Video stickers take no place: they keep their own pool.
 //
-// A try-take, it adds no wait: the line's lock is a leaf, held for the
-// places' read and write alone, so no lock order and no deadlock reasoning
-// changes. A Telegram ID is never 0 (the handler drops a message with no
-// sender), and 0 would be one person as any other ID is.
+// A person's place is a try-take and adds no wait. The sender chats' wait
+// is on the line's own queue (videoLine.waiting): the line's lock is a
+// leaf, held for the places' and the queue's read and write alone, never
+// across a wait, so no lock order and no deadlock reasoning changes. A
+// Telegram ID is never 0 (the handler drops a message with no sender), and
+// 0 would be one person as any other ID is.
 var videoPlaces = newVideoLine("video")
 
-// videoLine is the places held in the process's video line (videoPlaces):
-// each person's own, one at most, and the sender chats' shared ones,
-// maxSenderChatPlaces at most. take takes a place and returns what frees
-// it; nothing else frees one. mu is a leaf.
+// videoLine is the places held in the process's video line (videoPlaces),
+// with its two rules: each person's own place, one at most, a try-take; and
+// the sender chats' shared ones, maxSenderChatPlaces at most, which a sender
+// chat's post waits for, first come, first served (waiting). take takes a
+// place and returns what frees it; nothing else frees one. mu is a leaf.
+//
+// No place is lost, and none is held twice. A shared place is counted in
+// shared from its take until its free, whoever holds it: a free with a post
+// waiting gives the place to the oldest one under the lock, the count
+// unchanged (handOnShared), so a post that comes at that moment finds every
+// place taken and queues behind the rest, and one place never has two
+// holders. A waiter leaves the queue under the lock too: either it is still
+// queued, and no free can reach it afterwards, or a free reached it first,
+// and then the place is its own and it frees it as any holder does
+// (takeShared), so the place goes to the next waiter or back to the line.
+// And each take's free runs once (freedOnce).
 type videoLine struct {
-	what   string // what its jobs watch, for its log lines: "video"
-	mu     sync.Mutex
-	people map[int64]uint64 // each person's own place: the number of the take that holds it
-	shared int              // the sender chats' shared places taken, maxSenderChatPlaces at most
-	takes  uint64           // how many takes of a person's place there were: the last one's number
+	what    string // what its jobs watch, for its log lines and its errors' words: "video"
+	mu      sync.Mutex
+	people  map[int64]uint64 // each person's own place: the number of the take that holds it
+	shared  int              // the sender chats' shared places taken, maxSenderChatPlaces at most
+	waiting []chan struct{}  // the sender chats' posts waiting for a shared place, oldest first: each one's channel is closed as a place becomes its own
+	takes   uint64           // how many takes of a person's place there were: the last one's number
 }
 
 // newVideoLine is a line with no place held, whose jobs watch what.
@@ -212,50 +248,105 @@ func lookupPerson(id int64) videoPerson {
 	return videoPerson{id: id, senderChat: id < 0}
 }
 
-// errVideoPlaceTaken is a video job whose person's place in the video line
+// errVideoPlaceTaken is a video job whose person's own place in its line
 // was taken (takeVideoSlot): its person's other video waits for a slot or
-// holds one.
-var errVideoPlaceTaken = errors.New("its sender's other video is waiting or being watched")
+// holds one. What takeVideoSlot returns is errVideoPlaceTaken to errors.Is,
+// in the line's words (videoLine.placeTaken). A sender chat's post never
+// gets it: it waits for the shared place (errVideoBusy when that runs out).
+var errVideoPlaceTaken = errors.New("its sender's other job is waiting or at work")
 
-// errSenderChatPlaceTaken is errVideoPlaceTaken for a sender chat's post,
-// in words of its own for its log line: every one of the sender chats'
-// shared places is taken, by another group's or channel's video that waits
-// for a slot or holds one. errors.Is takes it for errVideoPlaceTaken, so it
-// goes every way that one goes.
-var errSenderChatPlaceTaken error = senderChatPlaceTakenError{}
-
-// senderChatPlaceTakenError is errSenderChatPlaceTaken's type.
-type senderChatPlaceTakenError struct{}
-
-func (senderChatPlaceTakenError) Error() string {
-	return "a group's or channel's other video is waiting or being watched"
+// lineError is why a job got no slot, in the words of its line and of what
+// it waited for, for its log line (metadata only): errVideoPlaceTaken or
+// errVideoBusy to errors.Is (is), so it goes every way that one goes.
+type lineError struct {
+	is   error
+	text string
 }
 
-// Is reports errVideoPlaceTaken as its own (errors.Is).
-func (senderChatPlaceTakenError) Is(target error) bool { return target == errVideoPlaceTaken }
+func (e *lineError) Error() string { return e.text }
 
-// take takes person's place in the line: their own, or one of the sender
-// chats' shared places for a sender chat's post. It never waits: when the
-// place is taken (every shared one, for a sender chat's post) it returns
-// errVideoPlaceTaken (errSenderChatPlaceTaken) at once. Else it returns the
-// place's free, which frees it once (freedOnce).
-func (l *videoLine) take(person videoPerson) (free func(), err error) {
+// Is reports the error it stands for as its own (errors.Is).
+func (e *lineError) Is(target error) bool { return target == e.is }
+
+// placeTaken is errVideoPlaceTaken in the line's words: a person's own
+// place was taken.
+func (l *videoLine) placeTaken() error {
+	return &lineError{is: errVideoPlaceTaken, text: "its sender's other " + l.what + " is waiting or being watched"}
+}
+
+// sharedBusy is errVideoBusy for a sender chat's post whose deadline ran
+// out while it waited for a shared place of the line.
+func (l *videoLine) sharedBusy() error {
+	return &lineError{is: errVideoBusy, text: "the place every group's and channel's " + l.what + " shares did not come free within " + videoSlotWait.String()}
+}
+
+// slotBusy is errVideoBusy for person's job whose deadline ran out while it
+// waited for a slot, its place in the line held: for a sender chat's post
+// the deadline counted from when it began to wait for that place.
+func (l *videoLine) slotBusy(person videoPerson) error {
+	text := "no " + l.what + " job slot came free within " + videoSlotWait.String()
+	if person.senderChat {
+		text += ", its wait for the place every group's and channel's " + l.what + " shares included"
+	}
+	return &lineError{is: errVideoBusy, text: text}
+}
+
+// take takes person's place in the line and returns the place's free, which
+// frees it once (freedOnce). A person's own place is a try-take: it never
+// waits, and when the place is taken it returns errVideoPlaceTaken
+// (placeTaken) at once. A sender chat's post takes one of the sender chats'
+// shared places, waiting for it on ctx until deadline fires (takeShared).
+func (l *videoLine) take(ctx context.Context, person videoPerson, deadline <-chan time.Time) (free func(), err error) {
+	if person.senderChat {
+		return l.takeShared(ctx, deadline)
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if person.senderChat {
-		if l.shared >= maxSenderChatPlaces {
-			return nil, errSenderChatPlaceTaken
-		}
-		l.shared++
-		return l.freedOnce(l.freeShared), nil
-	}
 	if l.people[person.id] != 0 {
-		return nil, errVideoPlaceTaken
+		return nil, l.placeTaken()
 	}
 	l.takes++
 	take := l.takes
 	l.people[person.id] = take
 	return l.freedOnce(func() { l.freePerson(person.id, take) }), nil
+}
+
+// takeShared takes one of the sender chats' shared places: at once when one
+// is free, else once every post that asked before this one has had a place
+// or left the queue, and a holder freed one (freeShared hands it to the
+// oldest waiter). It returns the place's free. When ctx ends first it
+// returns ctx's error, and when deadline fires first errVideoBusy
+// (sharedBusy), holding nothing and keeping no waiter behind it waiting: it
+// leaves the queue, and a place handed to it just as it left it frees at
+// once, so the place goes to the next waiter (HC2-14).
+func (l *videoLine) takeShared(ctx context.Context, deadline <-chan time.Time) (free func(), err error) {
+	l.mu.Lock()
+	if l.shared < maxSenderChatPlaces {
+		l.shared++
+		l.mu.Unlock()
+		return l.freedOnce(l.freeShared), nil
+	}
+	mine := make(chan struct{})
+	l.waiting = append(l.waiting, mine)
+	l.mu.Unlock()
+	select {
+	case <-mine:
+		return l.freedOnce(l.freeShared), nil
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-deadline:
+		err = l.sharedBusy()
+	}
+	l.mu.Lock()
+	i := slices.Index(l.waiting, mine)
+	if i >= 0 {
+		l.waiting = slices.Delete(l.waiting, i, i+1)
+	}
+	l.mu.Unlock()
+	if i < 0 {
+		l.freeShared() // handed to it as it left: the place goes on
+	}
+	return nil, err
 }
 
 // freedOnce is free, a take's free of its place, made to run at most once,
@@ -275,20 +366,37 @@ func (l *videoLine) freedOnce(free func()) func() {
 	}
 }
 
-// freeShared frees one of the sender chats' shared places. With none held
-// it is refused and logged, and frees nothing (HC2-15; scoped Task 6 r6
-// F-4): the count never goes below 0, where one post more than
+// freeShared frees one of the sender chats' shared places: it goes to the
+// oldest post waiting for one, or back to the line (handOnShared). With
+// none held it is refused and logged, and frees nothing (HC2-15; scoped
+// Task 6 r6 F-4): the count never goes below 0, where one post more than
 // maxSenderChatPlaces would hold a place until the process's restart.
 func (l *videoLine) freeShared() {
 	l.mu.Lock()
-	held := l.shared > 0
-	if held {
-		l.shared--
-	}
+	held := l.handOnShared()
 	l.mu.Unlock()
 	if !held {
 		ErrorLogger.Printf("%s line: a shared place was freed while none is held: nothing is freed", l.what)
 	}
+}
+
+// handOnShared is freeShared's part under the line's lock, which its caller
+// holds. It reports whether a shared place was held. The place goes to the
+// oldest waiter as it is, still counted (takeShared): a post that comes
+// meanwhile queues behind the other waiters, so the places go first come,
+// first served. With no waiter it is free again.
+func (l *videoLine) handOnShared() (held bool) {
+	switch {
+	case l.shared == 0:
+		return false
+	case len(l.waiting) > 0:
+		next := l.waiting[0]
+		l.waiting = l.waiting[1:]
+		close(next)
+	default:
+		l.shared--
+	}
+	return true
 }
 
 // freePerson frees person id's own place, which the take numbered take
@@ -915,8 +1023,11 @@ type videoJobQueue struct {
 // conversation and no slot (heldConversation), so the video's note is
 // recorded in its conversation's order before that job goes on (E4). Its
 // slot is takeVideoSlot's, so it takes person's place in the video line
-// first, once it holds its conversation's job: when that place is taken it
-// returns errVideoPlaceTaken at once, with such a job too.
+// first, once it holds its conversation's job: when a person's own place is
+// taken it returns errVideoPlaceTaken at once, with such a job too; a sender
+// chat's post waits there for the sender chats' shared place, holding its
+// conversation's job meanwhile, within the same videoSlotWait
+// (errVideoBusy when that runs out, with such a job too).
 func (b *Bot) takeVideoJob(ctx context.Context, k convKey, row uint, person videoPerson) (*videoJob, error) {
 	return b.takeJob(ctx, k, row, func() (*videoJob, error) { return b.takeVideoSlot(ctx, k, row, true, person) })
 }
@@ -929,7 +1040,9 @@ func (b *Bot) takeVideoJob(ctx context.Context, k convKey, row uint, person vide
 // in the order they asked (Ruling 12, E4). It takes no place in the video
 // line (videoPlaces): stickers keep their pool alone.
 func (b *Bot) takeStickerJob(ctx context.Context, k convKey, row uint) (*videoJob, error) {
-	return b.takeJob(ctx, k, row, func() (*videoJob, error) { return b.takeSlot(ctx, k, row, true, stickerJobSlots, nil) })
+	return b.takeJob(ctx, k, row, func() (*videoJob, error) {
+		return b.takeLineSlot(ctx, k, row, true, nil, stickerJobSlots, videoPerson{})
+	})
 }
 
 // takeJob is takeVideoJob with its slot taken by slot (takeVideoSlot's, or
@@ -951,10 +1064,10 @@ func (b *Bot) takeJob(ctx context.Context, k convKey, row uint, slot func() (*vi
 
 // heldConversation is a job of conversation k's, for message row row, that
 // holds its conversation's job and no slot, nor a temp directory (its work
-// with a download done before it began): a video whose wait for a slot ran
-// out, or whose person's place in the video line was taken (takeVideoJob).
-// It holds no place either. Its end hands the conversation on, as any
-// job's does.
+// with a download done before it began): a video whose wait for a slot, or
+// for the sender chats' shared place before it, ran out, or whose person's
+// own place in the video line was taken (takeVideoJob). It holds no place
+// either. Its end hands the conversation on, as any job's does.
 func (b *Bot) heldConversation(k convKey, row uint) *videoJob {
 	return &videoJob{b: b, k: k, row: row, conversation: true, done: true, slotFreed: true}
 }
@@ -973,43 +1086,62 @@ func (b *Bot) heldConversation(k convKey, row uint) *videoJob {
 // are served first come, first served), so a waiter whose deadline passed
 // leaves its place to the next.
 //
-// Before it waits it takes person's place in the video line (videoPlaces:
-// its sender's, limitKey.user, or for a sender chat's post one of the
-// sender chats' shared places), never waiting for it: when that person's
-// other video job waits for a slot or holds one, it returns
-// errVideoPlaceTaken at once, holding nothing; errSenderChatPlaceTaken
-// when every shared place is so held. The place is held while the
-// job waits and while it holds the slot, and freed however that ends: with
-// the slot (workDone: its render returned, its update's context ended, or
-// a panic's way out ended the job), or as its wait ends with no slot, at
-// the deadline or with ctx. So no place outlives its job.
+// Before it waits for the slot it takes person's place in the video line
+// (videoPlaces, takeLineSlot). Its sender's own (limitKey.user) it never
+// waits for: when that person's other video job waits for a slot or holds
+// one, it returns errVideoPlaceTaken at once, holding nothing. A sender
+// chat's post waits for one of the sender chats' shared places, first come,
+// first served, on ctx and within the same videoSlotWait, which so covers
+// its wait for the place and then for the slot (HC2-14): errVideoBusy when
+// it runs out, at either. The place is held while the job waits for the
+// slot and while it holds it, and freed however that ends: with the slot
+// (workDone: its render returned, its update's context ended, or a panic's
+// way out ended the job), or as its wait ends with no slot, at the deadline
+// or with ctx. So no place outlives its job.
 func (b *Bot) takeVideoSlot(ctx context.Context, k convKey, row uint, conversation bool, person videoPerson) (*videoJob, error) {
-	freePlace, err := videoPlaces.take(person)
+	return b.takeLineSlot(ctx, k, row, conversation, videoPlaces, videoJobSlots, person)
+}
+
+// takeLineSlot is takeVideoSlot in the line line with a slot of the pool
+// slots: person's place in line first, then a slot (takeSlot), within one
+// deadline for the two, videoSlotWait from now (the controller's ruling 1:
+// a sender chat's post that waited for the shared place has only the rest
+// of it for the slot). A nil line is none: the job takes no place (a video
+// sticker's), and waits for its slot alone. What it returns when the
+// deadline ran out is errVideoBusy in the words of what the job waited for
+// (videoLine.sharedBusy, videoLine.slotBusy).
+func (b *Bot) takeLineSlot(ctx context.Context, k convKey, row uint, conversation bool, line *videoLine, slots chan struct{}, person videoPerson) (*videoJob, error) {
+	deadline := time.NewTimer(videoSlotWait)
+	defer deadline.Stop()
+	if line == nil {
+		return b.takeSlot(ctx, k, row, conversation, slots, func() {
+			// none to free: the job takes no place (a video sticker's)
+		}, deadline.C)
+	}
+	freePlace, err := line.take(ctx, person, deadline.C)
 	if err != nil {
 		return nil, err
 	}
-	return b.takeSlot(ctx, k, row, conversation, videoJobSlots, freePlace)
+	j, err := b.takeSlot(ctx, k, row, conversation, slots, freePlace, deadline.C)
+	if errors.Is(err, errVideoBusy) {
+		err = line.slotBusy(person)
+	}
+	return j, err
 }
 
-// takeSlot is takeVideoSlot with a slot of the pool slots: the video jobs'
-// (videoJobSlots) or the video stickers' (stickerJobSlots). freePlace, nil
-// for none, frees the place in the video line its caller took for the job:
-// takeSlot frees it on its way out with no slot, else hands it to the job,
-// which frees it with its slot (workDone).
-func (b *Bot) takeSlot(ctx context.Context, k convKey, row uint, conversation bool, slots chan struct{}, freePlace func()) (*videoJob, error) {
-	if freePlace == nil {
-		freePlace = func() {
-			// none to free: the job takes no place (a video sticker's)
-		}
-	}
-	deadline := time.NewTimer(videoSlotWait)
-	defer deadline.Stop()
+// takeSlot is takeLineSlot's second step: a slot of the pool slots, the
+// video jobs' (videoJobSlots) or the video stickers' (stickerJobSlots),
+// waited for on ctx until deadline fires (errVideoBusy). freePlace frees
+// the place in line its caller took for the job: takeSlot frees it on its
+// way out with no slot, else hands it to the job, which frees it with its
+// slot (workDone).
+func (b *Bot) takeSlot(ctx context.Context, k convKey, row uint, conversation bool, slots chan struct{}, freePlace func(), deadline <-chan time.Time) (*videoJob, error) {
 	select {
 	case slots <- struct{}{}:
 	case <-ctx.Done():
 		freePlace()
 		return nil, ctx.Err()
-	case <-deadline.C:
+	case <-deadline:
 		freePlace()
 		return nil, errVideoBusy
 	}
@@ -1110,11 +1242,12 @@ type videoPrep struct {
 //  2. It waits for its conversation's earlier video job, then for a job
 //     slot (takeVideoJob). One that waited videoSlotWait for the slot is
 //     not watched, as the bot was busy: a note, and nothing downloaded. So
-//     is one whose sender's place in the video line (videoPlaces) is
+//     is one whose sender's own place in the video line (videoPlaces) is
 //     taken, at once, with no wait: its sender's other video waits for a
-//     slot or holds one; for a sender chat's post, every one of the sender
-//     chats' shared places is so held. A video sticker takes no place
-//     (takeStickerJob).
+//     slot or holds one. A sender chat's post waits for the sender chats'
+//     shared place first, out of the same videoSlotWait, and is busy when
+//     that runs out, there or at the slot. Its log line says what it
+//     waited for. A video sticker takes no place (takeStickerJob).
 //  3. Then watchVideo, with the typing indicator on; its work with the
 //     download is done once it returns, if not before (workDone).
 //
@@ -1136,11 +1269,8 @@ func (b *Bot) prepareVideo(ctx context.Context, row Message, w watchable, to rep
 		job, err = b.takeVideoJob(ctx, row.conv(), row.ID, videoPerson{id: row.UserID, senderChat: w.SenderChat})
 	}
 	switch {
-	case errors.Is(err, errVideoPlaceTaken):
-		b.notWatched(row, err.Error())
-		return videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.FileSize, videoBusy)}, job, true
-	case errors.Is(err, errVideoBusy):
-		b.notWatched(row, "no video job slot came free within "+videoSlotWait.String())
+	case errors.Is(err, errVideoPlaceTaken), errors.Is(err, errVideoBusy):
+		b.notWatched(row, err.Error()) // what it waited for, or whose place was taken
 		return videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.FileSize, videoBusy)}, job, true
 	case err != nil:
 		InfoLogger.Printf("[%s] video message %d in chat %v not watched: its update ended while it waited for its job", b.config.ID, row.ID, row.conv())
@@ -1514,9 +1644,10 @@ type albumVideoItems struct {
 	// album has no photo), which takes no message of its own: the first
 	// video item that goes on, past its live check (prepareAlbumVideo).
 	paid bool
-	// busy: an item's wait for a video job slot ran out (videoSlotWait),
-	// or its sender's place in the video line was taken (videoPlaces):
-	// every item after it is busy at once.
+	// busy: an item's wait for a video job slot ran out (videoSlotWait: a
+	// sender chat's post's wait for the shared place in the video line
+	// comes out of it), or its sender's own place in the video line was
+	// taken (videoPlaces): every item after it is busy at once.
 	busy bool
 }
 
@@ -1561,12 +1692,16 @@ type albumVideoItems struct {
 // key.user; for a sender chat's post, w.SenderChat, one of the sender
 // chats' shared places) as it asks for its slot (takeVideoSlot), and frees
 // it with the slot, so the album's items never stand in each other's way.
-// One whose sender's place is taken, by that sender's video elsewhere that
-// waits for a slot or is being watched (another group's or channel's, for a
-// sender chat's post), is busy at once, with no wait: its
-// not-watched picture, so labelled, and the album's later items busy at
+// One whose sender's own place is taken, by that sender's video elsewhere
+// that waits for a slot or is being watched, is busy at once, with no wait:
+// its not-watched picture, so labelled, and the album's later items busy at
 // once, as after an item whose wait ran out. It asked for its place, so it
-// is charged as such an item is.
+// is charged as such an item is. A sender chat's album's item waits for the
+// shared place instead, each item with a deadline of its own, behind every
+// other group's and channel's post that asked before it: another chat's
+// post that came while one item was watched takes the place before the
+// album's next item (HC2-14). One whose deadline runs out there is busy as
+// one whose wait for the slot ran out, the album's later items with it.
 func (b *Bot) prepareAlbumVideo(ctx context.Context, row Message, item *models.Message, w watchable, key limitKey, av *albumVideoItems) (albumPicture, error) {
 	if err := b.mediaItemLive(row, item.ID, beforeFetch); err != nil {
 		return albumPicture{}, err // gone before its turn: it costs nothing, and what the admission paid goes to the next item
@@ -1595,18 +1730,14 @@ func (b *Bot) prepareAlbumVideo(ctx context.Context, row Message, item *models.M
 	if !refused {
 		job, err := b.takeVideoSlot(ctx, row.conv(), row.ID, false, videoPerson{id: key.user, senderChat: w.SenderChat})
 		switch {
-		case errors.Is(err, errVideoPlaceTaken):
+		case errors.Is(err, errVideoPlaceTaken), errors.Is(err, errVideoBusy):
+			// err says what it waited for, or whose place was taken
 			InfoLogger.Printf("[%s] video item %d of album row %d in chat %v not watched: %v",
 				b.config.ID, item.ID, row.ID, row.conv(), err)
 			prep = videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.FileSize, videoBusy)}
 			av.busy = true // the album's next items are busy at once
-		case errors.Is(err, errVideoBusy):
-			InfoLogger.Printf("[%s] video item %d of album row %d in chat %v not watched: no video job slot came free within %v",
-				b.config.ID, item.ID, row.ID, row.conv(), videoSlotWait)
-			prep = videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.FileSize, videoBusy)}
-			av.busy = true // the album's next items are busy at once
 		case err != nil:
-			InfoLogger.Printf("[%s] video item %d of album row %d in chat %v not watched: its update ended while it waited for a slot",
+			InfoLogger.Printf("[%s] video item %d of album row %d in chat %v not watched: its update ended while it waited for its place in line or a slot",
 				b.config.ID, item.ID, row.ID, row.conv())
 			return albumPicture{}, err
 		default:
