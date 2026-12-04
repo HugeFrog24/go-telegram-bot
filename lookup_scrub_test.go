@@ -606,6 +606,83 @@ func TestGetAnthropicResponse_ADeadFrameAheadOfARedactedThinkingBlockRestartsThe
 	assert.NotContains(t, logged.String(), "taken out of the call")
 }
 
+// pausedStep is a stream whose response runs a server tool (web search)
+// after a thinking block (text think) when think is not "", and pauses
+// (pause_turn).
+func pausedStep(think string) []string {
+	var parts [][]string
+	if think != "" {
+		parts = append(parts, evThinkingBlock(0, think))
+	}
+	return evStream(append(parts, evServerToolBlock(len(parts)), evMessageEnd("pause_turn"))...)
+}
+
+// B1R2-F1 (scoped hc2b1 round 2, F1; its probe P_pause, adopted): the rule
+// for thinking blocks (lastThinking) counts a thinking block in a paused
+// response (pause_turn) as it counts one in a response that called a tool.
+// Step 1 looks at v1, its response thinking or not; request 1's response
+// runs a server tool and pauses, thinking or not; v1 dies as request 1
+// comes, which carried its frame. Before request 2, v1's frame sits before
+// the paused message. A thinking block in the paused message puts the
+// frame at or before resumed's last thinking block: the call restarts, and
+// request 2 holds the history alone. A thinking block only in step 1's
+// response puts it after: it comes out in place, and the pause goes back as
+// it was. The API (thinkingAPI) refuses nothing, and the record names v1,
+// which request 1 carried.
+func TestGetAnthropicResponse_ADeadFrameAheadOfAPausedResponsesThinkingBlock(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for name, c := range map[string]struct {
+		first, paused string
+		restart       bool
+	}{
+		"thinking in both":                    {"look at v1", "search too", true},
+		"thinking only in the paused message": {"", "search too", true},
+		"thinking only before the step":       {"look at v1", "", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var b *Bot
+			var v1 Video
+			api := &thinkingAPI{
+				streams: [][]string{
+					thinkingStep(c.first, "toolu_a_1", frameAt("v1", 1, 1, 1)),
+					pausedStep(c.paused),
+					answer("Seen."),
+				},
+				hooks: map[int]func(){1: func() { b.buryMessages(shopChat, []int{v1.TelegramMessageID}) }},
+			}
+			b = lookupBot(t, nil)
+			b.anthropicClient = api.client(t)
+			logged := captureInfoLocked(t)
+			_ = captureErrors(t)
+			standInLookupTools(t)
+			b.getOrCreateChatMemory(shopChat)
+			v1, _ = standInVideo(t, b, shopChat, 10)
+
+			reply, record, err := askWithHistory(t, b, shopChat, "look")
+
+			require.NoError(t, err)
+			assert.Equal(t, "Seen.", reply)
+			require.Equal(t, 3, api.count())
+			assert.Empty(t, api.refusals())
+			assert.Equal(t, "v1 0:01.0 (1 frame)", record)
+			third := string(api.body(t, 2))
+			if c.restart {
+				assert.NotContains(t, third, "toolu_a_1", "restarted: the history alone")
+				assert.NotContains(t, third, "srvtoolu_1")
+				assert.NotContains(t, third, `"type":"thinking"`)
+				assert.Equal(t, 1, strings.Count(logged.String(), "the call restarts"))
+				assert.NotContains(t, logged.String(), "taken out of the call")
+				return
+			}
+			r, _ := api.result(t, 2, "toolu_a_1")
+			assert.Nil(t, r.jpeg(t), "the frame taken out in place")
+			assert.Contains(t, third, "srvtoolu_1", "the pause sent back")
+			assert.Contains(t, third, `"type":"thinking"`)
+			assert.NotContains(t, logged.String(), "the call restarts")
+			assert.Contains(t, logged.String(), "taken out of the call")
+		})
+	}
+}
+
 // The loop's scrub passes sent (scoped hc2b1 P5, adopted in R2-3): a lookup
 // whose video dies before any accepted request carried its frame leaves the
 // record. No thinking block: v1 is deleted while request 1, which carries
