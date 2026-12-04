@@ -369,28 +369,52 @@ func notedRows(t *testing.T, b *Bot) int64 {
 }
 
 // heldVideoPlaces is how many places in the video line are held: the
-// people's own (videoPlaces) and the sender chats' shared ones
-// (senderChatPlaces).
+// people's own and the sender chats' shared ones (videoPlaces).
 func heldVideoPlaces() int {
-	videoPlacesMu.Lock()
-	defer videoPlacesMu.Unlock()
-	return len(videoPlaces) + senderChatPlaces
+	videoPlaces.mu.Lock()
+	defer videoPlaces.mu.Unlock()
+	return len(videoPlaces.people) + videoPlaces.shared
 }
 
 // heldSenderChatPlaces is how many of the sender chats' shared places in
-// the video line are held (senderChatPlaces).
+// the video line are held (videoPlaces).
 func heldSenderChatPlaces() int {
-	videoPlacesMu.Lock()
-	defer videoPlacesMu.Unlock()
-	return senderChatPlaces
+	videoPlaces.mu.Lock()
+	defer videoPlaces.mu.Unlock()
+	return videoPlaces.shared
 }
 
 // placeHeldBy reports whether person id holds a place of their own in the
 // video line (videoPlaces).
 func placeHeldBy(id int64) bool {
-	videoPlacesMu.Lock()
-	defer videoPlacesMu.Unlock()
-	return videoPlaces[id]
+	return placeTakeOf(id) != 0
+}
+
+// placeTakeOf is the number of the take that holds person id's own place
+// in the video line; 0 when none holds it.
+func placeTakeOf(id int64) uint64 {
+	videoPlaces.mu.Lock()
+	defer videoPlaces.mu.Unlock()
+	return videoPlaces.people[id]
+}
+
+// freePersonsPlaceAs is the video line's own free of person id's place, as
+// the take numbered take would free it: what a take's free calls, once,
+// called here with no guard before it.
+func freePersonsPlaceAs(id int64, take uint64) { videoPlaces.freePerson(id, take) }
+
+// strayFreeOfASharedPlace is the video line's own free of one of the sender
+// chats' shared places, with no take behind it.
+func strayFreeOfASharedPlace() { videoPlaces.freeShared() }
+
+// freshVideoPlaces gives the test a video line of its own, with no place
+// held, and puts the process's back at the test's end: a test that frees a
+// place wrongly on purpose leaves nothing to the tests after it.
+func freshVideoPlaces(t *testing.T) {
+	t.Helper()
+	prev := videoPlaces
+	videoPlaces = newVideoLine("video")
+	t.Cleanup(func() { videoPlaces = prev })
 }
 
 // requireJobsFree checks that no video job holds a slot, its person's place

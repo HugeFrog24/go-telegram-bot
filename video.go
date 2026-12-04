@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-telegram/bot/models"
@@ -116,8 +117,9 @@ var videoSlotWait = 5 * time.Minute
 // none (takeVideoSlot).
 var errVideoBusy = errors.New("no video job slot came free in time")
 
-// videoPlaces are the people who have a place in the process's video line:
-// a video job of theirs waits for a video job slot or holds one
+// videoPlaces is the process's video line: the places of the people who
+// have one in it. A person has a place while a video job of theirs waits
+// for a video job slot or holds one
 // (takeVideoSlot), across every chat and every bot of the process, as the
 // slots are the process's. A person is the sender a message's rate limit
 // keys on (limitKey.user: senderOf's id), a Telegram ID being the same
@@ -133,7 +135,7 @@ var errVideoBusy = errors.New("no video job slot came free in time")
 // sender chat is the group itself; a channel's, posting as itself in a
 // group or a forum topic; a linked channel's automatic forward) takes no
 // place of its own: it takes one of the maxSenderChatPlaces places all such
-// posts share (senderChatPlaces), across every chat and every bot of the
+// posts share (videoLine.shared), across every chat and every bot of the
 // process (the user's decision of 2026-11-27, blind Task 6 r5 #1). Sender
 // chats cost nothing to make, so keyed by their own IDs one human with K of
 // them (an anonymous admin of K groups they made, or K channels posting in
@@ -158,15 +160,28 @@ var errVideoBusy = errors.New("no video job slot came free in time")
 // 2026-11-27 on scoped Task 6 r5 F-c). Video stickers take no place: they
 // keep their own pool.
 //
-// A try-take, it adds no wait: videoPlacesMu is a leaf, held for the
+// A try-take, it adds no wait: the line's lock is a leaf, held for the
 // places' read and write alone, so no lock order and no deadlock reasoning
 // changes. A Telegram ID is never 0 (the handler drops a message with no
 // sender), and 0 would be one person as any other ID is.
-var (
-	videoPlacesMu    sync.Mutex
-	videoPlaces      = map[int64]bool{}
-	senderChatPlaces int // the sender chats' shared places taken, maxSenderChatPlaces at most
-)
+var videoPlaces = newVideoLine("video")
+
+// videoLine is the places held in the process's video line (videoPlaces):
+// each person's own, one at most, and the sender chats' shared ones,
+// maxSenderChatPlaces at most. take takes a place and returns what frees
+// it; nothing else frees one. mu is a leaf.
+type videoLine struct {
+	what   string // what its jobs watch, for its log lines: "video"
+	mu     sync.Mutex
+	people map[int64]uint64 // each person's own place: the number of the take that holds it
+	shared int              // the sender chats' shared places taken, maxSenderChatPlaces at most
+	takes  uint64           // how many takes of a person's place there were: the last one's number
+}
+
+// newVideoLine is a line with no place held, whose jobs watch what.
+func newVideoLine(what string) *videoLine {
+	return &videoLine{what: what, people: map[int64]uint64{}}
+}
 
 // maxSenderChatPlaces is how many places in the video line every sender
 // chat's post shares (videoPlaces): one, so all groups' and channels' posts
@@ -174,7 +189,7 @@ var (
 const maxSenderChatPlaces = 1
 
 // videoPerson is whose place in the video line a video job takes
-// (takeVideoPlace): its sender's own, by id (senderOf's, limitKey.user), or,
+// (videoLine.take): its sender's own, by id (senderOf's, limitKey.user), or,
 // for a sender chat's post (senderChat: the message's sender_chat, which
 // senderOf keys on), one of the sender chats' shared places.
 type videoPerson struct {
@@ -219,37 +234,77 @@ func (senderChatPlaceTakenError) Error() string {
 // Is reports errVideoPlaceTaken as its own (errors.Is).
 func (senderChatPlaceTakenError) Is(target error) bool { return target == errVideoPlaceTaken }
 
-// takeVideoPlace takes person's place in the video line (videoPlaces): their
-// own, or one of the sender chats' shared places for a sender chat's post.
-// It reports whether it did: false, at once, when it is taken (every shared
-// one, for a sender chat's post). It never waits.
-func takeVideoPlace(person videoPerson) bool {
-	videoPlacesMu.Lock()
-	defer videoPlacesMu.Unlock()
+// take takes person's place in the line: their own, or one of the sender
+// chats' shared places for a sender chat's post. It never waits: when the
+// place is taken (every shared one, for a sender chat's post) it returns
+// errVideoPlaceTaken (errSenderChatPlaceTaken) at once. Else it returns the
+// place's free, which frees it once (freedOnce).
+func (l *videoLine) take(person videoPerson) (free func(), err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if person.senderChat {
-		if senderChatPlaces >= maxSenderChatPlaces {
-			return false
+		if l.shared >= maxSenderChatPlaces {
+			return nil, errSenderChatPlaceTaken
 		}
-		senderChatPlaces++
-		return true
+		l.shared++
+		return l.freedOnce(l.freeShared), nil
 	}
-	if videoPlaces[person.id] {
-		return false
+	if l.people[person.id] != 0 {
+		return nil, errVideoPlaceTaken
 	}
-	videoPlaces[person.id] = true
-	return true
+	l.takes++
+	take := l.takes
+	l.people[person.id] = take
+	return l.freedOnce(func() { l.freePerson(person.id, take) }), nil
 }
 
-// freeVideoPlace frees the place in the video line takeVideoPlace took for
-// person.
-func freeVideoPlace(person videoPerson) {
-	videoPlacesMu.Lock()
-	defer videoPlacesMu.Unlock()
-	if person.senderChat {
-		senderChatPlaces--
-		return
+// freedOnce is free, a take's free of its place, made to run at most once,
+// whoever calls it and however often (HC2-15; blind Task 6 r6 #2). No job
+// frees its place twice (takeSlot's ways out with no slot; endWork, once),
+// so a second call is a bug somewhere: it frees nothing and is logged.
+// Unguarded, it would free the shared place that another sender chat's job
+// took meanwhile, and two posts would then hold it at once.
+func (l *videoLine) freedOnce(free func()) func() {
+	var freed atomic.Bool
+	return func() {
+		if freed.Swap(true) {
+			ErrorLogger.Printf("%s line: a place was freed a second time: nothing is freed", l.what)
+			return
+		}
+		free()
 	}
-	delete(videoPlaces, person.id)
+}
+
+// freeShared frees one of the sender chats' shared places. With none held
+// it is refused and logged, and frees nothing (HC2-15; scoped Task 6 r6
+// F-4): the count never goes below 0, where one post more than
+// maxSenderChatPlaces would hold a place until the process's restart.
+func (l *videoLine) freeShared() {
+	l.mu.Lock()
+	held := l.shared > 0
+	if held {
+		l.shared--
+	}
+	l.mu.Unlock()
+	if !held {
+		ErrorLogger.Printf("%s line: a shared place was freed while none is held: nothing is freed", l.what)
+	}
+}
+
+// freePerson frees person id's own place, which the take numbered take
+// holds. When that take does not hold it (it was freed already, or the
+// person's next job took it since), it is refused and logged, and frees
+// nothing: a job's free never removes the place of its person's next job.
+func (l *videoLine) freePerson(id int64, take uint64) {
+	l.mu.Lock()
+	held := l.people[id] == take
+	if held {
+		delete(l.people, id)
+	}
+	l.mu.Unlock()
+	if !held {
+		ErrorLogger.Printf("%s line: a person's place was freed that its job does not hold: nothing is freed", l.what)
+	}
 }
 
 // maxStickerJobs is how many video stickers' jobs hold a download at once
@@ -929,13 +984,11 @@ func (b *Bot) heldConversation(k convKey, row uint) *videoJob {
 // a panic's way out ended the job), or as its wait ends with no slot, at
 // the deadline or with ctx. So no place outlives its job.
 func (b *Bot) takeVideoSlot(ctx context.Context, k convKey, row uint, conversation bool, person videoPerson) (*videoJob, error) {
-	if !takeVideoPlace(person) {
-		if person.senderChat {
-			return nil, errSenderChatPlaceTaken
-		}
-		return nil, errVideoPlaceTaken
+	freePlace, err := videoPlaces.take(person)
+	if err != nil {
+		return nil, err
 	}
-	return b.takeSlot(ctx, k, row, conversation, videoJobSlots, func() { freeVideoPlace(person) })
+	return b.takeSlot(ctx, k, row, conversation, videoJobSlots, freePlace)
 }
 
 // takeSlot is takeVideoSlot with a slot of the pool slots: the video jobs'

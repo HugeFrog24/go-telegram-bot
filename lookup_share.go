@@ -124,7 +124,7 @@ type lookupShareLedger struct {
 // the lookups of that person's own turns are charged to, whoever's video
 // they look into. It is one across every chat and every bot of the
 // process, as the slot is: keyed as a video's place in line is
-// (videoPerson, takeVideoPlace; shareKey), never by a bot's own limits'
+// (videoPerson, videoLine.take; shareKey), never by a bot's own limits'
 // key. It is in memory alone: a restart starts everyone with a full
 // share. No one is exempt, as an asker or as a video's sender: an admin
 // and an owner included. In a Business chat both are the customer, whose
