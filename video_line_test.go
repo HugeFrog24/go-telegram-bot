@@ -500,6 +500,71 @@ func TestVideoPlace_APersonsVideoGoesAheadOfSenderChatsWaitingAtThePlace(t *test
 	requireJobsFree(t, b)
 }
 
+// HC2-14, what a waiting post holds: its conversation's video job, and so
+// only one post of a conversation stands at the shared place at a time. On
+// a "2-CPU" sizing (one video job), the slot wait's deadline 3 s: while an
+// anonymous admin's video in one group renders, holding the shared place, a
+// channel's post in a second group waits for the place. A member's own
+// video sent there meanwhile, and then a member's video sticker, wait behind
+// it in their conversation: neither takes a place in its line, and nothing
+// of them is fetched. Their own deadlines have not begun: once the post's
+// ran out (busy), the member's video takes its place and waits for the
+// slot, and gets it more than a slot wait after it was sent; it is watched,
+// and the sticker after it.
+func TestVideoPlace_APostWaitingForTheSharedPlaceHoldsItsConversation(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const wait = 3 * time.Second
+	hostSizedFor(t, 2)
+	require.Equal(t, 1, cap(videoJobSlots), "2 CPUs: one video job")
+	shortSlotWait(t, wait)
+	b, _, _, files := videoTurnBot(t)
+	_ = captureInfo(t)
+	tools := standInVideoTools(t)
+	renders := holdRenders(t, tools, files, 260, 261, 262)
+	m := &models.User{ID: 9886, Username: "m"}
+	groupA := models.Chat{ID: -1009886, Type: models.ChatTypeSupergroup}
+	groupB := models.Chat{ID: -1009887, Type: models.ChatTypeSupergroup}
+	channel := &models.Chat{ID: -1009888, Type: models.ChatTypeChannel, Title: "c"}
+	for _, name := range []string{"v260", "v261", "v262", "s263"} {
+		files.put(name, standInClip)
+	}
+
+	first := sendIn(context.Background(), b, anonymousVideoIn(groupA, 260))
+	require.Equal(t, 260, await(t, renders.began, "the anonymous admin's video's render"))
+	post := sendIn(context.Background(), b, channelVideoIn(groupB, 0, channel, 261))
+	require.Eventually(t, func() bool { return sharedPlaceWaiters() == 1 }, 10*time.Second, time.Millisecond, "the channel's post waits for the shared place")
+	sent := time.Now()
+	video := sendIn(context.Background(), b, videoIn(groupB, m, 262))
+	requireQueued(t, b, chatKey(groupB.ID), 1)
+	sticker := sendIn(context.Background(), b, stickerIn(groupB, 0, m, 263))
+	requireQueued(t, b, chatKey(groupB.ID), 2)
+	time.Sleep(300 * time.Millisecond) // behind the post, they stay where they are
+	assert.Equal(t, 2, queuedVideoJobs(b, chatKey(groupB.ID)), "the member's video and sticker wait for their conversation's job")
+	assert.False(t, placeHeldBy(m.ID), "the member's video has no place in the video line yet")
+	assert.Zero(t, heldStickerPlaces(), "nor the sticker one in the stickers'")
+	assert.Equal(t, 1, sharedPlaceWaiters(), "one post of the conversation stands at the shared place")
+	assert.Zero(t, files.gotten("v261")+files.gotten("v262")+files.gotten("s263"), "nothing of the three is fetched")
+
+	await(t, post, "the channel's post's update: busy at its deadline")
+	assert.Equal(t, []MediaNote{{TelegramMessageID: 261, Note: placeBusy}}, rowOf(t, b, chatKey(groupB.ID), 261).MediaNotes, "the post is busy")
+	require.Eventually(t, func() bool { return placeHeldBy(m.ID) }, 10*time.Second, time.Millisecond, "the member's video takes its place now, and waits for the slot")
+	time.Sleep(500 * time.Millisecond)
+	require.Greater(t, time.Since(sent), wait, "by now it was sent more than a slot wait ago")
+	renders.next(t) // the first ends: the slot to the member's video
+	require.Equal(t, 262, await(t, renders.began, "the member's video's render"), "its own deadline began when the post's wait ended")
+	renders.rest()
+
+	for _, done := range []<-chan struct{}{first, video, sticker} {
+		await(t, done, "an update")
+	}
+	waitAllIdle(t, b)
+	watchedNotBusy(t, b, chatKey(groupA.ID), 260)
+	watchedNotBusy(t, b, chatKey(groupB.ID), 262)
+	row := rowOf(t, b, chatKey(groupB.ID), 263)
+	assert.Equal(t, []string{stickerWatched}, row.ImageLabels, "the sticker is watched")
+	assert.Nil(t, row.MediaNotes)
+	requireJobsFree(t, b)
+}
+
 // HC2-14, an album: its items take the shared place one at a time, each
 // behind whoever asked before it. An anonymous admin's album of two videos
 // in one group; while its first item renders, a channel's post in another
