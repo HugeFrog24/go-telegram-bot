@@ -230,6 +230,43 @@ func TestViewFrames_APersonWhoseAskersShareIsUsedUpStillHasTheirVideosLookedAt(t
 	assert.InDelta(t, 2.5, shareLeft(hers), 1e-9, "her asker's share only refilled: 30 s on")
 }
 
+// The scoped re-check of round 3's probe (probes/hc2-B2b-r3-scoped:
+// TestScopedB2bR3_APersonWhoseVideosShareIsUsedUpLooksAtAnothersVideo),
+// adopted (round 4, R4-1). A person whose videos' share other people's
+// lookups have used up still looks at another person's video, on their
+// own asker's share: the videos' share a lookup reads is its video's
+// sender's, never its asker's own. Both are ordinary people, in one
+// group; ...AnOrdinaryAskerDrawsOnTheSenderChatsVideosShare holds the
+// same for the sender chats' bucket.
+func TestViewFrames_APersonWhoseVideosShareIsUsedUpStillLooksAtAnothersVideo(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	freshLookupShares(t)
+	_ = captureInfoLocked(t)
+	tools := standInLookupTools(t)
+	holdsSlot(tools, 20*time.Second)
+	b := lookupBot(t, nil)
+	k := chatKey(groupChatID)
+	standInVideoFrom(t, b, k, 1, mallory.ID) // v1: Mallory's
+	standInVideoFrom(t, b, k, 2, alice.ID)   // v2: Alice's
+	hers, alices := lookupPerson(mallory.ID), lookupPerson(alice.ID)
+	lookupVideoShares.charge(hers, lookupShareSize*time.Second, lookupShareClock())
+	require.Equal(t, 0.0, videoShareLeft(hers), "Mallory's videos' share is used up")
+
+	text, budget := lookAt(t, b, k, alice.ID, "v1")
+	assert.Equal(t, couldNotV1, text, "another person's lookup of her video is refused")
+	assert.False(t, budget.refused)
+	assert.Zero(t, sharesHeld(), "and charged to no one")
+	assert.Zero(t, tools.renders.Load())
+
+	text, budget = lookAt(t, b, k, mallory.ID, "v2")
+	assert.Equal(t, lookedAt, text, "her own lookup of another person's video runs")
+	assert.Equal(t, 1, budget.used)
+	assert.Equal(t, 280.0, shareLeft(hers), "charged to her asker's share")
+	assert.Equal(t, 280.0, videoShareLeft(alices), "and to the video's sender's videos' share")
+	assert.InDelta(t, 20.0/12, videoShareLeft(hers), 1e-9, "her own videos' share only refilled meanwhile")
+	assert.Equal(t, lookupShareSize, shareLeft(alices), "the video's sender's asker's share is untouched")
+	assert.Equal(t, int32(1), tools.renders.Load())
+}
+
 // Once a video's sender has nothing of their videos' share left, that
 // video's lookups are refused for everyone else, before the slot (the
 // test holds it: a lookup that asked for it would wait out its deadline,
