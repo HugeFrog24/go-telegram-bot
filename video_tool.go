@@ -26,8 +26,9 @@ import (
 // model's call stops its response (stop_reason tool_use); the turn's loop
 // (getAnthropicResponse) answers every call in order (runClientTools),
 // each with a text and, on success, the image, inline in base64, and asks
-// again, within a budget of lookups (max_lookups: once it is used up, the
-// next request has tools off) and a cap on round trips (maxToolSteps).
+// again, within a budget of lookups (max_lookups: once a call past it is
+// refused, the next request has tools off) and a cap on round trips
+// (maxToolSteps).
 // Nothing of the exchange is stored, the frames least of all: the turn's
 // reply is its answer alone, as ever, and its row carries only a short
 // record, for the model alone, of the frames the call looked at
@@ -227,9 +228,9 @@ func (l *lookupBudget) take() bool {
 // the budget (lookup, outcomeBudget), or a call of an unknown tool once the
 // budget is used up (runClientTools, R2-1). The request after the step it
 // was refused in has the call's tools off, and is its last
-// (clientToolStep, HC2-8). These are the only refusals that turn the tools
-// off: batch B2b's refusal for a person's share of the lookups (HC2-7)
-// calls it too.
+// (clientToolStep, HC2-8). These are, for now, the only refusals that
+// turn the tools off: batch B2b's refusal for a person's share of the
+// lookups (HC2-7) will call it too.
 func (l *lookupBudget) refuse() {
 	l.refused = true
 }
@@ -834,10 +835,11 @@ func capResults(msg anthropic.BetaMessage) []anthropic.BetaContentBlockParamUnio
 // is refused, which turns them off. A response that still asks for tools
 // after a request with tool_choice none, whichever rule set it, ends the
 // call with what it has, so one request at most follows the step that
-// turned them off (its own pause continuations, self-heals and records
-// retry aside), and a model that never stops asking still makes
-// maxToolSteps+2 requests at most. A response that stopped for tool use
-// with no client call in it ends the call too.
+// turned them off (its own pause continuations, self-heals, records retry
+// and a request built again after a stopped resend aside), and a model
+// that never stops asking still makes maxToolSteps+2 requests at most. A
+// response that stopped for tool use with no client call in it ends the
+// call too.
 func (b *Bot) clientToolStep(ctx context.Context, k convKey, msg anthropic.BetaMessage, budget *lookupBudget, step int,
 	params *anthropic.BetaMessageNewParams) ([]anthropic.BetaContentBlockParamUnion, bool) {
 	if params.ToolChoice.OfNone != nil {

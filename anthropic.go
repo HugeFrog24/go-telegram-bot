@@ -270,8 +270,9 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 		}
 		params.Messages = append(slices.Clip(history), resumed...)
 		if params.ToolChoice.OfNone != nil {
-			// A tools-off request (the step cap's, a refusal's, and the
-			// pause continuations, heals and records retry after either)
+			// A tools-off request (the step cap's, a refusal's, and, after
+			// either, the pause continuations, heals, records retry and
+			// requests built again after a stopped resend)
 			// carries no cache breakpoint on its messages (HC2-8): its
 			// changed tool_choice voids the cached message blocks, so one
 			// would write them, at the write premium, for no request to
