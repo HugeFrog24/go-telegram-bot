@@ -3,11 +3,13 @@ package main
 // H-C2 batch B2b, HC2-7: a person's share of the one lookup slot
 // (lookupShares): 300 slot-seconds, refilling at 300 an hour; charged the
 // time a lookup held the slot, never its wait; refused before the slot
-// once it is used up, which turns the call's tools off; keyed across every
-// bot as a video's place in line is.
+// once it is used up, with a text that names no person, the call's tools
+// left on (batch B2b round 2, R2-2); keyed across every bot as a video's
+// place in line is.
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -195,8 +197,8 @@ func TestTurnLookupPerson(t *testing.T) {
 // little left and takes her balance below 0. Her next is refused, at once,
 // before the slot (which the test holds, so a lookup that asked for it
 // would wait), with the fixed text; it used one of its call's lookups, as
-// every call does, and it is a refusal for good. Through the other bot she
-// is refused too: the share is hers across every bot. Bob is served
+// every call does, and it leaves the call's tools on (R2-2). Through the
+// other bot she is refused too: the share is hers across every bot. Bob is served
 // through either. Nothing rendered for the refused. Her share refills with
 // the clock: still none at 0 or less, one again above it, and full, and
 // off the ledger, in time.
@@ -225,7 +227,7 @@ func TestViewFrames_APersonsShareOfTheLookupSlot(t *testing.T) { //NOSONAR go:S1
 	text, budget := lookAs(t, first, k, ann)
 	assert.Equal(t, lookupShareUsed, text, "refused before the slot")
 	assert.Equal(t, 1, budget.used, "it used one of the call's lookups")
-	assert.True(t, budget.refused, "a refusal for good")
+	assert.False(t, budget.refused, "not a refusal for good: the tools stay on")
 	text, _ = lookAs(t, second, k, ann)
 	assert.Equal(t, lookupShareUsed, text, "the same person through the other bot")
 	<-lookupSlots
@@ -414,15 +416,20 @@ func TestHandleUpdate_ATurnsLookupsAreChargedToItsSender(t *testing.T) { //NOSON
 	}
 }
 
-// A share's refusal turns the call's tools off, and is the call's last
-// step: step 1's two lookups are both refused for the person's share (each
-// uses one of the call's lookups), request 2 has tool_choice none, and its
-// answer is the reply. Nothing rendered.
-func TestGetAnthropicResponse_AShareRefusalTurnsTheToolsOff(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+// R2-2 (blind hc2b2b #6 and #5; the controller's ruling, which reversed
+// batch B2b's): a share's refusal leaves the call's tools on. Step 1's two
+// lookups are both refused for the person's share (each uses one of the
+// call's lookups), with a text that names no person. Request 2 keeps
+// tool_choice as it was, its tools, and its cache breakpoints (the system
+// prompt's, and the newest result's on its messages), so the model can
+// still search the web there, and reads the cache; its answer is the
+// reply. Nothing rendered.
+func TestGetAnthropicResponse_AShareRefusalLeavesTheToolsOn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	freshLookupShares(t)
 	stub := newAnthropicStub(t, callsOf("toolu_a", viewFramesToolName, frameAt("v1", 1, 1, 1), frameAt("v1", 2, 2, 1)),
 		answer("From what I saw before: a cat."), answer("never asked"))
 	b := lookupBot(t, stub)
+	b.config.SystemPrompts = map[string]string{"custom_instructions": "be helpful"}
 	logged := captureInfoLocked(t)
 	tools := standInLookupTools(t)
 	standInVideo(t, b, chatKey(42), 10)
@@ -436,13 +443,62 @@ func TestGetAnthropicResponse_AShareRefusalTurnsTheToolsOff(t *testing.T) { //NO
 	results := toolResultsOf(t, stub, 1)
 	require.Len(t, results, 2)
 	for _, r := range results {
-		assert.Equal(t, "this person has used their share of frame lookups for now; answer from what you have already seen", r.text())
+		assert.Equal(t, "frame lookups are not available just now; answer from what you have already seen", r.text())
 		assert.True(t, r.IsError)
 	}
-	assert.Empty(t, requestOf(t, stub, 0).ToolChoice)
-	assert.JSONEq(t, `{"type":"none"}`, string(requestOf(t, stub, 1).ToolChoice), "the tools off for the request after")
+	first, second := requestOf(t, stub, 0), requestOf(t, stub, 1)
+	assert.Empty(t, first.ToolChoice)
+	assert.Empty(t, second.ToolChoice, "the tools on for the request after")
+	assert.Equal(t, first.Tools, second.Tools, "the tools kept")
+	assert.Equal(t, 1, cacheBreakpointsIn(t, stub.body(t, 1), "messages"), "it reads the cache: the newest result's breakpoint")
+	assert.NotEmpty(t, results[1].CacheControl, "on the newest tool_result")
+	assert.Equal(t, 1, cacheBreakpointsIn(t, stub.body(t, 1), "system"), "the system prompt's kept")
 	assert.Zero(t, tools.renders.Load())
 	assert.Equal(t, 2, strings.Count(logged.String(), ": share used ("), "each call's log line names the outcome")
+}
+
+// R2-2: a model that asks for a lookup again after each share refusal is
+// bounded as one that only asks for lookups is (HC2-8;
+// ToolsStayOnTillALookupPastTheBudget's "it calls again twice", 4
+// requests): each refused lookup uses one of the call's lookups. With
+// max_lookups 2, requests 2 and 3 have the tools on, each after a share
+// refusal; step 3's lookup is past the budget ("lookup budget used up"),
+// which turns the tools off for request 4, the call's last: the response
+// that asks again all the same ends the call. 4 requests, nothing
+// rendered, no share charged.
+func TestGetAnthropicResponse_AModelThatAsksAgainAfterEachShareRefusalMakesFourRequests(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	freshLookupShares(t)
+	var streams [][]string
+	for i := range 6 {
+		streams = append(streams, callsOf(fmt.Sprintf("toolu_%d", i), viewFramesToolName, frameAt("v1", 1, 1, 1)))
+	}
+	stub := newAnthropicStub(t, streams...)
+	b := lookupBot(t, stub)
+	b.video.MaxLookups = 2
+	_ = captureInfoLocked(t)
+	_ = captureErrors(t)
+	tools := standInLookupTools(t)
+	standInVideo(t, b, chatKey(42), 10)
+	useUpShare(t, b, Video{})
+	before := shareLeft(lookupPerson(0))
+
+	reply, err := askAbout(t, b, chatKey(42), "look", replySinks{})
+
+	assert.EqualError(t, err, emptyStreamError("tool_use", "", 0, defaultMaxTokens).Error(), "nothing written: the usual empty reply")
+	assert.Empty(t, reply)
+	require.Len(t, stub.requestBetas(), 4, "B2a's count for a model that only asks for lookups")
+	for i := 1; i <= 2; i++ {
+		assert.Empty(t, requestOf(t, stub, i).ToolChoice, "request %d: the tools on after a share refusal", i+1)
+		results := toolResultsOf(t, stub, i)
+		require.Len(t, results, 1)
+		assert.Equal(t, lookupShareUsed, results[0].text())
+	}
+	assert.JSONEq(t, `{"type":"none"}`, string(requestOf(t, stub, 3).ToolChoice), "a lookup past the budget: tools off")
+	last := toolResultsOf(t, stub, 3)
+	require.Len(t, last, 1)
+	assert.Equal(t, fmt.Sprintf(lookupBudgetUsed, 2), last[0].text())
+	assert.Zero(t, tools.renders.Load()+tools.probes.Load(), "nothing ran")
+	assert.Equal(t, before, shareLeft(lookupPerson(0)), "a refusal costs no share")
 }
 
 // A rollback hands back no share: v1's and v2's lookups each hold the slot

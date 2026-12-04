@@ -926,7 +926,7 @@ func TestRunClientTools_FixedTexts(t *testing.T) { //NOSONAR go:S100 -- undersco
 		"invalid input":          {input: frameAt("v1", -1, 1, 1), want: "invalid input: start and end must be seconds, 0 or more"},
 		"a DB error":             {input: frameAt("v1", 1, 1, 1), want: "video v1 is no longer available", setUp: closeTheDB},
 		"the person's share used": {input: frameAt("v1", 1, 1, 1), setUp: useUpShare,
-			want: "this person has used their share of frame lookups for now; answer from what you have already seen"},
+			want: "frame lookups are not available just now; answer from what you have already seen"},
 		"its keyframes too far apart": {input: frameAt("v1", 1, 1, 1), setUp: func(t *testing.T, b *Bot, v Video) { withKeyframeGap(t, b, v, 21.0) },
 			want: "video v1 cannot be looked at frame by frame; answer from its sheet"},
 	} {
@@ -947,7 +947,7 @@ func TestRunClientTools_FixedTexts(t *testing.T) { //NOSONAR go:S100 -- undersco
 
 			require.Len(t, views, 1)
 			assert.Equal(t, c.want, views[0].text())
-			assert.Equal(t, !strings.HasPrefix(c.want, "frame"), views[0].IsError)
+			assert.Equal(t, !gaveFrames(c.want), views[0].IsError)
 			for _, leak := range []string{"bc1", shopChat.String(), fmt.Sprint(customer.ID), v.Path, filepath.Dir(v.Path), "SECRET", "exit", "EIO",
 				"entries", "Landlock", "database", "sql", "deadline", "/"} {
 				assert.NotContains(t, views[0].text(), leak)
@@ -957,6 +957,12 @@ func TestRunClientTools_FixedTexts(t *testing.T) { //NOSONAR go:S100 -- undersco
 			}
 		})
 	}
+}
+
+// gaveFrames reports whether text is a successful lookup's (lookupFrame,
+// lookupFrames): the share's refusal begins with "frame" too.
+func gaveFrames(text string) bool {
+	return strings.HasPrefix(text, "frame at ") || strings.HasPrefix(text, "frames at ")
 }
 
 // expire moves b's clock past v's expiry.
@@ -1910,9 +1916,9 @@ func TestGetAnthropicResponse_AnUnknownToolTurnsToolsOffOnlyPastTheBudget(t *tes
 }
 
 // R2-3 (scoped hc2b2a, finding 1: its probe ARefusalForAnotherReason
-// LeavesTheToolsOn, adopted and widened; HC2-7 added the share's refusal,
-// which changed its name): every outcome of a lookup but the two refusals
-// for good leaves the tools on, a refusal for another reason among them.
+// LeavesTheToolsOn, adopted and widened; HC2-7 gave it its name): every
+// outcome of a lookup but the budget's leaves the tools on, a refusal for
+// another reason among them.
 // One lookup, one step: the request after it keeps tool_choice as it was,
 // whatever the lookup came to: a bad argument (check's, or sheet's for the
 // video's length), a ref of no video, a video expired, a database error,
@@ -1920,10 +1926,11 @@ func TestGetAnthropicResponse_AnUnknownToolTurnsToolsOffOnlyPastTheBudget(t *tes
 // (the first live check) or during it (the second), no frame at that
 // time, a render that failed, its file gone at the render, an image over
 // its byte cap at both qualities, a video whose keyframes lie too far
-// apart (HC2-9), and a success with lookups left, of one frame or of a
-// sheet. Only the budget's refusal, a lookup past it, and the refusal for
-// the person's share of the lookup slot (HC2-7) turn them off. The
-// changes the rows make come as the call's first request does (hooks[0]).
+// apart (HC2-9), a lookup refused for its person's share of the lookup
+// slot (HC2-7; batch B2b round 2, R2-2), and a success with lookups left,
+// of one frame or of a sheet. Only the budget's refusal, a lookup past
+// it, turns them off. The changes the rows make come as the call's first
+// request does (hooks[0]).
 func TestGetAnthropicResponse_WhichLookupOutcomesTurnTheToolsOff(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	toolFailed := fmt.Errorf("%w: %w", errToolFailed, &toolError{tool: "ffmpeg", err: errors.New("exit status 1")})
 	bury := func(b *Bot, v Video) { b.buryMessages(shopChat, []int{v.TelegramMessageID}) }
@@ -1953,7 +1960,7 @@ func TestGetAnthropicResponse_WhichLookupOutcomesTurnTheToolsOff(t *testing.T) {
 		"a success, lookups left":         {input: frameAt("v1", 1, 1, 1), want: "frame at 0:01.0, lookups left: 5"},
 		"a sheet's success, lookups left": {input: frameAt("v1", 0, 4, 3), want: "frames at 0:00.0–0:02.7, lookups left: 5"},
 		"past the budget":                 {input: frameAt("v1", 1, 1, 1), noLookups: true, want: fmt.Sprintf(lookupBudgetUsed, 0), off: true},
-		"its person's share used up":      {input: frameAt("v1", 1, 1, 1), atFirst: useUpShare, want: lookupShareUsed, off: true},
+		"its person's share used up":      {input: frameAt("v1", 1, 1, 1), atFirst: useUpShare, want: lookupShareUsed},
 	} {
 		t.Run(name, func(t *testing.T) {
 			freshLookupShares(t)
@@ -1992,7 +1999,7 @@ func TestGetAnthropicResponse_WhichLookupOutcomesTurnTheToolsOff(t *testing.T) {
 			require.Equal(t, 2, api.count(), "the step, and the request after it")
 			result, _ := api.result(t, 1, "toolu_a_1")
 			assert.Equal(t, c.want, result.text())
-			assert.Equal(t, !strings.HasPrefix(c.want, "frame"), result.IsError)
+			assert.Equal(t, !gaveFrames(c.want), result.IsError)
 			var req requestView
 			require.NoError(t, json.Unmarshal(api.body(t, 1), &req))
 			if c.off {
@@ -2090,8 +2097,8 @@ func TestWithoutBreakpoints_TakesEveryBreakpointOffACopy(t *testing.T) { //NOSON
 // sr1K (scoped r1 F1): a pause_turn after the tools went off keeps them
 // off. With max_lookups 1 and two calls in step 1, the second refused
 // for good, past the budget (HC2-8: of the refusals, only those for good
-// turn them off: this one, an unknown tool's once the budget is used up,
-// and one for a person's share of the lookup slot, HC2-7), request 2 has
+// turn them off: this one, and an unknown tool's once the budget is used
+// up), request 2 has
 // tool_choice none; its response pauses (a server tool's turn), and the
 // continuation, request 3, has tool_choice none too, and no cache
 // breakpoint on its messages either: its answer is the reply, and a
