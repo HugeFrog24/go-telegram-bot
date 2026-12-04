@@ -203,7 +203,8 @@ type chatTurn struct {
 }
 
 // turnKey is the key under which a turn's own context holds the turn
-// (registerTurnLocked), for its lookups (turnLookupScope).
+// (registerTurnLocked), for its lookups (turnLookupScope,
+// turnLookupPerson).
 type turnKey struct{}
 
 // earliest is the lowest of the non-zero sequences, or 0 when all are zero.
@@ -430,6 +431,30 @@ func (b *Bot) turnLookupScope(ctx context.Context) *lookupScope {
 	b.turnsMu.Lock()
 	defer b.turnsMu.Unlock()
 	return turn.lookupScope
+}
+
+// turnLookupPerson is whose share of the lookup slot the lookups of the
+// turn whose own context ctx is are charged to (HC2-7; lookupShares),
+// under turnsMu: the sender of the message the turn answers, as the turn
+// has it on record (a media turn's message's, mediaFrom; any other turn's
+// request's, req.userID, which a rerun carries with its request), keyed
+// as a video's sender is (lookupPerson). It rides the turn's own context
+// with the turn's lookupScope (turnKey), so no caller hands it on. A turn
+// that answers several people's messages at once (a group's burst) is
+// its request's sender's: the newest message's (pendingIntake). A context
+// of no turn's, and a turn with no sender on record (a test's), is the
+// person with id 0's, one person as any other: no lookup is exempt.
+func (b *Bot) turnLookupPerson(ctx context.Context) videoPerson {
+	turn, inTurn := ctx.Value(turnKey{}).(*chatTurn)
+	if !inTurn {
+		return lookupPerson(0)
+	}
+	b.turnsMu.Lock()
+	defer b.turnsMu.Unlock()
+	if turn.mediaFrom != 0 {
+		return lookupPerson(turn.mediaFrom)
+	}
+	return lookupPerson(turn.req.userID)
 }
 
 // turnLookupNote is the record of the frame lookups of turn's last call of

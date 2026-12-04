@@ -27,8 +27,9 @@ import (
 // (getAnthropicResponse) answers every call in order (runClientTools),
 // each with a text and, on success, the image, inline in base64, and asks
 // again, within a budget of lookups (max_lookups: once a call past it is
-// refused, the next request has tools off) and a cap on round trips
-// (maxToolSteps).
+// refused, the next request has tools off, as it has once a lookup is
+// refused for its person's share of the lookup slot, lookupShares) and a
+// cap on round trips (maxToolSteps).
 // Nothing of the exchange is stored, the frames least of all: the turn's
 // reply is its answer alone, as ever, and its row carries only a short
 // record, for the model alone, of the frames the call looked at
@@ -65,6 +66,7 @@ const (
 	lookupNoFrame     = "no frame near %s in video %s"
 	lookupCouldNot    = "video %s could not be looked at just now"
 	lookupBudgetUsed  = "lookup budget used up (%d per turn); answer from what you have"
+	lookupShareUsed   = "this person has used their share of frame lookups for now; answer from what you have already seen"
 	lookupUnknownTool = "unknown tool %s"
 	lookupInvalid     = "invalid input: %s"
 	lookupNoMore      = "no more lookups this turn; answer from what you have"
@@ -106,6 +108,7 @@ const (
 	outcomeNoFrame   = "no frame"
 	outcomeCouldNot  = "could not"
 	outcomeBudget    = "budget"
+	outcomeShare     = "share used"
 	outcomeInvalid   = "invalid"
 )
 
@@ -179,9 +182,9 @@ func viewFramesDescription(maxFrames int) string {
 // accepted); a call that restarts itself after a self-heal, or rolls back
 // after a dead frame ahead of a thinking block (lastThinking), keeps its
 // own (HC2-12, B1R2-B). refused: a client call of the call was refused
-// for good (refuse): a lookup past the budget, or a call of an unknown
-// tool once it is used up; that turns the call's tools off
-// (clientToolStep).
+// for good (refuse): a lookup past the budget, a call of an unknown tool
+// once it is used up, or a lookup whose person's share of the lookup slot
+// is used up (HC2-7); that turns the call's tools off (clientToolStep).
 type lookupBudget struct {
 	max, used int
 	frames    int // max_frames_per_lookup
@@ -225,12 +228,12 @@ func (l *lookupBudget) take() bool {
 }
 
 // refuse notes a client call of the call refused for good: a lookup past
-// the budget (lookup, outcomeBudget), or a call of an unknown tool once the
-// budget is used up (runClientTools, R2-1). The request after the step it
-// was refused in has the call's tools off, and is its last
-// (clientToolStep, HC2-8). These are, for now, the only refusals that
-// turn the tools off: batch B2b's refusal for a person's share of the
-// lookups (HC2-7) will call it too.
+// the budget (lookup, outcomeBudget), a call of an unknown tool once the
+// budget is used up (runClientTools, R2-1), or a lookup whose person's
+// share of the lookup slot is used up (lookup, outcomeShare; HC2-7). The
+// request after the step it was refused in has the call's tools off, and
+// is its last (clientToolStep, HC2-8). These are the only refusals that
+// turn the tools off.
 func (l *lookupBudget) refuse() {
 	l.refused = true
 }
@@ -394,9 +397,9 @@ func (in viewFramesInput) sheet(duration float64) (sheetSpec, string) {
 }
 
 // lookupResult is what a lookup came to: the text for the model and, on
-// success, the JPEG; its outcome for the log (R7-14: ok, not found, no
-// longer available, no frame, could not, budget, invalid); and the
-// internal error behind a failure, for the error log alone.
+// success, the JPEG; its outcome for the log (R7-14: outcomeOK and the
+// rest); and the internal error behind a failure, for the error log
+// alone.
 type lookupResult struct {
 	text    string
 	jpeg    []byte
@@ -431,7 +434,11 @@ func (b *Bot) viewFrames(ctx context.Context, k convKey, in viewFramesInput, bud
 // video (findVideo; then the turn's history, which must hold it, HC2-13:
 // lookupScope, none held outside a turn's context; then lookupLive), the
 // frames asked of it, the render
-// (renderLookup), and lookupLive again: a video whose message was deleted,
+// (renderLookup, which first refuses a lookup whose person's share of the
+// lookup slot is used up, errLookupShareUsed: a refusal for good, which
+// turns the call's tools off, refuse; it used one of the call's lookups,
+// as every call does, refused or not: take comes first), and lookupLive
+// again: a video whose message was deleted,
 // cleared or set aside, or whose record expired, was deleted or lost its
 // file, while the lookup waited for its slot or rendered is no longer
 // available, and its frames are dropped (nothing is deleted). A success is
@@ -469,6 +476,10 @@ func (b *Bot) lookup(ctx context.Context, k convKey, in viewFramesInput, budget 
 		return lookupResult{text: fmt.Sprintf(lookupInvalid, bad), outcome: outcomeInvalid}
 	}
 	shot, times, err := b.renderLookup(ctx, v, spec, budget)
+	if errors.Is(err, errLookupShareUsed) {
+		budget.refuse() // no lookup of this person's can run for now: the call's tools go off (HC2-7)
+		return lookupResult{text: lookupShareUsed, outcome: outcomeShare}
+	}
 	if err != nil {
 		text, outcome := lookupFailure(ref, spec.Start, err)
 		return lookupResult{text: text, outcome: outcome, err: err}
@@ -504,6 +515,13 @@ func (b *Bot) lookup(ctx context.Context, k convKey, in viewFramesInput, budget 
 // (lookupRun: lookupNice, above every other run's toolNice; HC2-6), so on
 // a busy host they yield the CPU to a video's render.
 //
+// Before it asks for the slot it refuses, with errLookupShareUsed, a
+// lookup whose person's share of the slot is used up (lookupShares; the
+// person is the turn's, turnLookupPerson), and as it frees the slot it
+// charges that share the time it held it, by the process's monotonic
+// clock (lookupShareClock): the probe and the render, never the wait
+// (HC2-7).
+//
 // The slot is held across the probe and the render alone, both
 // synchronous: each returns once its tool has exited (on Linux its process
 // group killed), so the slot is never free while a lookup's tool still
@@ -511,6 +529,10 @@ func (b *Bot) lookup(ctx context.Context, k convKey, in viewFramesInput, budget 
 // not arise). The turn's context's end (a restart, a Stop, a Business
 // stand-down) kills a running tool, as any run's context does.
 func (b *Bot) renderLookup(ctx context.Context, v Video, spec sheetSpec, budget *lookupBudget) ([]byte, []float64, error) {
+	person := b.turnLookupPerson(ctx)
+	if !lookupShares.has(person, lookupShareClock()) {
+		return nil, nil, errLookupShareUsed
+	}
 	ctx, cancel := context.WithTimeout(lookupRun(ctx), lookupDeadline)
 	defer cancel()
 	select {
@@ -518,7 +540,12 @@ func (b *Bot) renderLookup(ctx context.Context, v Video, spec sheetSpec, budget 
 	case <-ctx.Done():
 		return nil, nil, fmt.Errorf("waiting for a lookup slot: %w", ctx.Err())
 	}
-	defer func() { <-lookupSlots }()
+	granted := lookupShareClock()
+	defer func() {
+		now := lookupShareClock()
+		lookupShares.charge(person, now-granted, now)
+		<-lookupSlots
+	}()
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err // the slot came as the deadline passed
 	}
@@ -536,6 +563,10 @@ func (b *Bot) renderLookup(ctx context.Context, v Video, spec sheetSpec, budget 
 	}
 	return videoSheet(ctx, v.Path, probe, spec)
 }
+
+// errLookupShareUsed is a lookup refused before it asked for the slot: its
+// person's share of the lookup slot is used up for now (lookupShares).
+var errLookupShareUsed = errors.New("the person's share of the lookup slot is used up")
 
 // lookupFailure is the text and outcome of a lookup of ref at time at that
 // failed with err in its render (renderLookup), by R7-6: no frame near that
@@ -620,7 +651,8 @@ func (b *Bot) lookupLive(k convKey, v Video) (bool, error) {
 // image, a failure is is_error with its text alone, and a call of any
 // other tool is is_error "unknown tool <name>", counted against no budget:
 // one made once the budget is used up is refused for good, as a lookup
-// past it is (refuse), which turns the call's tools off (clientToolStep);
+// past it is, and a lookup whose person's share of the lookup slot is
+// used up (refuse), which turns the call's tools off (clientToolStep);
 // one made before leaves them on. The calls run one after another; once
 // ctx has ended (a restart, a Stop, a Business stand-down) none runs:
 // each left is is_error, and the loop sends nothing more
@@ -829,8 +861,9 @@ func capResults(msg anthropic.BetaMessage) []anthropic.BetaContentBlockParamUnio
 // last, has tool_choice none, so the model answers from what it has. So
 // does the request after a step in which a client call was refused for
 // good (HC2-8, the user's "Both", which replaced K; lookupBudget.refuse):
-// a lookup past the budget, or a call of an unknown tool once the budget
-// is used up (R2-1). The tools stay, but tool_choice is none, so no web
+// a lookup past the budget, a call of an unknown tool once the budget
+// is used up (R2-1), or a lookup whose person's share of the lookup slot
+// is used up (HC2-7). The tools stay, but tool_choice is none, so no web
 // search either. A step that only uses the budget up leaves them on: the
 // next request keeps tool_choice as it was, and so reads the history's
 // cache, and a lookup or a call of an unknown tool the model asks for then

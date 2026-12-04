@@ -182,6 +182,19 @@ type videoPerson struct {
 	senderChat bool
 }
 
+// lookupPerson is the videoPerson of the sender with id, as a turn has its
+// sender on record (turnLookupPerson): for a frame lookup's share of the
+// lookup slot (HC2-7), keyed as a video's place in line is. The id is
+// senderOf's: a sender chat's post has its chat's, which is negative, as
+// every group's, supergroup's and channel's id is, and a person's own is
+// positive (privateWithBot reads an id the same way). A watched video
+// reads its message's sender_chat itself (watchable.SenderChat); a turn
+// keeps only its sender's id, and a rerun reads that from a stored row
+// (answerRestored, stopMediaForRemovalLocked), so the id has to tell.
+func lookupPerson(id int64) videoPerson {
+	return videoPerson{id: id, senderChat: id < 0}
+}
+
 // errVideoPlaceTaken is a video job whose person's place in the video line
 // was taken (takeVideoSlot): its person's other video waits for a slot or
 // holds one.

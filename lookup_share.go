@@ -1,0 +1,138 @@
+package main
+
+import (
+	"math"
+	"sync"
+	"time"
+)
+
+// A person's share of the lookup slot (H-C2 batch B2b, HC2-7; option A,
+// the controller's ruling). Only one frame lookup runs at a time in the
+// process (lookupSlots), so one person asking for lookups into heavy
+// videos could hold that slot most of an hour, and with it every other
+// chat's and bot's lookups (blind Task 7 r1 #1). Each person therefore has
+// a bucket of slot-seconds: lookupShareSize of them at most, refilling at
+// lookupSharePerHour an hour, continuously. A lookup is charged, as it
+// frees the slot, the time it held it, from the slot's grant to its
+// release: its probe, its render and a second render at a lower quality
+// (HC2-9) included; its wait for the slot is not charged. A lookup is
+// refused before it asks for the slot when its person's balance is 0 or
+// less (errLookupShareUsed); one that starts with a little left may take
+// the balance below 0, and the bucket then refills from there. The balance
+// is read once, before the wait: a lookup let through runs whatever others
+// of its person's are charged meanwhile, so lookups of one person's in
+// several chats at once can each start on the same last slot-second. Each
+// holds the slot within its own lookupDeadline, its wait included, so
+// those let through before the balance reached 0 are all done within one
+// deadline of that: the balance goes about two deadlines below 0 at most.
+//
+// The numbers are constants, not configuration: the slot is the process's,
+// so no one bot's config can size a share of it.
+const (
+	lookupShareSize    = 300.0 // slot-seconds a person's share holds at most
+	lookupSharePerHour = 300.0 // slot-seconds a share refills in an hour, up to lookupShareSize
+)
+
+// lookupShareClock is the clock the shares are read off, for a lookup's
+// hold and for the refill alike: the process's monotonic clock (how long
+// the process has run), one for every bot, as the ledger is, and which no
+// one sets. A bot's own clock is not used: the ledger is no one bot's. A
+// variable for tests alone, which read the shares off a clock they move.
+var lookupShareClock = RealClock{}.Monotonic
+
+// lookupShare is one person's share: the slot-seconds left, as of the
+// monotonic reading at.
+type lookupShare struct {
+	left float64
+	at   time.Duration
+}
+
+// refilledAt is s at the monotonic reading now: refilled for the time
+// since at, up to lookupShareSize. A reading that is not after at changes
+// nothing.
+func (s lookupShare) refilledAt(now time.Duration) lookupShare {
+	if now > s.at {
+		s.left = math.Min(lookupShareSize, s.left+(now-s.at).Seconds()*lookupSharePerHour/3600)
+		s.at = now
+	}
+	return s
+}
+
+// lookupShareLedger holds the shares that are not full: a person with no
+// entry has a full share, and an entry that refilled to lookupShareSize is
+// dropped (has, charge), so the map holds only the people who looked
+// within about the last hour.
+type lookupShareLedger struct {
+	mu sync.Mutex
+	of map[videoPerson]lookupShare
+}
+
+// lookupShares is every person's share of the lookup slot, across every
+// chat and every bot of the process, as the slot is: keyed as a video's
+// place in line is (videoPerson, takeVideoPlace; shareKey), never by a
+// bot's own limits' key. It is in memory alone: a restart starts everyone
+// with a full share. No one is exempt, an admin, an owner or a Business
+// account's own turns included. lookupShares.mu is a leaf: held for the
+// map's read and write alone.
+var lookupShares = &lookupShareLedger{of: map[videoPerson]lookupShare{}}
+
+// shareKey is the bucket person's lookups are charged to: their own, by
+// id, or, for a sender chat's post, the one bucket every sender chat
+// shares, as they share their place in the video line
+// (maxSenderChatPlaces): whoever makes a few groups or channels gets no
+// share for each.
+func shareKey(person videoPerson) videoPerson {
+	if person.senderChat {
+		person.id = 0
+	}
+	return person
+}
+
+// has reports whether person has any of their share left at the monotonic
+// reading now: a balance above 0.
+func (l *lookupShareLedger) has(person videoPerson, now time.Duration) bool {
+	return l.left(person, now) > 0
+}
+
+// left is person's balance at the monotonic reading now, in slot-seconds:
+// lookupShareSize for a person with no entry. It refills the entry, and
+// drops one that is full again.
+func (l *lookupShareLedger) left(person videoPerson, now time.Duration) float64 {
+	key := shareKey(person)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s, ok := l.of[key]
+	if !ok {
+		return lookupShareSize
+	}
+	s = s.refilledAt(now)
+	if s.left >= lookupShareSize {
+		delete(l.of, key)
+		return lookupShareSize
+	}
+	l.of[key] = s
+	return s.left
+}
+
+// charge takes held, the time a lookup of person's held the slot, off
+// their share at the monotonic reading now, the slot's release. Nothing
+// hands it back: a lookup whose frames the call later drops (a rollback,
+// a stopped resend, a video that died meanwhile) held the slot all the
+// same. It then drops every share that is full again.
+func (l *lookupShareLedger) charge(person videoPerson, held, now time.Duration) {
+	key := shareKey(person)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s, ok := l.of[key]
+	if !ok {
+		s = lookupShare{left: lookupShareSize, at: now}
+	}
+	s = s.refilledAt(now)
+	s.left -= max(held, 0).Seconds()
+	l.of[key] = s
+	for k, other := range l.of {
+		if other.refilledAt(now).left >= lookupShareSize {
+			delete(l.of, k)
+		}
+	}
+}

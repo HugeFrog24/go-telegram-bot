@@ -925,8 +925,11 @@ func TestRunClientTools_FixedTexts(t *testing.T) { //NOSONAR go:S100 -- undersco
 		"the output over bounds": {input: frameAt("v1", 1, 1, 1), sheetErr: fmt.Errorf("ffmpeg: %w", errToolOutputTooLarge), want: "video v1 could not be looked at just now"},
 		"invalid input":          {input: frameAt("v1", -1, 1, 1), want: "invalid input: start and end must be seconds, 0 or more"},
 		"a DB error":             {input: frameAt("v1", 1, 1, 1), want: "video v1 is no longer available", setUp: closeTheDB},
+		"the person's share used": {input: frameAt("v1", 1, 1, 1), setUp: useUpShare,
+			want: "this person has used their share of frame lookups for now; answer from what you have already seen"},
 	} {
 		t.Run(name, func(t *testing.T) {
+			freshLookupShares(t)
 			_ = captureInfo(t)
 			logged := captureErrors(t)
 			b := lookupBot(t, nil)
@@ -1905,18 +1908,20 @@ func TestGetAnthropicResponse_AnUnknownToolTurnsToolsOffOnlyPastTheBudget(t *tes
 }
 
 // R2-3 (scoped hc2b2a, finding 1: its probe ARefusalForAnotherReason
-// LeavesTheToolsOn, adopted and widened): every outcome of a lookup but
-// the budget's leaves the tools on, a refusal for another reason among
-// them. One lookup, one step: the request after it keeps tool_choice as it
-// was, whatever the lookup came to: a bad argument (check's, or sheet's
-// for the video's length), a ref of no video, a video expired, a database
-// error, a video out of the turn's scope, its message deleted before the
-// render (the first live check) or during it (the second), no frame at
-// that time, a render that failed, its file gone at the render, and a
-// success with lookups left. Only the budget's refusal, a lookup past it,
-// turns them off. The changes the rows make come as the call's first
-// request does (hooks[0]).
-func TestGetAnthropicResponse_ARefusalForAnotherReasonLeavesTheToolsOn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+// LeavesTheToolsOn, adopted and widened; HC2-7 added the share's refusal,
+// which changed its name): every outcome of a lookup but the two refusals
+// for good leaves the tools on, a refusal for another reason among them.
+// One lookup, one step: the request after it keeps tool_choice as it was,
+// whatever the lookup came to: a bad argument (check's, or sheet's for the
+// video's length), a ref of no video, a video expired, a database error,
+// a video out of the turn's scope, its message deleted before the render
+// (the first live check) or during it (the second), no frame at that
+// time, a render that failed, its file gone at the render, and a success
+// with lookups left, of one frame or of a sheet. Only the budget's
+// refusal, a lookup past it, and the refusal for the person's share of
+// the lookup slot (HC2-7) turn them off. The changes the rows make come
+// as the call's first request does (hooks[0]).
+func TestGetAnthropicResponse_WhichLookupOutcomesTurnTheToolsOff(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	toolFailed := fmt.Errorf("%w: %w", errToolFailed, &toolError{tool: "ffmpeg", err: errors.New("exit status 1")})
 	bury := func(b *Bot, v Video) { b.buryMessages(shopChat, []int{v.TelegramMessageID}) }
 	for name, c := range map[string]struct {
@@ -1941,9 +1946,12 @@ func TestGetAnthropicResponse_ARefusalForAnotherReasonLeavesTheToolsOn(t *testin
 		"a render that failed":            {input: frameAt("v1", 1, 1, 1), sheetErr: toolFailed, want: fmt.Sprintf(lookupCouldNot, "v1")},
 		"its file gone at the render":     {input: frameAt("v1", 1, 1, 1), probeErr: fmt.Errorf("ffprobe: %w", fs.ErrNotExist), want: fmt.Sprintf(lookupGone, "v1")},
 		"a success, lookups left":         {input: frameAt("v1", 1, 1, 1), want: "frame at 0:01.0, lookups left: 5"},
-		"past the budget (the contrast)":  {input: frameAt("v1", 1, 1, 1), noLookups: true, want: fmt.Sprintf(lookupBudgetUsed, 0), off: true},
+		"a sheet's success, lookups left": {input: frameAt("v1", 0, 4, 3), want: "frames at 0:00.0–0:02.7, lookups left: 5"},
+		"past the budget":                 {input: frameAt("v1", 1, 1, 1), noLookups: true, want: fmt.Sprintf(lookupBudgetUsed, 0), off: true},
+		"its person's share used up":      {input: frameAt("v1", 1, 1, 1), atFirst: useUpShare, want: lookupShareUsed, off: true},
 	} {
 		t.Run(name, func(t *testing.T) {
+			freshLookupShares(t)
 			var b *Bot
 			var v Video
 			api := &thinkingAPI{streams: [][]string{callsOf("toolu_a", viewFramesToolName, c.input), answer("Seen."), answer("never asked")}}
@@ -1979,11 +1987,11 @@ func TestGetAnthropicResponse_ARefusalForAnotherReasonLeavesTheToolsOn(t *testin
 			require.Equal(t, 2, api.count(), "the step, and the request after it")
 			result, _ := api.result(t, 1, "toolu_a_1")
 			assert.Equal(t, c.want, result.text())
-			assert.Equal(t, c.want != "frame at 0:01.0, lookups left: 5", result.IsError)
+			assert.Equal(t, !strings.HasPrefix(c.want, "frame"), result.IsError)
 			var req requestView
 			require.NoError(t, json.Unmarshal(api.body(t, 1), &req))
 			if c.off {
-				assert.JSONEq(t, `{"type":"none"}`, string(req.ToolChoice), "a lookup past the budget: the tools off")
+				assert.JSONEq(t, `{"type":"none"}`, string(req.ToolChoice), "a lookup that came to %q: the tools off", c.want)
 			} else {
 				assert.Empty(t, req.ToolChoice, "a lookup that came to %q: the tools on", c.want)
 			}
@@ -2076,12 +2084,14 @@ func TestWithoutBreakpoints_TakesEveryBreakpointOffACopy(t *testing.T) { //NOSON
 
 // sr1K (scoped r1 F1): a pause_turn after the tools went off keeps them
 // off. With max_lookups 1 and two calls in step 1, the second refused
-// for good, past the budget (HC2-8: of the refusals, only that kind turns
-// them off), request 2 has tool_choice none; its response pauses (a
-// server tool's turn), and the continuation, request 3, has tool_choice
-// none too, and no cache breakpoint on its messages either: its answer is
-// the reply, and a response that asks for tools all the same ends the
-// call: no 4th request.
+// for good, past the budget (HC2-8: of the refusals, only those for good
+// turn them off: this one, an unknown tool's once the budget is used up,
+// and one for a person's share of the lookup slot, HC2-7), request 2 has
+// tool_choice none; its response pauses (a server tool's turn), and the
+// continuation, request 3, has tool_choice none too, and no cache
+// breakpoint on its messages either: its answer is the reply, and a
+// response that asks for tools all the same ends the call: no 4th
+// request.
 func TestGetAnthropicResponse_APauseAfterToolsOffKeepsThemOff(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	for name, c := range map[string]struct {
 		third []string
