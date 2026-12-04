@@ -415,6 +415,30 @@ func sharedPlaceWaiters() int {
 	return len(videoPlaces.waiting)
 }
 
+// heldStickerPlaces is how many places in the video sticker line are held:
+// the people's own and the sender chats' shared ones (stickerPlaces).
+func heldStickerPlaces() int {
+	stickerPlaces.mu.Lock()
+	defer stickerPlaces.mu.Unlock()
+	return len(stickerPlaces.people) + stickerPlaces.shared
+}
+
+// heldStickerSharedPlaces is how many of the sender chats' shared places in
+// the video sticker line are held (stickerPlaces).
+func heldStickerSharedPlaces() int {
+	stickerPlaces.mu.Lock()
+	defer stickerPlaces.mu.Unlock()
+	return stickerPlaces.shared
+}
+
+// stickerPlaceWaiters is how many sender chats' stickers wait for a shared
+// place in the video sticker line (stickerPlaces.waiting).
+func stickerPlaceWaiters() int {
+	stickerPlaces.mu.Lock()
+	defer stickerPlaces.mu.Unlock()
+	return len(stickerPlaces.waiting)
+}
+
 // takeSharedPlace takes one of the sender chats' shared places in the video
 // line as a sender chat's post's job does (videoLine.take): at once when one
 // is free, else waiting for it on ctx until deadline fires (nil: never).
@@ -444,9 +468,10 @@ func freshVideoPlaces(t *testing.T) {
 	t.Cleanup(func() { videoPlaces = prev })
 }
 
-// requireJobsFree checks that no video job holds a slot, its person's place
-// in the video line, a sender chats' shared place, or its conversation, nor
-// waits for a shared place, nor counts as at work for a shutdown's wait
+// requireJobsFree checks that no video job, nor video sticker's, holds a
+// slot, its person's place in its line (the video line, the video sticker
+// line), a sender chats' shared place, or its conversation, nor waits for a
+// shared place, nor counts as at work for a shutdown's wait
 // (videoJobsAtWork), which a job's workDone leaves just after it frees its
 // slot; and that no frame lookup holds a slot of the lookups' pool
 // (lookupSlots, R7-4).
@@ -458,6 +483,8 @@ func requireJobsFree(t *testing.T, b *Bot) {
 	assert.Zero(t, heldVideoPlaces(), "no place in the video line is held")
 	assert.Zero(t, heldSenderChatPlaces(), "no sender chats' shared place is held")
 	assert.Zero(t, sharedPlaceWaiters(), "no sender chat's post waits for a shared place")
+	assert.Zero(t, heldStickerPlaces(), "no place in the video sticker line is held")
+	assert.Zero(t, stickerPlaceWaiters(), "no sender chat's sticker waits for a shared place")
 	assert.Eventually(t, func() bool { return b.videoJobsAtWork.open() == 0 }, 10*time.Second, time.Millisecond,
 		"no job counts as at work")
 	b.videoJobsMu.Lock()

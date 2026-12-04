@@ -7,7 +7,8 @@ package main
 // sender's other video still waits for a slot or is being watched is busy
 // at once: no wait, no download, no probe. Within one conversation a
 // sender's next video waits for the conversation's job, as ever; an
-// album's items take and free theirs one at a time; stickers take none.
+// album's items take and free theirs one at a time; stickers take none in
+// this line.
 //
 // Video Task 6 r6, S (the user's decision of 2026-11-27; blind Task 6 r5
 // #1): every sender chat's post (an anonymous admin's, a channel's, a
@@ -19,6 +20,11 @@ package main
 // the shared place, within its one deadline, instead of being busy at once
 // (video_line_test.go has the wait's own tests). A person's second video is
 // busy at once, as before.
+//
+// H-C2 batch C1, HC2-17 (blind Task 6 r6 #3): video stickers stand in a
+// line of their own (stickerPlaces) with the same rule, and still take no
+// place in the video line, so a sticker beside its sender's video is
+// watched (video_sticker_line_test.go has the sticker line's own tests).
 
 import (
 	"context"
@@ -117,29 +123,65 @@ func TestVideoPlace_ASendersVideoInAnotherChatIsBusyAtOnce(t *testing.T) { //NOS
 	requireJobsFree(t, b)
 }
 
-// placeTaker is who takes a place in the video line in a place test: first
-// is their video id in one conversation (firstConv), next their next video
-// id in another (nextConv).
+// placeTaker is who takes a place in a line (the video line; the video
+// sticker line) in a place test: first is their message id in one
+// conversation (firstConv), next their next message id in another
+// (nextConv), each of file file(id); slots are their jobs' slots, held the
+// places held in their line, and busy their note when the bot was busy.
 type placeTaker struct {
 	name                string
 	first, next         func(id int) *models.Update
 	firstConv, nextConv convKey
+	file                func(id int) string
+	slots               func() chan struct{}
+	held                func() int
+	busy                string
 }
 
-// placeTakers are a person (their own place: their private chat, then a
-// group) and sender chats (the shared place: an anonymous admin of one
-// group, then a channel posting in another).
+// stickerIn is video sticker id of file "s<id>" that user sends in chat, in
+// its forum topic thread (0 for none), its emoji 🙂.
+func stickerIn(chat models.Chat, thread int, user *models.User, id int) *models.Update {
+	m := &models.Message{ID: id, Chat: chat, From: user,
+		Sticker: &models.Sticker{FileID: fmt.Sprintf("s%d", id), IsVideo: true, Emoji: "🙂", FileSize: len(standInClip)}}
+	if thread != 0 {
+		m.IsTopicMessage, m.MessageThreadID = true, thread
+	}
+	return &models.Update{Message: m}
+}
+
+// stickerBusy is a stand-in video sticker's note when it is busy.
+const stickerBusy = "[Video sticker 0.1 MB: not watched — the bot was busy]"
+
+// stickerWatched is a stand-in video sticker's label when it is watched.
+const stickerWatched = "Video sticker (0:05, 6 frames; no lookups)"
+
+// placeTakers are, in the video line, a person (their own place: their
+// private chat, then a group) and sender chats (the shared place: an
+// anonymous admin of one group, then a channel posting in another); and in
+// the video sticker line (HC2-17) the same two with video stickers.
 func placeTakers() []placeTaker {
 	s := &models.User{ID: 9611, Username: "s"}
 	group := models.Chat{ID: -1009611, Type: models.ChatTypeSupergroup}
 	groupA := models.Chat{ID: -1009612, Type: models.ChatTypeSupergroup}
 	groupB := models.Chat{ID: -1009613, Type: models.ChatTypeSupergroup}
 	channel := &models.Chat{ID: -1009614, Type: models.ChatTypeChannel, Title: "c"}
+	video := func(id int) string { return fmt.Sprintf("v%d", id) }
+	sticker := func(id int) string { return fmt.Sprintf("s%d", id) }
+	videoSlots := func() chan struct{} { return videoJobSlots }
+	stickerSlots := func() chan struct{} { return stickerJobSlots }
 	return []placeTaker{
 		{"a person", func(id int) *models.Update { return videoIn(privateChatOf(s), s, id) },
-			func(id int) *models.Update { return videoIn(group, s, id) }, chatKey(s.ID), chatKey(group.ID)},
+			func(id int) *models.Update { return videoIn(group, s, id) }, chatKey(s.ID), chatKey(group.ID),
+			video, videoSlots, heldVideoPlaces, placeBusy},
 		{"sender chats", func(id int) *models.Update { return anonymousVideoIn(groupA, id) },
-			func(id int) *models.Update { return channelVideoIn(groupB, 0, channel, id) }, chatKey(groupA.ID), chatKey(groupB.ID)},
+			func(id int) *models.Update { return channelVideoIn(groupB, 0, channel, id) }, chatKey(groupA.ID), chatKey(groupB.ID),
+			video, videoSlots, heldVideoPlaces, placeBusy},
+		{"a person's stickers", func(id int) *models.Update { return stickerIn(privateChatOf(s), 0, s, id) },
+			func(id int) *models.Update { return stickerIn(group, 0, s, id) }, chatKey(s.ID), chatKey(group.ID),
+			sticker, stickerSlots, heldStickerPlaces, stickerBusy},
+		{"sender chats' stickers", func(id int) *models.Update { return asAnonymousAdmin(stickerIn(groupA, 0, anonymousAdmin, id)) },
+			func(id int) *models.Update { return asChannel(stickerIn(groupB, 0, channelBot, id), channel) }, chatKey(groupA.ID), chatKey(groupB.ID),
+			sticker, stickerSlots, heldStickerPlaces, stickerBusy},
 	}
 }
 
@@ -148,7 +190,9 @@ func placeTakers() []placeTaker {
 // once its update ended (while it waits, and while it renders), and on a
 // panic. Each time the sender's next video, in another chat, is watched,
 // and no place is left. S: so is the sender chats' shared place, for a
-// sender chat's post, the next one another sender chat's.
+// sender chat's post, the next one another sender chat's. HC2-17: and so
+// are a person's place and the sender chats' shared place in the video
+// sticker line, for video stickers.
 func TestVideoPlace_IsFreedHoweverTheJobEnds(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	for _, who := range placeTakers() {
 		t.Run(who.name, func(t *testing.T) { isFreedHoweverTheJobEnds(t, who) })
@@ -158,7 +202,7 @@ func TestVideoPlace_IsFreedHoweverTheJobEnds(t *testing.T) { //NOSONAR go:S100 -
 func isFreedHoweverTheJobEnds(t *testing.T, who placeTaker) {
 	next := func(t *testing.T, b *Bot, files *videoFiles) {
 		t.Helper()
-		files.put("v91", standInClip)
+		files.put(who.file(91), standInClip)
 		await(t, sendIn(context.Background(), b, who.next(91)), "the sender's next video")
 		waitAllIdle(t, b)
 		row := rowOf(t, b, who.nextConv, 91)
@@ -169,12 +213,12 @@ func isFreedHoweverTheJobEnds(t *testing.T, who placeTaker) {
 		b, stub, _, files := videoTurnBot(t)
 		_ = captureInfo(t)
 		standInVideoTools(t)
-		files.put("v90", standInClip)
-		files.put("v91", standInClip)
+		files.put(who.file(90), standInClip)
+		files.put(who.file(91), standInClip)
 		started, release := stub.holdUploads(t)
 		first := sendIn(context.Background(), b, who.first(90))
 		await(t, started, "the first video's sheet's upload")
-		assert.Zero(t, heldVideoPlaces(), "its place is freed with its slot, once its render returned")
+		assert.Zero(t, who.held(), "its place is freed with its slot, once its render returned")
 		second := sendIn(context.Background(), b, who.next(91))
 		await(t, started, "the next video's sheet's upload: it was watched, not busy")
 		release()
@@ -190,11 +234,11 @@ func isFreedHoweverTheJobEnds(t *testing.T, who placeTaker) {
 		_ = captureInfo(t)
 		standInVideoTools(t)
 		shortSlotWait(t, 300*time.Millisecond)
-		releaseSlots := holdSlots(t, videoJobSlots)
-		files.put("v90", standInClip)
+		releaseSlots := holdSlots(t, who.slots())
+		files.put(who.file(90), standInClip)
 		b.handleUpdate(context.Background(), nil, who.first(90))
-		assert.Equal(t, []MediaNote{{TelegramMessageID: 90, Note: placeBusy}}, rowOf(t, b, who.firstConv, 90).MediaNotes, "busy at its deadline")
-		assert.Zero(t, heldVideoPlaces(), "its place freed as its wait ran out")
+		assert.Equal(t, []MediaNote{{TelegramMessageID: 90, Note: who.busy}}, rowOf(t, b, who.firstConv, 90).MediaNotes, "busy at its deadline")
+		assert.Zero(t, who.held(), "its place freed as its wait ran out")
 		releaseSlots()
 		next(t, b, files)
 		requireJobsFree(t, b)
@@ -203,15 +247,15 @@ func isFreedHoweverTheJobEnds(t *testing.T, who placeTaker) {
 		b, _, _, files := videoTurnBot(t)
 		_ = captureInfo(t)
 		standInVideoTools(t)
-		releaseSlots := holdSlots(t, videoJobSlots)
-		files.put("v90", standInClip)
+		releaseSlots := holdSlots(t, who.slots())
+		files.put(who.file(90), standInClip)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		first := sendIn(ctx, b, who.first(90))
-		require.Eventually(t, func() bool { return heldVideoPlaces() == 1 }, 10*time.Second, time.Millisecond, "it waits for a slot, its place taken")
+		require.Eventually(t, func() bool { return who.held() == 1 }, 10*time.Second, time.Millisecond, "it waits for a slot, its place taken")
 		cancel()
 		await(t, first, "the cancelled video's update")
-		assert.Zero(t, heldVideoPlaces(), "its place freed as its update ended")
+		assert.Zero(t, who.held(), "its place freed as its update ended")
 		releaseSlots()
 		next(t, b, files)
 		requireJobsFree(t, b)
@@ -222,13 +266,13 @@ func isFreedHoweverTheJobEnds(t *testing.T, who placeTaker) {
 		tools := standInVideoTools(t)
 		hold, entered, release := blockOnce(t)
 		tools.inRender = hold
-		files.put("v90", standInClip)
+		files.put(who.file(90), standInClip)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		first := sendIn(ctx, b, who.first(90))
 		await(t, entered, "its render")
 		cancel()
-		require.Eventually(t, func() bool { return heldVideoPlaces() == 0 }, time.Second, time.Millisecond,
+		require.Eventually(t, func() bool { return who.held() == 0 }, time.Second, time.Millisecond,
 			"its place freed at once as its update ended, its render still held")
 		next(t, b, files)
 		release()
@@ -247,11 +291,11 @@ func isFreedHoweverTheJobEnds(t *testing.T, who placeTaker) {
 				panic("simulated: the render")
 			}
 		}
-		files.put("v90", standInClip)
+		files.put(who.file(90), standInClip)
 		await(t, sendIn(context.Background(), b, who.first(90)), "the panicking video's update")
 		waitAllIdle(t, b)
 		assert.Contains(t, logged.String(), "PANIC recovered")
-		assert.Zero(t, heldVideoPlaces(), "its place freed on the panic's way out")
+		assert.Zero(t, who.held(), "its place freed on the panic's way out")
 		next(t, b, files)
 		requireJobsFree(t, b)
 	})
@@ -408,9 +452,10 @@ func TestVideoPlace_TwoPeopleInOneGroupEachHaveTheirOwn(t *testing.T) { //NOSONA
 	requireJobsFree(t, b)
 }
 
-// Q: stickers keep their own pool, with no place rule: while the customer's
-// video in their private chat with the bot renders, holding their place,
-// their video sticker in the Business chat is fetched and watched.
+// Q: stickers keep their own pool and take no place in the video line
+// (HC2-17: they stand in a line of their own): while the customer's video
+// in their private chat with the bot renders, holding their place, their
+// video sticker in the Business chat is fetched and watched.
 func TestVideoPlace_AStickerBesideTheSendersRunningVideoIsWatched(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, stub, _, files := stickerBot(t)
 	tools := standInVideoTools(t)
@@ -790,10 +835,11 @@ func TestVideoPlace_AnAutomaticForwardWaitsForTheSharedPlace(t *testing.T) { //N
 	requireJobsFree(t, b)
 }
 
-// S: video stickers take no place, a sender chat's no more than a
-// person's: while an anonymous admin's video renders, holding the sender
-// chats' shared place, a video sticker posted as a channel in another group
-// is fetched and watched.
+// S: video stickers take no place in the video line, a sender chat's no
+// more than a person's (HC2-17: a sender chat's sticker takes the sticker
+// line's shared place): while an anonymous admin's video renders, holding
+// the video line's shared place, a video sticker posted as a channel in
+// another group is fetched and watched.
 func TestVideoPlace_AChannelsStickerBesideTheSharedPlaceIsWatched(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _, _, files := stickerBot(t)
 	tools := standInVideoTools(t)
