@@ -2076,11 +2076,12 @@ func TestWithoutBreakpoints_TakesEveryBreakpointOffACopy(t *testing.T) { //NOSON
 
 // sr1K (scoped r1 F1): a pause_turn after the tools went off keeps them
 // off. With max_lookups 1 and two calls in step 1, the second refused
-// (HC2-8: only a refusal turns them off), request 2 has tool_choice none;
-// its response pauses (a server tool's turn), and the continuation,
-// request 3, has tool_choice none too, and no cache breakpoint on its
-// messages either: its answer is the reply, and a response that asks for
-// tools all the same ends the call: no 4th request.
+// for good, past the budget (HC2-8: of the refusals, only that kind turns
+// them off), request 2 has tool_choice none; its response pauses (a
+// server tool's turn), and the continuation, request 3, has tool_choice
+// none too, and no cache breakpoint on its messages either: its answer is
+// the reply, and a response that asks for tools all the same ends the
+// call: no 4th request.
 func TestGetAnthropicResponse_APauseAfterToolsOffKeepsThemOff(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	for name, c := range map[string]struct {
 		third []string
