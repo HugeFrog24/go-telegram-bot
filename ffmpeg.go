@@ -72,8 +72,11 @@ const lookupOutputLimit = 512 << 10
 // helper starts no session and joins no other control group), so when the
 // CPUs are busy the bot's own threads get most of them ahead of ffmpeg,
 // and a video's render most ahead of a lookup's run. They are weights, not
-// limits: with a CPU idle nothing changes. Elsewhere a tool runs directly,
-// at the bot's own level.
+// limits: with a CPU idle nothing changes. A bot that itself runs at
+// toolNice has no such lead over a run at toolNice: the level is set,
+// nothing is reported, and the run is at the bot's own level (a lookup's,
+// at lookupNice, is still below it). Elsewhere a tool runs directly, at
+// the bot's own level.
 const (
 	toolNice   = 10
 	lookupNice = 19
@@ -319,9 +322,13 @@ func keyframeScanArgs(input, demuxer string) []string {
 // longestKeyframeGap is the longest keyframe gap, in seconds, that a
 // keyframe scan's output out (keyframeScanOutput) shows of a video of
 // duration seconds whose first frame is at start on its file's clock: the
-// most of the video a render may have to decode before the stretch it
-// reads, since it decodes from the keyframe at or before the time it seeks
-// to. The gaps are the stretch from the video's start to its first
+// most of an ordinary video a render has to decode before the stretch it
+// reads, where its seek lands on the keyframe at or before the time it
+// seeks to, as the file's index leads it there. It is the file's own
+// account, its packets' flags and timestamps, which the seek does not go
+// by: for a file made to pass the check it bounds nothing
+// (maxLookupKeyframeGap: a screen, not a bound). The gaps are the stretch
+// from the video's start to its first
 // keyframe, each stretch from one keyframe to the next, and the stretch
 // from the last keyframe to the video's end. A line counts as a keyframe
 // when its flags begin with K and its time is a finite number; a keyframe

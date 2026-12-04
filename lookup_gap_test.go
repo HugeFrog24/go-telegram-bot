@@ -1,6 +1,8 @@
 package main
 
-// H-C2 batch B2b, HC2-9, the decode bound: a video's intake scans its
+// H-C2 batch B2b, HC2-9, the keyframe-gap check (a screen for ordinary
+// videos with few keyframes, not a bound on a crafted file's decode:
+// maxLookupKeyframeGap): a video's intake scans its
 // keyframes and its record keeps its longest keyframe gap (the stretch
 // before the first keyframe and the one after the last among them); a
 // failed scan records the video's whole length; a lookup into a video

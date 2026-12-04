@@ -251,12 +251,17 @@ type Video struct {
 	Width, Height int
 	SizeBytes     int64
 	// KeyframeGap is the video's longest keyframe gap, in seconds, as its
-	// intake's scan found it (keyframeGapOf; HC2-9): the most of it a frame
-	// lookup may have to decode before the stretch it reads, and its whole
-	// length when the scan failed. A lookup of a video whose gap is over maxLookupKeyframeGap
-	// is refused (lookup). NULL on a video's record means the record was
-	// stored before the column was: its lookups are allowed, until it
-	// expires. A tombstone keeps none (videoTombstone).
+	// intake's scan found it in the file's own packet flags and timestamps
+	// (keyframeGapOf; HC2-9), and its whole length when the scan failed:
+	// for an ordinary video the most of it a frame lookup has to decode
+	// before the stretch it reads, for a file made to pass the check no
+	// bound on that (maxLookupKeyframeGap: a screen, not a bound). A lookup
+	// of a video whose gap is over maxLookupKeyframeGap is refused
+	// (lookup), and its label says it has none (videoLabel). NULL on a
+	// video's record means the record was stored before the column was,
+	// or by an older binary, which writes no such column, run again after
+	// a rollback: its lookups are allowed, until it expires. A tombstone
+	// keeps none (videoTombstone).
 	KeyframeGap *float64
 	// ExpiresAt is when its lookups end and its file goes (the video
 	// block's retention_hours from when it was saved).

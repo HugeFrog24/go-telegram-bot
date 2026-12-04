@@ -438,12 +438,19 @@ func (b *Bot) turnLookupScope(ctx context.Context) *lookupScope {
 // (HC2-7; lookupShares), beside the share of each one's video's sender
 // (videoSender; R2-1). Under turnsMu: the sender of the message the turn
 // answers, as the turn has it on record (a media turn's message's,
-// mediaFrom; any other turn's request's, req.userID, which a rerun
-// carries with its request), keyed as a video's sender is (lookupPerson). It rides the turn's own context
-// with the turn's lookupScope (turnKey), so no caller hands it on. A turn
-// that answers several people's messages at once (a group's burst) is
-// its request's sender's: the newest message's (pendingIntake). A context
-// of no turn's, and a turn with no sender on record (a test's), is the
+// mediaFrom; any other turn's request's, req.userID), keyed as a video's
+// sender is (lookupPerson). It rides the turn's own context with the
+// turn's lookupScope (turnKey), so no caller hands it on. A turn that
+// answers several people's messages at once (a group's burst) is its
+// request's sender's: the newest message's (pendingIntake). A rerun
+// carries a request too, and is that request's sender's: a turn restarted
+// for a removal keeps the stopped turn's request, and so its sender,
+// whoever's messages the removal took (restartForRemovalLocked); the text
+// turn that answers others' messages in the place of a media turn whose
+// own message a removal took has the sender of the oldest of them
+// (stopMediaForRemovalLocked); in both cases a newer message's request
+// already collected behind the turn stays, with its sender. A context of
+// no turn's, and a turn with no sender on record (a test's), is the
 // person with id 0's, one person as any other: no lookup is exempt.
 func (b *Bot) turnLookupPerson(ctx context.Context) videoPerson {
 	turn, inTurn := ctx.Value(turnKey{}).(*chatTurn)

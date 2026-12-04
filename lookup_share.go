@@ -20,7 +20,10 @@ import (
 // sender (videoSender). As it frees the slot, a lookup is charged the time
 // it held it, from the slot's grant to its release: its probe, its render
 // and a second render at a lower quality (HC2-9) included; its wait for
-// the slot is not charged. The hold is charged in full to the asker's
+// the slot is not charged. That is time by the clock, not CPU time: a
+// lookup that busy CPUs slow, at its nice level the first to be slowed
+// (lookupNice), holds the slot for that time and is charged it (blind
+// hc2b2b #4). The hold is charged in full to the asker's
 // bucket and, when the video's sender's is another bucket (shareKey), in
 // full to that one too: a lookup of one's own video is charged once. So
 // the lookups into one account's videos, whoever asks for them, hold the
@@ -78,8 +81,8 @@ func (s lookupShare) refilledAt(now time.Duration) lookupShare {
 // lookupShareLedger holds the shares that are not full: a person with no
 // entry has a full share, and an entry that refilled to lookupShareSize is
 // dropped when it is next read (left) and at anyone's next charge, so
-// after a charge the map holds only the people who looked within about
-// the hour before it.
+// after a charge the map holds only the people who looked, or whose
+// videos were looked into, within about the hour before it.
 type lookupShareLedger struct {
 	mu sync.Mutex
 	of map[videoPerson]lookupShare
@@ -99,7 +102,11 @@ var lookupShares = &lookupShareLedger{of: map[videoPerson]lookupShare{}}
 // as a video's sender: their own, by id, or, for a sender chat's post, the
 // one bucket every sender chat shares, as they share their place in the
 // video line (maxSenderChatPlaces): whoever makes a few groups or channels
-// gets no share for each.
+// gets no share for each. What follows from the one bucket (blind hc2b2b
+// #3): one group or channel can use it up for every other's, and until it
+// refills every turn that answers a sender chat's post is refused its
+// lookups, and every lookup of a video posted as a group or channel is
+// refused, whoever asks.
 func shareKey(person videoPerson) videoPerson {
 	if person.senderChat {
 		person.id = 0

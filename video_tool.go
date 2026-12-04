@@ -443,7 +443,8 @@ func (b *Bot) viewFrames(ctx context.Context, k convKey, in viewFramesInput, bud
 // its longest keyframe gap, HC2-9: a video whose gap is over
 // maxLookupKeyframeGap is refused here, before the slot, whatever frames
 // are asked of it, and one whose record holds none, stored before the
-// column was, is let through), the frames asked of it, the render
+// column was or by an older binary after a rollback, is let through),
+// the frames asked of it, the render
 // (renderLookup, which first refuses a lookup whose asker's share of the
 // lookup slot is used up, errLookupShareUsed: the model reads
 // lookupShareUsed, or whose video's sender's is, errSenderShareUsed: it
@@ -613,12 +614,29 @@ func (b *Bot) renderLookup(ctx context.Context, v Video, spec sheetSpec, budget 
 }
 
 // maxLookupKeyframeGap is the longest keyframe gap, in seconds, of a video
-// a frame lookup may look into (HC2-9; the controller's ruling): a render
-// decodes from the keyframe at or before the time it seeks to, so a
-// lookup into a video with a longer gap could have to decode that much of
-// it, on one thread, before it reaches the stretch it reads (blind Task 7
-// r1 #1). The gap is the one the video's intake recorded
-// (Video.KeyframeGap).
+// a frame lookup may look into (HC2-9; the controller's ruling), by the
+// gap the video's intake recorded (Video.KeyframeGap). It is a screen, not
+// a bound (batch B2b round 2, R2-3; blind hc2b2b #1).
+//
+// What it is for: a render decodes from the keyframe its seek lands on,
+// so a lookup into an ordinary video with few keyframes has to decode a
+// long stretch of it, on one thread, before it reaches the one it reads
+// (blind Task 7 r1 #1). Such a video is refused at once, so its lookups
+// do not each run out their deadline.
+//
+// What it does not do: the recorded gap is what the file's own packet
+// flags and timestamps say (keyframeGap), and the render's seek goes by
+// the file's index and its default stream, not by them. A file made for
+// it passes the check and still decodes from far back. The reviewer
+// measured three such files, each with a recorded gap of about 15 s or
+// less and a lookup of about 9 s in the sandbox: a Matroska file with its
+// cue points voided, a file with a second video stream, and one with
+// many frames squeezed into few seconds of timestamps.
+//
+// What bounds every lookup, such a file's included: lookupDeadline, its
+// one decode thread (lookupThreads), its CPU priority (lookupNice), the
+// call's max_lookups (lookupBudget) and the two shares it is charged to
+// (lookupShares).
 const maxLookupKeyframeGap = 20.0
 
 // errLookupShareUsed is a lookup refused before it asked for the slot: its

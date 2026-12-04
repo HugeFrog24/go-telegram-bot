@@ -309,10 +309,10 @@ var videoKeyframeGap = keyframeGap
 // keyframeGapOf is the longest keyframe gap, in seconds, that the record of
 // the video at path, probed as probe, is to keep (HC2-9): the scan's
 // (videoKeyframeGap), or, when the scan failed, ran out of output or time,
-// or found no keyframe, the video's whole length, which is logged. No
-// video can need more decoding than its own length, so a failed scan costs
-// a video of maxLookupKeyframeGap seconds or less nothing, and a longer
-// one its frame lookups.
+// or found no keyframe, the video's whole length, which is logged. That
+// is the most an ordinary video's gap can be, so a failed scan costs a
+// video of maxLookupKeyframeGap seconds or less nothing, and a longer one
+// its frame lookups.
 func (b *Bot) keyframeGapOf(ctx context.Context, row Message, path string, probe mediaProbe) float64 {
 	gap, err := videoKeyframeGap(ctx, path, probe)
 	if err != nil {
@@ -796,9 +796,9 @@ func videoNote(kind string, duration float64, size int64, reason string) string 
 // is refused (lookup, whose own check this one repeats), so its label
 // ends "; no lookups" instead, as a video sticker's does (stickerLabel),
 // and promises none (batch B2b round 2, R2-4). A video with no gap on
-// record, stored before the column was, keeps "lookups until": its
-// lookups are let through. The ref is there either way: a lookup names
-// it.
+// record, stored before the column was or by an older binary after a
+// rollback, keeps "lookups until": its lookups are let through. The ref
+// is there either way: a lookup names it.
 func videoLabel(v Video, frames int, lookups bool) string {
 	step := v.Duration / float64(frames)
 	label := fmt.Sprintf("%s %s (%s, %d×%d, %d frames every %s s",
