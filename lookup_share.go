@@ -60,8 +60,9 @@ func (s lookupShare) refilledAt(now time.Duration) lookupShare {
 
 // lookupShareLedger holds the shares that are not full: a person with no
 // entry has a full share, and an entry that refilled to lookupShareSize is
-// dropped (has, charge), so the map holds only the people who looked
-// within about the last hour.
+// dropped when it is next read (left) and at anyone's next charge, so
+// after a charge the map holds only the people who looked within about
+// the hour before it.
 type lookupShareLedger struct {
 	mu sync.Mutex
 	of map[videoPerson]lookupShare

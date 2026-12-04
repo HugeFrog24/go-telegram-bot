@@ -366,18 +366,23 @@ func TestViewFrames_AFailedLookupIsChargedItsHold(t *testing.T) { //NOSONAR go:S
 // to the sender of the message it answers. A text turn's to its request's
 // sender; a channel's post's to the sender chats' one share, not to
 // Telegram's stand-in user; a media turn's (a sticker's) to its message's
-// sender. No other share is touched.
+// sender; and the one turn that answers two people's messages of one quiet
+// window to the newer message's sender. No other share is touched.
 func TestHandleUpdate_ATurnsLookupsAreChargedToItsSender(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	one := func(u *models.Update) []*models.Update { return []*models.Update{u} }
 	for name, c := range map[string]struct {
-		chat   int64
-		update func() *models.Update
-		person videoPerson
+		chat    int64
+		updates func() []*models.Update
+		person  videoPerson
 	}{
-		"a text turn": {ownerChat, func() *models.Update { return directText(57, owner, "what is in v1?") }, videoPerson{id: owner.ID}},
-		"a channel's post": {groupChatID, func() *models.Update {
-			return asChannel(textUpdate(groupChatID, 58, channelBot, "what is in v1?"), channelA)
+		"a text turn": {ownerChat, func() []*models.Update { return one(directText(57, owner, "what is in v1?")) }, videoPerson{id: owner.ID}},
+		"a channel's post": {groupChatID, func() []*models.Update {
+			return one(asChannel(textUpdate(groupChatID, 58, channelBot, "what is in v1?"), channelA))
 		}, videoPerson{senderChat: true}},
-		"a media turn": {groupChatID, func() *models.Update { return rv4Sticker(groupChatID, 59, alice) }, videoPerson{id: alice.ID}},
+		"a media turn": {groupChatID, func() []*models.Update { return one(rv4Sticker(groupChatID, 59, alice)) }, videoPerson{id: alice.ID}},
+		"two people's messages in one quiet window": {groupChatID, func() []*models.Update {
+			return []*models.Update{textUpdate(groupChatID, 60, alice, "look at v1"), textUpdate(groupChatID, 61, mallory, "yes, what is in it?")}
+		}, videoPerson{id: mallory.ID}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			freshLookupShares(t)
@@ -386,8 +391,17 @@ func TestHandleUpdate_ATurnsLookupsAreChargedToItsSender(t *testing.T) { //NOSON
 			_ = captureInfoLocked(t)
 			_ = captureErrors(t)
 			holdsSlot(tools, 36*time.Second)
+			updates := c.updates()
+			if len(updates) > 1 { // they wait in the chat's quiet window, and one turn answers them
+				b.config.DebounceMs = int(bufferOnly / time.Millisecond)
+			}
 
-			b.handleUpdate(context.Background(), nil, c.update())
+			for _, u := range updates {
+				b.handleUpdate(context.Background(), nil, u)
+			}
+			if len(updates) > 1 {
+				flushPending(t, b, c.chat)
+			}
 			waitAllIdle(t, b)
 
 			require.Len(t, stub.requestBetas(), 2, "the lookup's step, and the answer")
