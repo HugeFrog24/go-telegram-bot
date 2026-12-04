@@ -291,6 +291,7 @@ func sandboxGaps(r sandboxReport) string {
 type sandboxReport struct {
 	ABI            int  `json:"landlock_abi"`    // the Landlock ABI applied; 0 for none
 	OOMScoreAdj    bool `json:"oom_score_adj"`   // whether oom_score_adj was set to 1000
+	Nice           bool `json:"nice"`            // whether the check run's nice level, toolNice, was set (HC2-6)
 	Seccomp        bool `json:"seccomp"`         // whether the seccomp filter was installed
 	TaskCap        bool `json:"task_cap"`        // whether RLIMIT_NPROC binds the user (root is exempt)
 	NoCapabilities bool `json:"no_capabilities"` // whether every capability set was empty after the drop

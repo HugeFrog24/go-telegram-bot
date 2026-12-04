@@ -51,6 +51,21 @@ const (
 	toolWaitDelay   = 2 * time.Second
 )
 
+// The nice level of a tool's run (HC2-6), which the sandbox helper sets on
+// Linux before it execs the tool (setNice): toolNice for every run but a
+// frame lookup's, lookupNice, the highest there is, for a lookup's probe
+// and render (lookupRun). The kernel weighs nice levels among the tasks it
+// schedules as one group, which the bot and its tools always are (the
+// helper starts no session and joins no other control group), so when the
+// CPUs are busy the bot's own threads get most of them ahead of ffmpeg,
+// and a video's render most ahead of a lookup's run. They are weights, not
+// limits: with a CPU idle nothing changes. Elsewhere a tool runs directly,
+// at the bot's own level.
+const (
+	toolNice   = 10
+	lookupNice = 19
+)
+
 // stickerToolMemoryLimit is the address space of each child of a video
 // sticker's run, its probe's and its render's, on Linux only
 // (toolMemoryFor): half of toolMemoryLimit.
@@ -1139,14 +1154,34 @@ func runToolCmd(ctx context.Context, name string, build func(context.Context) (*
 // the sandbox helper (ffmpeg_linux.go, sandbox_linux.go); elsewhere directly,
 // once a bot allowed that. It fails with errNoSandbox when neither can be.
 // On Linux the run's CPU time is capped at twice ctx's timeout, as
-// RLIMIT_CPU (cpuTimeLimit; Ruling 16 item 2, Ruling 19 item 7), and its
-// address space at memory bytes, as RLIMIT_AS (toolMemoryFor).
+// RLIMIT_CPU (cpuTimeLimit; Ruling 16 item 2, Ruling 19 item 7), its
+// address space at memory bytes, as RLIMIT_AS (toolMemoryFor), and its
+// nice level is ctx's (niceOf).
 func newToolCmd(ctx context.Context, bin, dir, font string, memory uint64, args []string) (*exec.Cmd, error) {
-	path, argv, err := toolCommand(bin, dir, font, cpuTimeLimit(ctx), memory, args)
+	path, argv, err := toolCommand(bin, dir, font, cpuTimeLimit(ctx), niceOf(ctx), memory, args)
 	if err != nil {
 		return nil, err
 	}
 	return toolProcess(ctx, dir, path, argv...), nil
+}
+
+// lookupRunKey marks a context as a frame lookup's (lookupRun).
+type lookupRunKey struct{}
+
+// lookupRun marks ctx as a frame lookup's: every tool run under it, the
+// lookup's probe and its render, is a lookup's run (niceOf). renderLookup
+// alone marks one.
+func lookupRun(ctx context.Context) context.Context {
+	return context.WithValue(ctx, lookupRunKey{}, true)
+}
+
+// niceOf is the nice level of a tool run under ctx (HC2-6): lookupNice for
+// a frame lookup's (lookupRun), toolNice for every other.
+func niceOf(ctx context.Context) int {
+	if ctx.Value(lookupRunKey{}) != nil {
+		return lookupNice
+	}
+	return toolNice
 }
 
 // toolProcess is a child of the ffmpeg layer: its stdin stays nil (the null

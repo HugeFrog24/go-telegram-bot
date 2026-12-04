@@ -1375,9 +1375,10 @@ func TestMediaSandbox_Limits(t *testing.T) { //NOSONAR go:S100 -- underscore sep
 	_, rest, ok := strings.Cut(procFile(t, pid, "stat"), ") ") // pid (comm) state ppid pgrp ...
 	require.True(t, ok)
 	fields := strings.Fields(rest)
-	require.GreaterOrEqual(t, len(fields), 3)
+	require.GreaterOrEqual(t, len(fields), 17)
 	assert.Equal(t, strconv.Itoa(pid), fields[2], "the tool leads its own process group")
 	assert.Equal(t, strconv.Itoa(os.Getpid()), fields[1], "and is still the bot's child")
+	assert.Equal(t, strconv.Itoa(toolNice), fields[16], "nice, stat's field 19: a run that is no lookup's has toolNice (HC2-6)")
 }
 
 // The helper is Go, and on glibc its runtime alone holds more address space
@@ -1667,7 +1668,7 @@ func TestNewSandboxSpec_InputDirGuard(t *testing.T) { //NOSONAR go:S100 -- under
 	link := filepath.Join(t.TempDir(), "repo")
 	require.NoError(t, os.Symlink(root, link))
 	spec := func(dir string) error {
-		_, err := newSandboxSpec(dir, "", "/usr/bin/ffprobe", 20, toolMemoryLimit)
+		_, err := newSandboxSpec(dir, "", "/usr/bin/ffprobe", 20, toolNice, toolMemoryLimit)
 		return err
 	}
 
@@ -1802,14 +1803,15 @@ func TestVideoStore_AStoredVideoIsProbedInTheSandbox(t *testing.T) { //NOSONAR g
 // The spec is strict: anything malformed is refused before any exec.
 func TestParseSandboxArgs(t *testing.T) {
 	dir := t.TempDir()
-	good := sandboxSpec{InputDir: dir, FontFile: "/usr/share/fonts/x.ttf", Tool: "/usr/bin/ffmpeg", MemoryLimit: toolMemoryLimit, CPUSeconds: 120}
+	good := sandboxSpec{InputDir: dir, FontFile: "/usr/share/fonts/x.ttf", Tool: "/usr/bin/ffmpeg", MemoryLimit: toolMemoryLimit, CPUSeconds: 120,
+		Nice: toolNice}
 	inv, err := parseSandboxArgs([]string{good.String(), "--", "/usr/bin/ffmpeg", "-version"})
 	require.NoError(t, err)
 	assert.Equal(t, good, inv.spec)
 	assert.Equal(t, []string{"/usr/bin/ffmpeg", "-version"}, inv.argv)
 	assert.False(t, inv.check)
 
-	checkSpec := sandboxSpec{InputDir: dir, MemoryLimit: toolMemoryLimit, CPUSeconds: 60}
+	checkSpec := sandboxSpec{InputDir: dir, MemoryLimit: toolMemoryLimit, CPUSeconds: 60, Nice: toolNice}
 	inv, err = parseSandboxArgs([]string{checkSpec.String(), "--check", filepath.Join(dir, "media"), "/tmp/outside/file"})
 	require.NoError(t, err)
 	assert.True(t, inv.check)
@@ -1847,6 +1849,10 @@ func TestParseSandboxArgs(t *testing.T) {
 		"huge memory limit":     {with(func(s *sandboxSpec) { s.MemoryLimit = 1 << 50 }), "--", "/usr/bin/ffmpeg"},
 		"no CPU limit":          {with(func(s *sandboxSpec) { s.CPUSeconds = 0 }), "--", "/usr/bin/ffmpeg"},
 		"huge CPU limit":        {with(func(s *sandboxSpec) { s.CPUSeconds = 1 << 40 }), "--", "/usr/bin/ffmpeg"},
+		"no nice level":         {strings.Replace(good.String(), `,"nice":10`, "", 1), "--", "/usr/bin/ffmpeg"},
+		"nice level 0":          {with(func(s *sandboxSpec) { s.Nice = 0 }), "--", "/usr/bin/ffmpeg"},
+		"another nice level":    {with(func(s *sandboxSpec) { s.Nice = 15 }), "--", "/usr/bin/ffmpeg"},
+		"a negative nice level": {with(func(s *sandboxSpec) { s.Nice = -5 }), "--", "/usr/bin/ffmpeg"},
 		"check with a tool":     {good.String(), "--check", filepath.Join(dir, "media"), "/tmp/outside/file"},
 		"check, one path":       {checkSpec.String(), "--check", filepath.Join(dir, "media")},
 		"check, inside outside": {checkSpec.String(), "--check", "/tmp/elsewhere/media", "/tmp/outside/file"},
@@ -1864,11 +1870,12 @@ func TestMediaSandbox_BadSpecNoExec(t *testing.T) { //NOSONAR go:S100 -- undersc
 	require.NoError(t, err)
 	exe, err := os.Executable()
 	require.NoError(t, err)
-	good := sandboxSpec{InputDir: t.TempDir(), Tool: echo, MemoryLimit: toolMemoryLimit, CPUSeconds: 60, AllowUnsandboxed: true}
+	good := sandboxSpec{InputDir: t.TempDir(), Tool: echo, MemoryLimit: toolMemoryLimit, CPUSeconds: 60, Nice: toolNice, AllowUnsandboxed: true}
 	for name, args := range map[string][]string{
 		"not JSON":       {"{", "--", echo, "ran"},
 		"tool mismatch":  {good.String(), "--", "/bin/sh", "-c", "echo ran"},
 		"relative input": {strings.Replace(good.String(), good.InputDir, "rel", 1), "--", echo, "ran"},
+		"another nice":   {strings.Replace(good.String(), `"nice":10`, `"nice":0`, 1), "--", echo, "ran"},
 	} {
 		cmd := exec.Command(exe, append([]string{mediaSandboxArg}, args...)...) // #nosec G204 -- the test binary
 		cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
@@ -2036,7 +2043,7 @@ func TestToolSelfTest_Sandboxed(t *testing.T) { //NOSONAR go:S100 -- underscore 
 		return
 	}
 	require.NoError(t, err, "%q", toolStderr(err))
-	assert.Equal(t, sandboxReport{ABI: abi, OOMScoreAdj: true, Seccomp: true, TaskCap: true, NoCapabilities: true}, report)
+	assert.Equal(t, sandboxReport{ABI: abi, OOMScoreAdj: true, Nice: true, Seccomp: true, TaskCap: true, NoCapabilities: true}, report)
 }
 
 // The helper's check mode fails, and with it the self-test, if Landlock does
@@ -2053,6 +2060,7 @@ func TestSandboxSelfCheck_Report(t *testing.T) { //NOSONAR go:S100 -- underscore
 	}
 	assert.Equal(t, abi, report.ABI)
 	assert.True(t, report.OOMScoreAdj)
+	assert.True(t, report.Nice, "the check run's nice level, toolNice, was set (HC2-6)")
 	assert.Equal(t, seccompProbe() == nil, report.Seccomp, "the filter is installed wherever the kernel can run it")
 	assert.True(t, report.NoCapabilities, "every capability set is empty after the drop (Ruling 19 item 4)")
 	assert.Equal(t, !taskCapUnbound(t), report.TaskCap, "the task cap binds every user but root")
@@ -2075,7 +2083,7 @@ func TestNewToolCmd_Linux(t *testing.T) { //NOSONAR go:S100 -- underscore separa
 	require.NoError(t, err)
 	noSandbox := sandboxUsable(sandboxAvailable())
 	assert.Equal(t, sandboxSpec{InputDir: dir, FontFile: "/fonts/f.ttf", Tool: "/abs/ffmpeg", MemoryLimit: toolMemoryLimit, CPUSeconds: 120,
-		AllowUnsandboxed: noSandbox != nil || taskCapUnbound(t)}, inv.spec)
+		Nice: toolNice, AllowUnsandboxed: noSandbox != nil || taskCapUnbound(t)}, inv.spec)
 	require.NotNil(t, cmd.SysProcAttr)
 	assert.Equal(t, syscall.SIGKILL, cmd.SysProcAttr.Pdeathsig, "SIGKILL when the bot dies")
 	assert.True(t, cmd.SysProcAttr.Setpgid, "its own process group (Ruling 12 item 5)")
@@ -2097,6 +2105,14 @@ func TestNewToolCmd_Linux(t *testing.T) { //NOSONAR go:S100 -- underscore separa
 	inv, err = parseSandboxArgs(cmd.Args[2:])
 	require.NoError(t, err)
 	assert.EqualValues(t, stickerToolMemoryLimit, inv.spec.MemoryLimit, "the sticker's cap, in its spec")
+
+	// The nice level is the run's own (niceOf): a frame lookup's runs ask
+	// for lookupNice, every other for toolNice (HC2-6).
+	cmd, err = newToolCmd(lookupRun(context.Background()), "/abs/ffmpeg", dir, "", toolMemoryLimit, nil)
+	require.NoError(t, err)
+	inv, err = parseSandboxArgs(cmd.Args[2:])
+	require.NoError(t, err)
+	assert.Equal(t, lookupNice, inv.spec.Nice, "a lookup's level, in its spec")
 
 	_, err = newToolCmd(context.Background(), "/abs/ffmpeg", "", "", toolMemoryLimit, nil)
 	assert.Error(t, err, "no input directory, no run: the bot's own working directory is never granted")
@@ -2122,6 +2138,7 @@ func TestNewBot_VideoGateSandboxOn(t *testing.T) { //NOSONAR go:S100 -- undersco
 		"metadata, process existence, readlink and statfs, the thread-exec residual and its backstop, the shared task pool (Ruling 19 items 1, 2 and 8)")
 	assert.Equal(t, 1, strings.Count(logged.String(), "does not cover"))
 	assert.NotContains(t, logged.String(), "oom_score_adj")
+	assert.NotContains(t, logged.String(), "nice level", "the check run's nice level was set (HC2-6)")
 }
 
 // The Landlock ABI the helper applies (Ruling 15): the kernel's own, but an

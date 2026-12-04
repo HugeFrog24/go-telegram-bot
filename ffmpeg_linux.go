@@ -24,13 +24,13 @@ const toolTimeLimitFlag = false
 // toolCommand runs bin with args through the media sandbox helper: the bot's
 // own binary, told the spec, which limits and Landlocks itself and then execs
 // bin in place (sandbox_linux.go). It replaced Ruling 12's /bin/sh wrapper.
-// cpu is the run's CPU-time limit in seconds, memory its address space in
-// bytes (toolMemoryFor).
-func toolCommand(bin, dir, font string, cpu int, memory uint64, args []string) (string, []string, error) {
+// cpu is the run's CPU-time limit in seconds, nice its nice level (niceOf),
+// memory its address space in bytes (toolMemoryFor).
+func toolCommand(bin, dir, font string, cpu, nice int, memory uint64, args []string) (string, []string, error) {
 	if bin == "" {
 		return "", nil, errors.New("no tool")
 	}
-	spec, err := newSandboxSpec(dir, font, bin, cpu, memory)
+	spec, err := newSandboxSpec(dir, font, bin, cpu, nice, memory)
 	if err != nil {
 		return "", nil, err
 	}

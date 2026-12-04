@@ -112,6 +112,7 @@ type sandboxSpec struct {
 	Tool             string `json:"tool,omitempty"`              // read and execute: the tool ("" for a check)
 	MemoryLimit      uint64 `json:"memory_limit"`                // RLIMIT_AS, soft and hard
 	CPUSeconds       uint64 `json:"cpu_seconds"`                 // RLIMIT_CPU, soft and hard: twice the call's timeout
+	Nice             int    `json:"nice"`                        // the nice level: toolNice, or a frame lookup's lookupNice (HC2-6)
 	AllowUnsandboxed bool   `json:"allow_unsandboxed,omitempty"` // a kernel without Landlock is not an error
 }
 
@@ -143,6 +144,9 @@ func (s sandboxSpec) validate() error {
 	if s.CPUSeconds < 1 || s.CPUSeconds > maxSandboxCPU {
 		return fmt.Errorf("CPU limit %d s out of range", s.CPUSeconds)
 	}
+	if s.Nice != toolNice && s.Nice != lookupNice {
+		return fmt.Errorf("nice level %d is neither %d nor %d", s.Nice, toolNice, lookupNice)
+	}
 	return nil
 }
 
@@ -155,15 +159,16 @@ func sandboxPath(what, p string) error {
 }
 
 // newSandboxSpec builds the spec for a run in dir: a tool run when tool is
-// set, a check otherwise, with cpu seconds of CPU time (cpuTimeLimit) and
+// set, a check otherwise, with cpu seconds of CPU time (cpuTimeLimit), the
+// nice level nice (niceOf: toolNice, or a frame lookup's lookupNice) and
 // memory bytes of address space (toolMemoryFor: a video sticker's runs have
 // a cap of their own). It fails with errNoSandbox when there is no
 // Landlock and no bot allowed running without it.
-func newSandboxSpec(dir, font, tool string, cpu int, memory uint64) (sandboxSpec, error) {
+func newSandboxSpec(dir, font, tool string, cpu, nice int, memory uint64) (sandboxSpec, error) {
 	if font != "" {
 		font = filepath.Clean(font) // the same file; resolveFontFile already took it
 	}
-	spec := sandboxSpec{InputDir: dir, FontFile: font, Tool: tool, MemoryLimit: memory,
+	spec := sandboxSpec{InputDir: dir, FontFile: font, Tool: tool, MemoryLimit: memory, Nice: nice,
 		CPUSeconds: uint64(max(cpu, 1)), AllowUnsandboxed: unsandboxedAllowed()} // #nosec G115 -- positive, from cpuTimeLimit
 	if err := sandboxUsable(sandboxAvailable()); err != nil && !spec.AllowUnsandboxed {
 		return spec, fmt.Errorf("%w: %w", errNoSandbox, err)
@@ -363,7 +368,8 @@ func mediaSandbox(args []string, ppid int) error {
 
 // applySandbox applies, in order: the capability drop (dropCapabilities),
 // the rlimits with the task probe (the address-space and task limits
-// themselves come last, see underLastLimits), oom_score_adj (best effort),
+// themselves come last, see underLastLimits), oom_score_adj and the spec's
+// nice level (each best effort: setOOMScoreAdj, setNice),
 // Pdeathsig re-armed on this thread, no_new_privs, Landlock at the best ABI
 // the kernel has (see sandboxABI), and the seccomp filter (see
 // sandboxSeccomp), all on this thread, which then execs the tool. A task cap
@@ -391,6 +397,7 @@ func applySandbox(spec sandboxSpec, ppid int, v sandboxVariant, check bool) (san
 		return report, limits, errTaskCapUnbound
 	}
 	report.OOMScoreAdj = setOOMScoreAdj() == nil
+	report.Nice = setNice(spec.Nice) == nil
 	// Pdeathsig belongs to the thread that inherited it, and a new thread
 	// starts without it. Exec from another thread would drop it, so this one
 	// takes it again, and a parent already gone means no run (Ruling 14 note 2).
@@ -886,6 +893,19 @@ func setOOMScoreAdj() error {
 	return err
 }
 
+// setNice gives this thread, and so the tool it then execs, the nice level
+// n (HC2-6: toolNice, or a frame lookup's lookupNice): on Linux
+// setpriority(PRIO_PROCESS, 0) sets the calling thread's, and
+// applySandbox runs on the thread that execs. It comes before the seccomp
+// filter, which refuses setpriority and every sched_set* call, so the tool
+// cannot take the level back. Like oom_score_adj it is a preference, not a
+// control: a failure (a bot that itself runs at a higher nice level may
+// not lower it; a container's own seccomp profile may refuse the call) is
+// reported (sandboxReport.Nice), and the run goes on at the level it has.
+func setNice(n int) error {
+	return unix.Setpriority(unix.PRIO_PROCESS, 0, n)
+}
+
 // landlockProbe asks once per process.
 var landlockProbe = sync.OnceValues(landlockABI)
 
@@ -1097,8 +1117,9 @@ func tcpBindDenied() error {
 
 // sandboxSelfCheck runs the helper in check mode on dir, the self-test's
 // input directory, with inside its file, through the production runner. It
-// returns the helper's report: the Landlock ABI it applied (0 for none) and
-// whether oom_score_adj took.
+// returns the helper's report: the Landlock ABI it applied (0 for none),
+// whether oom_score_adj and the nice level (toolNice, as a run's that is no
+// lookup's) took, and the rest (sandboxReport).
 func sandboxSelfCheck(ctx context.Context, dir, inside string) (sandboxReport, error) {
 	outsideDir, err := os.MkdirTemp("", "video-selftest-outside-")
 	if err != nil {
@@ -1109,7 +1130,7 @@ func sandboxSelfCheck(ctx context.Context, dir, inside string) (sandboxReport, e
 	if err := os.WriteFile(outside, []byte("outside the input directory"), 0o600); err != nil {
 		return sandboxReport{}, err
 	}
-	spec, err := newSandboxSpec(dir, "", "", cpuTimeLimit(ctx), toolMemoryLimit)
+	spec, err := newSandboxSpec(dir, "", "", cpuTimeLimit(ctx), toolNice, toolMemoryLimit)
 	if err != nil {
 		return sandboxReport{}, err
 	}

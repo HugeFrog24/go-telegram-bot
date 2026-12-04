@@ -168,9 +168,9 @@ func stubGate(t *testing.T, probe func() (int, error), selfTest func(context.Con
 }
 
 // reporting is a stand-in self-test that passes and reports r's layers,
-// with oom_score_adj set and every capability dropped.
+// with oom_score_adj and the nice level set and every capability dropped.
 func reporting(r sandboxReport) func(context.Context, string, bool) (sandboxReport, error) {
-	r.OOMScoreAdj, r.NoCapabilities = true, true
+	r.OOMScoreAdj, r.Nice, r.NoCapabilities = true, true, true
 	return func(context.Context, string, bool) (sandboxReport, error) { return r, nil }
 }
 
@@ -486,6 +486,33 @@ func TestNewBot_VideoGate(t *testing.T) { //NOSONAR go:S100 -- underscore separa
 		b := videoGateBot(t, setupTestDB(t), &VideoConfig{AllowUnsandboxed: true})
 		assert.True(t, b.videoOn())
 		assert.Contains(t, logged.String(), "[video_gate_bot] video: oom_score_adj could not be set")
+	})
+
+	// The nice level is a preference too (HC2-6): when the check run's
+	// could not be set the gate says so, once, and video stays on; when it
+	// was, the gate says nothing of it.
+	t.Run("the nice level not applied: on, logged", func(t *testing.T) {
+		if !sandboxHelper {
+			t.Skip("the nice level is set only by the sandbox helper, on Linux")
+		}
+		onPath(t)
+		stubGate(t, func() (int, error) { return 7, nil },
+			func(context.Context, string, bool) (sandboxReport, error) {
+				return sandboxReport{ABI: 7, OOMScoreAdj: true}, nil
+			})
+		reset()
+		b := videoGateBot(t, setupTestDB(t), &VideoConfig{AllowUnsandboxed: true})
+		assert.True(t, b.videoOn())
+		assert.Contains(t, logged.String(), "[video_gate_bot] video: the nice level of ffmpeg's runs could not be set (10 was asked); "+
+			"a run whose level cannot be set keeps the bot's own CPU priority\n")
+		assert.Equal(t, 1, strings.Count(logged.String(), "nice level"))
+		assert.NotContains(t, logged.String(), "oom_score_adj")
+
+		stubGate(t, func() (int, error) { return 7, nil }, reporting(sandboxReport{ABI: 7}))
+		reset()
+		b = videoGateBot(t, setupTestDB(t), &VideoConfig{AllowUnsandboxed: true})
+		assert.True(t, b.videoOn())
+		assert.NotContains(t, logged.String(), "nice level")
 	})
 
 	// E2, the startup check (scoped F5): video on makes the install's video

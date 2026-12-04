@@ -541,14 +541,19 @@ func unsandboxedHarm(helper bool, r sandboxReport) string {
 
 // logSandbox logs the sandbox the self-test reported, in every mode that runs
 // video (sandboxSummary): its layers, a partial sandbox's too, and, once,
-// what they leave open (Rulings 15, 16 and 19); and when oom_score_adj
-// could not be set.
+// what they leave open (Rulings 15, 16 and 19); and when oom_score_adj, or
+// the check run's nice level (HC2-6), could not be set: each only where
+// the helper sets it, on Linux.
 func logSandbox(botID string, sandboxed bool, report sandboxReport) {
 	for _, line := range sandboxSummary(sandboxHelper, sandboxed, report) {
 		InfoLogger.Printf("[%s] video: %s", botID, line)
 	}
 	if toolMemoryCapped && !report.OOMScoreAdj {
 		InfoLogger.Printf("[%s] video: oom_score_adj could not be set; under memory pressure the OOM killer may pick the bot before ffmpeg", botID)
+	}
+	if sandboxHelper && !report.Nice {
+		InfoLogger.Printf("[%s] video: the nice level of ffmpeg's runs could not be set (%d was asked); a run whose level cannot be set "+
+			"keeps the bot's own CPU priority", botID, toolNice)
 	}
 }
 

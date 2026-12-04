@@ -21,10 +21,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// standInSleepLimits waits for the stand-in tool this test started (a
-// child of the test process whose script exec'd "sleep 37") and returns
-// its /proc limits, read from outside: the sandbox gives the tool no /proc.
+// standInSleepLimits is the /proc limits of the stand-in tool this test
+// started (standInSleepFile).
 func standInSleepLimits(t *testing.T) string {
+	t.Helper()
+	return standInSleepFile(t, "limits")
+}
+
+// standInSleepFile waits for the stand-in tool this test started (a
+// child of the test process whose script exec'd "sleep 37") and returns
+// its /proc file name (limits, stat), read from outside: the sandbox gives
+// the tool no /proc.
+func standInSleepFile(t *testing.T, name string) string {
 	t.Helper()
 	var limits string
 	require.Eventually(t, func() bool {
@@ -53,7 +61,7 @@ func standInSleepLimits(t *testing.T) string {
 			if fields := strings.Fields(rest); len(fields) < 2 || fields[1] != strconv.Itoa(os.Getpid()) {
 				continue
 			}
-			if l, err := os.ReadFile(filepath.Join(dir, "limits")); err == nil { // #nosec G304 -- a procfs path
+			if l, err := os.ReadFile(filepath.Join(dir, name)); err == nil { // #nosec G304 -- a procfs path
 				limits = string(l)
 				return true
 			}

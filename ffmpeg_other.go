@@ -22,8 +22,9 @@ const toolTimeLimitFlag = true
 // Nor is there an address-space cap: the run's memory (toolMemoryFor) goes
 // unset, as every rlimit does off Linux, so a video sticker's run here is
 // bounded by -max_alloc alone (an existing gap of the dev-only OSes,
-// H-C2's).
-func toolCommand(bin, _, _ string, _ int, _ uint64, args []string) (string, []string, error) {
+// H-C2's). Nor a nice level: the run's (niceOf) is ignored, and the tool
+// keeps the bot's own.
+func toolCommand(bin, _, _ string, _, _ int, _ uint64, args []string) (string, []string, error) {
 	if !unsandboxedAllowed() {
 		_, err := sandboxAvailable()
 		return "", nil, fmt.Errorf("%w: %w", errNoSandbox, err)

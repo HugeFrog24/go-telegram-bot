@@ -500,7 +500,9 @@ func (b *Bot) lookup(ctx context.Context, k convKey, in viewFramesInput, budget 
 // conversation's video job (R7-4, C14): a lookup never waits behind a
 // video's or a sticker's render, nor they behind it. Its render decodes
 // with lookupThreads (one thread), so on 2 CPUs a video's render beside it
-// keeps a core.
+// keeps a core. Its probe and its render run at the lookups' nice level
+// (lookupRun: lookupNice, above every other run's toolNice; HC2-6), so on
+// a busy host they yield the CPU to a video's render.
 //
 // The slot is held across the probe and the render alone, both
 // synchronous: each returns once its tool has exited (on Linux its process
@@ -509,7 +511,7 @@ func (b *Bot) lookup(ctx context.Context, k convKey, in viewFramesInput, budget 
 // not arise). The turn's context's end (a restart, a Stop, a Business
 // stand-down) kills a running tool, as any run's context does.
 func (b *Bot) renderLookup(ctx context.Context, v Video, spec sheetSpec, budget *lookupBudget) ([]byte, []float64, error) {
-	ctx, cancel := context.WithTimeout(ctx, lookupDeadline)
+	ctx, cancel := context.WithTimeout(lookupRun(ctx), lookupDeadline)
 	defer cancel()
 	select {
 	case lookupSlots <- struct{}{}:
