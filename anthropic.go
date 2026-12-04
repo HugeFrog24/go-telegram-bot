@@ -77,7 +77,12 @@ var errResendStopped = errors.New("a resend stopped before it went: a frame it c
 // longer available. When one is, the attempt does not go, and the
 // request's context is cancelled with cause errResendStopped (cancel),
 // which ends the SDK's resends of it. The first attempt is not asked
-// about: the loop's check came just before it.
+// about: the loop's check came just before it. It runs once per attempt
+// of the SDK's: the resends Go's HTTP transport makes by itself within an
+// attempt (over HTTP/2, after a refused stream, a GOAWAY or a connection
+// no longer usable: up to 7, with 63 to 67 s of waits in all) do not pass
+// through it, so a frame whose video dies then still goes
+// (getAnthropicResponse).
 func recheckOnResend(died func() bool, cancel context.CancelCauseFunc) option.RequestOption {
 	attempt := 0
 	return option.WithMiddleware(func(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
@@ -247,7 +252,14 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 		// no heal and no pause continuation. What stays, for every attempt
 		// alike, the first and each resend: a video that dies between its
 		// check and the attempt going out reaches the model in that
-		// attempt. Nothing of a frame is stored.
+		// attempt. So does one that dies while Go's HTTP transport, below
+		// the SDK's middleware and so unseen by recheckOnResend, sends an
+		// attempt again by itself (Go 1.27.4's HTTP/2 RoundTripOpt: after a
+		// refused stream, a GOAWAY or a connection no longer usable, up to
+		// 7 times, the first at once, then after 1, 2, 4, 8, 16 and 32 s,
+		// each with up to 10% more, cut to whole seconds: 63 to 67 s of
+		// waits in all), which only the turn's cancel cuts short. Nothing of
+		// a frame is stored.
 		steps, fixed := toolResultBlocks(resumed)
 		if step, ref := b.dropDeadFrames(k, budget, sent, fixed, steps...); step >= 0 {
 			var later, paused int
