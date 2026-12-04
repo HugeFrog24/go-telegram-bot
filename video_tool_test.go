@@ -927,6 +927,8 @@ func TestRunClientTools_FixedTexts(t *testing.T) { //NOSONAR go:S100 -- undersco
 		"a DB error":             {input: frameAt("v1", 1, 1, 1), want: "video v1 is no longer available", setUp: closeTheDB},
 		"the person's share used": {input: frameAt("v1", 1, 1, 1), setUp: useUpShare,
 			want: "this person has used their share of frame lookups for now; answer from what you have already seen"},
+		"its keyframes too far apart": {input: frameAt("v1", 1, 1, 1), setUp: func(t *testing.T, b *Bot, v Video) { withKeyframeGap(t, b, v, 21.0) },
+			want: "video v1 cannot be looked at frame by frame; answer from its sheet"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			freshLookupShares(t)
@@ -1916,11 +1918,12 @@ func TestGetAnthropicResponse_AnUnknownToolTurnsToolsOffOnlyPastTheBudget(t *tes
 // video's length), a ref of no video, a video expired, a database error,
 // a video out of the turn's scope, its message deleted before the render
 // (the first live check) or during it (the second), no frame at that
-// time, a render that failed, its file gone at the render, and a success
-// with lookups left, of one frame or of a sheet. Only the budget's
-// refusal, a lookup past it, and the refusal for the person's share of
-// the lookup slot (HC2-7) turn them off. The changes the rows make come
-// as the call's first request does (hooks[0]).
+// time, a render that failed, its file gone at the render, an image over
+// its byte cap at both qualities, a video whose keyframes lie too far
+// apart (HC2-9), and a success with lookups left, of one frame or of a
+// sheet. Only the budget's refusal, a lookup past it, and the refusal for
+// the person's share of the lookup slot (HC2-7) turn them off. The
+// changes the rows make come as the call's first request does (hooks[0]).
 func TestGetAnthropicResponse_WhichLookupOutcomesTurnTheToolsOff(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	toolFailed := fmt.Errorf("%w: %w", errToolFailed, &toolError{tool: "ffmpeg", err: errors.New("exit status 1")})
 	bury := func(b *Bot, v Video) { b.buryMessages(shopChat, []int{v.TelegramMessageID}) }
@@ -1945,6 +1948,8 @@ func TestGetAnthropicResponse_WhichLookupOutcomesTurnTheToolsOff(t *testing.T) {
 		"no frame at that time":           {input: frameAt("v1", 1, 1, 1), sheetErr: fmt.Errorf("%w (%w)", errNoFrame, errUnsupportedMedia), want: fmt.Sprintf(lookupNoFrame, "0:01.0", "v1")},
 		"a render that failed":            {input: frameAt("v1", 1, 1, 1), sheetErr: toolFailed, want: fmt.Sprintf(lookupCouldNot, "v1")},
 		"its file gone at the render":     {input: frameAt("v1", 1, 1, 1), probeErr: fmt.Errorf("ffprobe: %w", fs.ErrNotExist), want: fmt.Sprintf(lookupGone, "v1")},
+		"its image over the cap twice":    {input: frameAt("v1", 1, 1, 1), sheetErr: fmt.Errorf("ffmpeg: %w", errToolOutputTooLarge), want: fmt.Sprintf(lookupCouldNot, "v1")},
+		"its keyframes too far apart":     {input: frameAt("v1", 1, 1, 1), atFirst: func(t *testing.T, b *Bot, v Video) { withKeyframeGap(t, b, v, 20.5) }, want: fmt.Sprintf(lookupNoSeeking, "v1")},
 		"a success, lookups left":         {input: frameAt("v1", 1, 1, 1), want: "frame at 0:01.0, lookups left: 5"},
 		"a sheet's success, lookups left": {input: frameAt("v1", 0, 4, 3), want: "frames at 0:00.0–0:02.7, lookups left: 5"},
 		"past the budget":                 {input: frameAt("v1", 1, 1, 1), noLookups: true, want: fmt.Sprintf(lookupBudgetUsed, 0), off: true},

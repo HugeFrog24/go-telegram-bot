@@ -224,10 +224,11 @@ func removeVideoEntry(dir *os.Root, name string) error {
 // variable so a test can make it fail, as an open file does on Windows.
 var videoRemoveAll = func(dir *os.Root, name string) error { return dir.RemoveAll(name) }
 
-// finiteVideo reports whether p's numbers can be stored: a duration that is
-// a finite number of seconds, at least 0, and sizes at least 0.
+// finiteVideo reports whether p's numbers can be stored: a duration and a
+// keyframe gap that are each a finite number of seconds, at least 0, and
+// sizes at least 0.
 func finiteVideo(p mediaProbe) bool {
-	return !math.IsNaN(p.Duration) && !math.IsInf(p.Duration, 0) && p.Duration >= 0 && p.Width >= 0 && p.Height >= 0
+	return finiteIn(p.Duration, 0, math.MaxFloat64) && finiteIn(p.KeyframeGap, 0, math.MaxFloat64) && p.Width >= 0 && p.Height >= 0
 }
 
 // saveVideo keeps data, a video of kind from Telegram message tgMessageID
@@ -276,9 +277,10 @@ func (b *Bot) saveVideo(k convKey, tgMessageID int, kind string, data []byte, pr
 	}
 	now, _ := b.laterNow()
 	now = wallUTC(now)
+	gap := probe.KeyframeGap
 	v := Video{BotID: b.botID, BusinessConnectionID: k.businessConnectionID, ChatID: k.chatID, ThreadID: k.threadID,
 		TelegramMessageID: tgMessageID, Kind: kind, Duration: probe.Duration, Width: probe.Width, Height: probe.Height,
-		SizeBytes: int64(len(data)), ExpiresAt: now.Add(time.Duration(b.video.RetentionHours) * time.Hour)}
+		KeyframeGap: &gap, SizeBytes: int64(len(data)), ExpiresAt: now.Add(time.Duration(b.video.RetentionHours) * time.Hour)}
 	v.CreatedAt, v.UpdatedAt = now, now
 	dir, evicted, reserved, err := b.reserveVideo(&v, ext)
 	if reserved {
@@ -1229,6 +1231,7 @@ func videoTombstone() map[string]any {
 	return map[string]any{
 		"deleted_at": videoTombstoneTime, "created_at": videoTombstoneTime, "updated_at": videoTombstoneTime, "expires_at": videoTombstoneTime,
 		"message_id": 0, "telegram_message_id": 0, "kind": "", "path": "", "duration": 0, "width": 0, "height": 0, "size_bytes": 0,
+		"keyframe_gap": nil,
 	}
 }
 

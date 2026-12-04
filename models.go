@@ -250,6 +250,14 @@ type Video struct {
 	Duration      float64
 	Width, Height int
 	SizeBytes     int64
+	// KeyframeGap is the video's longest keyframe gap, in seconds, as its
+	// intake's scan found it (keyframeGapOf; HC2-9): the most of it a frame
+	// lookup may have to decode before the stretch it reads, and its whole
+	// length when the scan failed. A lookup of a video whose gap is over maxLookupKeyframeGap
+	// is refused (lookup). NULL on a video's record means the record was
+	// stored before the column was: its lookups are allowed, until it
+	// expires. A tombstone keeps none (videoTombstone).
+	KeyframeGap *float64
 	// ExpiresAt is when its lookups end and its file goes (the video
 	// block's retention_hours from when it was saved).
 	ExpiresAt time.Time `gorm:"index"`

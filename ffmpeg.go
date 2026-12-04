@@ -32,6 +32,10 @@ const (
 	lookupTimeout      = 20 * time.Second
 )
 
+// keyframeTimeout bounds the keyframe scan of a video's intake
+// (keyframeGap), as probeTimeout bounds its probe.
+const keyframeTimeout = 10 * time.Second
+
 // Limits on every ffprobe/ffmpeg run. They implement the binding Task 2
 // section of docs/superpowers/research/2026-11-16-untrusted-video-parsing-decisions.md
 // ("item N" below refers to it).
@@ -50,6 +54,13 @@ const (
 	toolStderrTail  = 64 << 10   // stderr bytes kept for the log (item 7)
 	toolWaitDelay   = 2 * time.Second
 )
+
+// lookupOutputLimit is toolOutputLimit for a frame lookup's runs
+// (outputLimit; HC2-9): the most its image may weigh, as the JPEG ffmpeg
+// writes. A lookup's image goes to the model inline, in base64, with every
+// later request of its turn, so its bytes are sent again and again (blind
+// Task 7 r1 #3: a frame of noise weighed 863 KB).
+const lookupOutputLimit = 512 << 10
 
 // The nice level of a tool's run (HC2-6), which the sandbox helper sets on
 // Linux before it execs the tool (setNice): toolNice for every run but a
@@ -158,7 +169,8 @@ var (
 	// regular file: a bot-side condition, never the media's (Ruling 21 item
 	// 5). It wraps the cause.
 	errMediaUnreadable = errors.New("cannot read the media file")
-	// errToolOutputTooLarge means a run wrote more than toolOutputLimit to stdout.
+	// errToolOutputTooLarge means a run wrote more to stdout than it may
+	// (outputLimit): toolOutputLimit, or a lookup's lookupOutputLimit.
 	errToolOutputTooLarge = errors.New("output over the limit")
 )
 
@@ -172,6 +184,11 @@ type mediaProbe struct {
 	Sticker        bool    // probed as kind "sticker": its renders have the sticker's memory cap (toolMemoryFor)
 	StartTime      float64 // the chosen stream's first timestamp; every sheet time counts from it
 	ContainerStart float64 // the file's start time, which ffmpeg's -ss counts from
+	// KeyframeGap is the video's longest keyframe gap, in seconds: not the
+	// probe's to learn (probeMedia leaves it 0), but the scan's of a
+	// video's intake (Bot.keyframeGapOf), which a video's record then
+	// keeps (saveVideo).
+	KeyframeGap float64
 }
 
 // maxStartSeconds bounds a start time either way; real files are within seconds of 0.
@@ -236,6 +253,103 @@ func probeArgs(input string, formats []string, demuxer string) []string {
 		input:   input,
 		output:  probeOutput,
 	})
+}
+
+// keyframeScanOutput asks ffprobe for the packets of the stream a render
+// decodes (renderArgs' -map 0:V:0: the first video stream that is not an
+// attached picture), a line each: the packet's presentation time on the
+// file's clock, then its flags, which begin with K for a keyframe
+// ("12.345000,K__"). Listing packets reads the file's packets and decodes
+// none of them.
+var keyframeScanOutput = []string{"-select_streams", "V:0", "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0"}
+
+// errNoKeyframe is a keyframe scan that found no keyframe with a time
+// (longestKeyframeGap).
+var errNoKeyframe = errors.New("the scan found no keyframe")
+
+// keyframeGap is the longest keyframe gap, in seconds, of the video at
+// path, which probeMedia probed as probe (longestKeyframeGap): the scan of
+// a video's intake (HC2-9). It is one ffprobe run of its own, within
+// keyframeTimeout, apart from the probe's, so that its failure is its own
+// and never the probe's: in the sandbox as every run is, at every run's
+// nice level (toolNice: its context is no lookup's), in the directory that
+// holds the file alone, the demuxer pinned to the probed one as a render's
+// is, and stdout bounded at toolOutputLimit, which holds the lines of some
+// 500,000 packets, about 16 bytes each. Any failure is an error, which the
+// caller answers with the video's whole length (Bot.keyframeGapOf): the
+// run's (errToolFailed, errSandboxRefused, errToolOutputTooLarge for a
+// video of more packets than fit, a timeout), or errNoKeyframe.
+func keyframeGap(ctx context.Context, path string, probe mediaProbe) (float64, error) {
+	demuxer, _, ok := containerFor(probe.Format)
+	if !ok {
+		return 0, fmt.Errorf("%w: format %q", errUnsupportedMedia, probe.Format)
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return 0, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, keyframeTimeout)
+	defer cancel()
+	out, err := runToolWithin(ctx, "ffprobe", filepath.Dir(abs), "", toolMemoryFor(probe.Sticker), keyframeScanArgs(abs, demuxer))
+	if err != nil {
+		return 0, toolFailure(err)
+	}
+	gap, ok := longestKeyframeGap(out, probe.StartTime, probe.Duration)
+	if !ok {
+		return 0, errNoKeyframe
+	}
+	return gap, nil
+}
+
+// keyframeScanArgs is the ffprobe argument vector of a keyframe scan of an
+// absolute input path, with -f demuxer, the only whitelisted format.
+func keyframeScanArgs(input, demuxer string) []string {
+	return toolArgs(toolRun{
+		tool:    "ffprobe",
+		formats: demuxer,
+		demuxer: demuxer,
+		codecs:  probeCodecs,
+		input:   input,
+		output:  keyframeScanOutput,
+	})
+}
+
+// longestKeyframeGap is the longest keyframe gap, in seconds, that a
+// keyframe scan's output out (keyframeScanOutput) shows of a video of
+// duration seconds whose first frame is at start on its file's clock: the
+// most of the video a render may have to decode before the stretch it
+// reads, since it decodes from the keyframe at or before the time it seeks
+// to. The gaps are the stretch from the video's start to its first
+// keyframe, each stretch from one keyframe to the next, and the stretch
+// from the last keyframe to the video's end. A line counts as a keyframe
+// when its flags begin with K and its time is a finite number; a keyframe
+// whose time cannot be read counts as none, which can only widen a gap. ok
+// is false when no line counts. A video of unknown duration (0) has no known end,
+// and so no last stretch. The gap is rounded to the millisecond: ffprobe
+// prints microseconds, and the difference of two of its times is off by
+// the float's own error, which would put a gap of 20 s just over 20.
+func longestKeyframeGap(out []byte, start, duration float64) (gap float64, ok bool) {
+	var keys []float64
+	for line := range bytes.Lines(out) {
+		at, flags, found := bytes.Cut(bytes.TrimSpace(line), []byte(","))
+		if !found || len(flags) == 0 || flags[0] != 'K' {
+			continue
+		}
+		t, err := strconv.ParseFloat(string(at), 64)
+		if err != nil || math.IsNaN(t) || math.IsInf(t, 0) {
+			continue
+		}
+		keys = append(keys, max(0, t-start))
+	}
+	if len(keys) == 0 {
+		return 0, false
+	}
+	slices.Sort(keys)
+	gap = keys[0]
+	for i := 1; i < len(keys); i++ {
+		gap = max(gap, keys[i]-keys[i-1])
+	}
+	return math.Round(max(gap, duration-keys[len(keys)-1])*1000) / 1000, true
 }
 
 // probeMagicLen is how much of a file magicDemuxer looks at, and all that
@@ -616,12 +730,25 @@ type sheetSpec struct {
 	MaxEdge    int    // maxImageEdge, or stickerSheetEdge for stickers
 	FontFile   string // the configured font; resolveFontFile picks a built-in one when unusable or ""
 	Threads    int    // the render's decode threads (input -threads): toolThreads when 0; a lookup's, lookupThreads
+	Quality    int    // the JPEG's -q:v, 2 (finest) to 31: sheetQuality when 0; a lookup's second render, lookupRetryQuality
 }
+
+// The JPEG encoder's quantiser scale (-q:v), the lower the finer:
+// sheetQuality for every image the bot renders, and lookupRetryQuality for
+// the one more render of a lookup whose image came out over
+// lookupOutputLimit (renderLookup; HC2-9).
+const (
+	sheetQuality       = 3
+	lookupRetryQuality = 24
+	minSheetQuality    = 2  // mjpeg's finest
+	maxSheetQuality    = 31 // and its coarsest
+)
 
 // sheetPlan is a checked sheet request: every number in it is finite and in range.
 type sheetPlan struct {
 	demuxer, decoder string    // -f and -format_whitelist; input -c:v for alpha ("" otherwise)
 	threads          int       // input -threads: the spec's (0: toolThreads, as toolArgs gives)
+	quality          int       // -q:v of the JPEG: the spec's, or sheetQuality for 0
 	start            float64   // S: tile times count from here
 	seek, window     float64   // max(0, S−L) and W+L: the decode window (Ruling 10), relative like S
 	origin           float64   // the video's first timestamp: relative times are measured from it
@@ -697,7 +824,10 @@ func planSheet(probe mediaProbe, spec sheetSpec) (sheetPlan, error) {
 		return sheetPlan{}, err
 	}
 	demuxer, _, _ := containerFor(probe.Format)
-	p := sheetPlan{demuxer: demuxer, threads: spec.Threads, window: singleFrameWindow + lookback, frames: spec.Frames, times: make([]float64, spec.Frames)}
+	p := sheetPlan{demuxer: demuxer, threads: spec.Threads, quality: sheetQuality, window: singleFrameWindow + lookback, frames: spec.Frames, times: make([]float64, spec.Frames)}
+	if spec.Quality != 0 {
+		p.quality = spec.Quality
+	}
 	if probe.HasAlpha {
 		p.decoder = alphaDecoders[probe.Codec]
 	}
@@ -774,6 +904,8 @@ func checkSheet(probe mediaProbe, spec sheetSpec) error {
 		bad = fmt.Sprintf("max edge %d", spec.MaxEdge)
 	case spec.Threads < 0 || spec.Threads > toolThreads:
 		bad = fmt.Sprintf("%d threads", spec.Threads)
+	case spec.Quality != 0 && (spec.Quality < minSheetQuality || spec.Quality > maxSheetQuality):
+		bad = fmt.Sprintf("quality %d", spec.Quality)
 	}
 	if bad != "" {
 		return fmt.Errorf("%w: %s", errInvalidSheet, bad)
@@ -817,7 +949,7 @@ func renderArgs(input string, p sheetPlan, font string, timeLimit int) []string 
 		window:    p.window,
 		input:     input,
 		output: []string{"-map", "0:V:0", "-an", "-sn", "-dn", "-vf", sheetFilter(p, font),
-			"-frames:v", "1", "-threads", strconv.Itoa(encoderThreads), "-q:v", "3", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"},
+			"-frames:v", "1", "-threads", strconv.Itoa(encoderThreads), "-q:v", strconv.Itoa(p.quality), "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"},
 	})
 }
 
@@ -1113,8 +1245,9 @@ func toolMemoryFor(sticker bool) uint64 {
 }
 
 // runToolCmd runs the process build makes: with a slot from toolSlots
-// (waiting counts against ctx), stdout bounded at toolOutputLimit and the
-// last toolStderrTail bytes of stderr kept. No retries.
+// (waiting counts against ctx), stdout bounded at ctx's limit (outputLimit:
+// toolOutputLimit, or a lookup's lookupOutputLimit) and the last
+// toolStderrTail bytes of stderr kept. No retries.
 func runToolCmd(ctx context.Context, name string, build func(context.Context) (*exec.Cmd, error)) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
@@ -1132,7 +1265,7 @@ func runToolCmd(ctx context.Context, name string, build func(context.Context) (*
 		return nil, fmt.Errorf("%s: waiting for a slot: %w", name, ctx.Err())
 	}
 
-	stdout := &boundedBuffer{limit: toolOutputLimit, onOverflow: cancel}
+	stdout := &boundedBuffer{limit: outputLimit(ctx), onOverflow: cancel}
 	stderr := &tailBuffer{max: toolStderrTail}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err = cmd.Start(); err == nil {
@@ -1169,19 +1302,33 @@ func newToolCmd(ctx context.Context, bin, dir, font string, memory uint64, args 
 type lookupRunKey struct{}
 
 // lookupRun marks ctx as a frame lookup's: every tool run under it, the
-// lookup's probe and its render, is a lookup's run (niceOf). renderLookup
-// alone marks one.
+// lookup's probe and its render, is a lookup's run (niceOf, outputLimit).
+// renderLookup alone marks one.
 func lookupRun(ctx context.Context) context.Context {
 	return context.WithValue(ctx, lookupRunKey{}, true)
+}
+
+// outputLimit is the stdout bytes a tool run under ctx may write (HC2-9):
+// lookupOutputLimit for a frame lookup's (lookupRun), its probe's as its
+// render's, toolOutputLimit for every other run. One byte more kills the
+// run (boundedBuffer), which is then errToolOutputTooLarge.
+func outputLimit(ctx context.Context) int {
+	return ofRun(ctx, lookupOutputLimit, toolOutputLimit)
 }
 
 // niceOf is the nice level of a tool run under ctx (HC2-6): lookupNice for
 // a frame lookup's (lookupRun), toolNice for every other.
 func niceOf(ctx context.Context) int {
+	return ofRun(ctx, lookupNice, toolNice)
+}
+
+// ofRun is the one of two values a tool run under ctx gets: lookup's when
+// ctx is a frame lookup's (lookupRun), other's for every other run.
+func ofRun(ctx context.Context, lookup, other int) int {
 	if ctx.Value(lookupRunKey{}) != nil {
-		return lookupNice
+		return lookup
 	}
-	return toolNice
+	return other
 }
 
 // toolProcess is a child of the ffmpeg layer: its stdin stays nil (the null

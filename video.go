@@ -301,6 +301,27 @@ var (
 	videoSheet = renderSheet
 )
 
+// videoKeyframeGap is keyframeGap as a video job runs it (keyframeGapOf): a
+// variable, so a test can stand in for the scan.
+var videoKeyframeGap = keyframeGap
+
+// keyframeGapOf is the longest keyframe gap, in seconds, that the record of
+// the video at path, probed as probe, is to keep (HC2-9): the scan's
+// (videoKeyframeGap), or, when the scan failed, ran out of output or time,
+// or found no keyframe, the video's whole length, which is logged. No
+// video can need more decoding than its own length, so a failed scan costs
+// a video of maxLookupKeyframeGap seconds or less nothing, and a longer
+// one its frame lookups.
+func (b *Bot) keyframeGapOf(ctx context.Context, row Message, path string, probe mediaProbe) float64 {
+	gap, err := videoKeyframeGap(ctx, path, probe)
+	if err != nil {
+		InfoLogger.Printf("[%s] video message %d in chat %v: its keyframes could not be scanned (%v): its whole length, %.1f s, counts as its keyframe gap",
+			b.config.ID, row.ID, row.conv(), err, probe.Duration)
+		return probe.Duration
+	}
+	return gap
+}
+
 // removeVideoJobDir removes a video job's temp directory: os.RemoveAll, a
 // variable so a test can make a removal fail.
 var removeVideoJobDir = os.RemoveAll
@@ -1228,12 +1249,14 @@ func (b *Bot) stickerSheet(ctx context.Context, job *videoJob, row Message, item
 	return b.sheetFailed(ctx, row, w, probe.Duration, size, err)
 }
 
-// keepVideo is watchVideo once the video is probed: it saves it, as item's,
+// keepVideo is watchVideo once the video is probed: it scans its keyframes
+// for its longest keyframe gap (keyframeGapOf; HC2-9), saves it, as item's,
 // links it to row at once (which must stand for the item: an album's row
 // lists it from its arrival, recordAlbumItem), and renders and uploads its
 // sheet. Every way out but the sheet's deletes the video again.
 func (b *Bot) keepVideo(ctx context.Context, job *videoJob, row Message, item int, w watchable, path string, data []byte, probe mediaProbe) (videoPrep, bool) {
 	size := int64(len(data))
+	probe.KeyframeGap = b.keyframeGapOf(ctx, row, path, probe) // before the save: its record is stored with it
 	v, err := b.saveVideo(row.conv(), item, w.Kind, data, probe)
 	switch {
 	case errors.Is(err, errItemDeleted):

@@ -145,7 +145,7 @@ func TestSaveVideo_RefsPerChat(t *testing.T) { //NOSONAR go:S100 -- underscore s
 		assert.Len(t, entries, 1, "a video's directory holds its file alone")
 	}
 	assert.Equal(t, Video{BotID: b.botID, ChatID: customer.ID, Ref: "v1", TelegramMessageID: 10, Kind: "video", Path: a1.Path,
-		Duration: 5, Width: 720, Height: 1280, SizeBytes: 100, ExpiresAt: a1.ExpiresAt, Model: a1.Model}, videoRecord(t, b, a1.ID))
+		Duration: 5, Width: 720, Height: 1280, SizeBytes: 100, KeyframeGap: new(float64), ExpiresAt: a1.ExpiresAt, Model: a1.Model}, videoRecord(t, b, a1.ID))
 
 	for format, ext := range map[string]string{"matroska,webm": "webm", "gif": "gif"} {
 		probe := mp4Probe()

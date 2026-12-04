@@ -65,6 +65,7 @@ const (
 	lookupNotRecent   = "video %s is not in the recent conversation"
 	lookupNoFrame     = "no frame near %s in video %s"
 	lookupCouldNot    = "video %s could not be looked at just now"
+	lookupNoSeeking   = "video %s cannot be looked at frame by frame; answer from its sheet"
 	lookupBudgetUsed  = "lookup budget used up (%d per turn); answer from what you have"
 	lookupShareUsed   = "this person has used their share of frame lookups for now; answer from what you have already seen"
 	lookupUnknownTool = "unknown tool %s"
@@ -107,6 +108,7 @@ const (
 	outcomeNotRecent = "not recent"
 	outcomeNoFrame   = "no frame"
 	outcomeCouldNot  = "could not"
+	outcomeNoSeeking = "keyframe gap"
 	outcomeBudget    = "budget"
 	outcomeShare     = "share used"
 	outcomeInvalid   = "invalid"
@@ -432,18 +434,20 @@ func (b *Bot) viewFrames(ctx context.Context, k convKey, in viewFramesInput, bud
 
 // lookup is viewFrames' work: the budget, the input's checks (R7-2), the
 // video (findVideo; then the turn's history, which must hold it, HC2-13:
-// lookupScope, none held outside a turn's context; then lookupLive), the
-// frames asked of it, the render
+// lookupScope, none held outside a turn's context; then lookupLive; then
+// its longest keyframe gap, HC2-9: a video whose gap is over
+// maxLookupKeyframeGap is refused here, before the slot, whatever frames
+// are asked of it, and one whose record holds none, stored before the
+// column was, is let through), the frames asked of it, the render
 // (renderLookup, which first refuses a lookup whose person's share of the
 // lookup slot is used up, errLookupShareUsed: a refusal for good, which
-// turns the call's tools off, refuse; it used one of the call's lookups,
-// as every call does, refused or not: take comes first), and lookupLive
-// again: a video whose message was deleted,
-// cleared or set aside, or whose record expired, was deleted or lost its
-// file, while the lookup waited for its slot or rendered is no longer
-// available, and its frames are dropped (nothing is deleted). A success is
-// noted for the call's record, with the times its text gives, and for
-// dropDeadFrames (saw).
+// turns the call's tools off, refuse), and lookupLive again: a video whose
+// message was deleted, cleared or set aside, or whose record expired, was
+// deleted or lost its file, while the lookup waited for its slot or
+// rendered is no longer available, and its frames are dropped (nothing is
+// deleted). Every call uses one of the call's lookups, refused or not:
+// take comes first. A success is noted for the call's record, with the
+// times its text gives, and for dropDeadFrames (saw).
 func (b *Bot) lookup(ctx context.Context, k convKey, in viewFramesInput, budget *lookupBudget) lookupResult {
 	if !budget.take() {
 		budget.refuse()
@@ -470,6 +474,9 @@ func (b *Bot) lookup(ctx context.Context, k convKey, in viewFramesInput, budget 
 	}
 	if live, err := b.lookupLive(k, v); err != nil || !live {
 		return gone(err)
+	}
+	if v.KeyframeGap != nil && *v.KeyframeGap > maxLookupKeyframeGap {
+		return lookupResult{text: fmt.Sprintf(lookupNoSeeking, ref), outcome: outcomeNoSeeking}
 	}
 	spec, bad := in.sheet(v.Duration)
 	if bad != "" {
@@ -522,6 +529,15 @@ func (b *Bot) lookup(ctx context.Context, k convKey, in viewFramesInput, budget 
 // clock (lookupShareClock): the probe and the render, never the wait
 // (HC2-7).
 //
+// Its runs may write lookupOutputLimit at most (outputLimit), so a render
+// whose image comes out heavier is killed (errToolOutputTooLarge). It is
+// then run once more, at lookupRetryQuality, a coarser JPEG, and
+// otherwise the same: in the same hold of the slot and within the same
+// deadline, so its time is charged to the share with the rest. An image
+// over the limit again leaves the lookup "could not be looked at just
+// now" (lookupFailure), as any other failure of either render does
+// (HC2-9).
+//
 // The slot is held across the probe and the render alone, both
 // synchronous: each returns once its tool has exited (on Linux its process
 // group killed), so the slot is never free while a lookup's tool still
@@ -561,8 +577,24 @@ func (b *Bot) renderLookup(ctx context.Context, v Video, spec sheetSpec, budget 
 	if b.video != nil {
 		spec.FontFile = b.video.FontFile
 	}
-	return videoSheet(ctx, v.Path, probe, spec)
+	shot, times, err := videoSheet(ctx, v.Path, probe, spec)
+	if errors.Is(err, errToolOutputTooLarge) {
+		// Over lookupOutputLimit: once more, coarser (HC2-9).
+		InfoLogger.Printf("[%s] [video] lookup of %s: its image was over %d KiB; rendered once more at a lower quality", b.config.ID, v.Ref, lookupOutputLimit>>10)
+		spec.Quality = lookupRetryQuality
+		shot, times, err = videoSheet(ctx, v.Path, probe, spec)
+	}
+	return shot, times, err
 }
+
+// maxLookupKeyframeGap is the longest keyframe gap, in seconds, of a video
+// a frame lookup may look into (HC2-9; the controller's ruling): a render
+// decodes from the keyframe at or before the time it seeks to, so a
+// lookup into a video with a longer gap could have to decode that much of
+// it, on one thread, before it reaches the stretch it reads (blind Task 7
+// r1 #1). The gap is the one the video's intake recorded
+// (Video.KeyframeGap).
+const maxLookupKeyframeGap = 20.0
 
 // errLookupShareUsed is a lookup refused before it asked for the slot: its
 // person's share of the lookup slot is used up for now (lookupShares).

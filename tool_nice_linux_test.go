@@ -35,8 +35,9 @@ func standInSleepNice(t *testing.T) int {
 // Stand-in tools named ffprobe and ffmpeg (shell scripts that exec sleep)
 // run through the real sandbox helper, so each has the level a real run
 // gets; the test reads it from outside and then ends the run. A video's
-// probe and render have toolNice; a lookup's probe and, with the probe
-// already made in the call, its render have lookupNice.
+// probe, its render and its keyframe scan (HC2-9) have toolNice; a
+// lookup's probe and, with the probe already made in the call, its render
+// have lookupNice.
 func TestToolRuns_ALookupsRunsHaveTheHighestNiceLevel(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	fakeTool(t, "ffprobe", "exec sleep 37")
 	fakeTool(t, "ffmpeg", "exec sleep 37")
@@ -59,6 +60,10 @@ func TestToolRuns_ALookupsRunsHaveTheHighestNiceLevel(t *testing.T) { //NOSONAR 
 		}},
 		{"a video's render", toolNice, func(ctx context.Context) error {
 			_, _, err := renderSheet(ctx, path, p, spec)
+			return err
+		}},
+		{"a video's keyframe scan", toolNice, func(ctx context.Context) error {
+			_, err := productionKeyframeGap(ctx, path, p)
 			return err
 		}},
 		{"a lookup's probe", lookupNice, func(ctx context.Context) error {
