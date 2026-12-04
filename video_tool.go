@@ -175,8 +175,9 @@ func viewFramesDescription(maxFrames int) string {
 // once a call (R7-11); and its successful lookups, as its record names them
 // and as dropDeadFrames checks them again (seen, record). A redo or a
 // restart of the turn calls the model again, with a budget of its own (Q14,
-// accepted); a call that restarts itself, after a self-heal or a dead frame
-// ahead of a thinking block (lastThinking), keeps its own (HC2-12, R2-1).
+// accepted); a call that restarts itself after a self-heal, or rolls back
+// after a dead frame ahead of a thinking block (lastThinking), keeps its
+// own (HC2-12, B1R2-B).
 type lookupBudget struct {
 	max, used int
 	frames    int // max_frames_per_lookup
@@ -189,8 +190,8 @@ type lookupBudget struct {
 // result holds its frames ("" for a lookup run outside a response's
 // calls), and the video they are of. dropped: its frames were taken out of
 // the request (dropDeadFrames); unsent: before any request the API accepted
-// carried them (taken out, or left behind by a restart: forget), so the
-// record leaves it out.
+// carried them (taken out, or left behind by a restart or a rollback:
+// forget), so the record leaves it out.
 type seenLookup struct {
 	entry, call     string
 	video           Video
@@ -240,9 +241,11 @@ func (l *lookupBudget) record(sent int) string {
 }
 
 // forget marks the lookups from sent on, whose frames no request the API
-// accepted carried, as unsent: a call that restarts without resumed
-// (getAnthropicResponse) leaves their results behind, so no request ever
-// will.
+// accepted carried, as unsent: a call that restarts without resumed, or
+// rolls back past their step (getAnthropicResponse), leaves their results
+// behind, so no request ever will. Every lookup of a step a rollback keeps
+// is before sent: a later response's thinking block, which a request the
+// API accepted produced, follows that step's results.
 func (l *lookupBudget) forget(sent int) {
 	for i := sent; i < len(l.seen); i++ {
 		l.seen[i].unsent = true
@@ -630,48 +633,74 @@ func (b *Bot) runClientTools(ctx context.Context, k convKey, msg anthropic.BetaM
 }
 
 // dropDeadFrames checks again the video of each successful lookup of
-// budget whose frames a tool result among steps still holds (lookupLive):
+// budget whose frames a tool result among steps still holds (deadLookups):
 // steps are the tool results of the call's steps, in order, the first
 // fixed of them before the last thinking block the request replays
 // (toolResultBlocks, lastThinking). A dead one's frames come out of its
 // result in place (dropFrame, lookupGone's text in the image's place), a
-// metadata line logged; but one among the first fixed is left as it is,
-// and its video's ref returned at once, for the call to restart without
-// resumed (getAnthropicResponse): an edit there would void the thinking
-// blocks after it. "" when none is. A failed check (a database error,
-// logged) counts as dead, as a lookup's does: one among the first fixed
-// restarts the call too, as a dead video's frame there does. sent is how
-// many of the lookups a request the API accepted carried: a lookup at or
-// past it whose frames come out loses its place in the call's record too
-// (unsent). A lookup whose result no step holds (one a restart left
-// behind, or of another step than the steps given) is not checked, and
-// nothing is logged of it.
-func (b *Bot) dropDeadFrames(k convKey, budget *lookupBudget, sent, fixed int, steps ...[]anthropic.BetaContentBlockParamUnion) (restartFor string) {
+// metadata line logged. One among the first fixed, where an edit would
+// void the thinking blocks after it, rolls the call back instead
+// (B1R2-B): the earliest step that holds one is returned (rollBack, with
+// that frame's video's ref; -1 and "" when none does), for the call to be
+// cut right after it (getAnthropicResponse, rollBackTo), which leaves that
+// step's tool results after every thinking block kept. Only that step's
+// dead frames come out then, in place, as the cut will leave them; those
+// of the later steps go with their steps, and nothing is logged of them.
+// sent is how many of the lookups a request the API accepted carried: a
+// lookup at or past it whose frames come out loses its place in the call's
+// record too (unsent).
+func (b *Bot) dropDeadFrames(k convKey, budget *lookupBudget, sent, fixed int, steps ...[]anthropic.BetaContentBlockParamUnion) (rollBack int, ref string) {
+	dead := b.deadLookups(k, budget, steps)
+	rollBack = -1
+	for _, d := range dead {
+		if d.at < fixed && (rollBack < 0 || d.at < rollBack) {
+			rollBack, ref = d.at, budget.seen[d.i].video.Ref // ahead of a thinking block: the call rolls back to its step
+		}
+	}
+	for _, d := range dead {
+		if rollBack >= 0 && d.at > rollBack {
+			continue // in a step the rollback drops
+		}
+		s := &budget.seen[d.i]
+		dropFrame(steps[d.at], s.call, fmt.Sprintf(lookupGone, s.video.Ref))
+		s.dropped, s.unsent = true, d.i >= sent
+		InfoLogger.Printf("[%s] [video] the frames of a lookup of video %s in chat %v taken out of the call: no longer available (sent: %t)",
+			b.config.ID, s.video.Ref, k, !s.unsent)
+	}
+	return rollBack, ref
+}
+
+// deadLookup is a successful lookup whose video died: i, its place among
+// its budget's seen; at, the step whose tool result holds its frames.
+type deadLookup struct{ i, at int }
+
+// deadLookups is each successful lookup of budget whose frames a tool
+// result among steps still holds (holdsFrame) and whose video is no longer
+// available (lookupLive), in budget's order. A failed check (a database
+// error, logged) counts as dead, as a lookup's does. A lookup whose frames
+// came out already (dropped), whose result a restart or a rollback left
+// behind (unsent, forget; or in no step given), or run outside a response's
+// calls is not checked, and nothing is logged of it.
+func (b *Bot) deadLookups(k convKey, budget *lookupBudget, steps [][]anthropic.BetaContentBlockParamUnion) []deadLookup {
+	var dead []deadLookup
 	for i := range budget.seen {
 		s := &budget.seen[i]
 		if s.dropped || s.unsent || s.call == "" {
-			continue // dropped already, left behind unsent by a restart (forget), or run outside a response's calls
+			continue // dropped already, left behind unsent (forget), or run outside a response's calls
 		}
 		at := slices.IndexFunc(steps, func(blocks []anthropic.BetaContentBlockParamUnion) bool { return holdsFrame(blocks, s.call) })
 		if at < 0 {
-			continue // its frames are in no request: left behind by a restart, or of another step
+			continue // its frames are in no request: left behind by a restart or a rollback, or of another step
 		}
 		live, err := b.lookupLive(k, s.video)
 		if err != nil {
 			ErrorLogger.Printf("[%s] checking video %s again in chat %v: %v", b.config.ID, s.video.Ref, k, err)
 		}
-		if live && err == nil {
-			continue
+		if !live || err != nil {
+			dead = append(dead, deadLookup{i: i, at: at})
 		}
-		if at < fixed {
-			return s.video.Ref // ahead of a thinking block: the call restarts
-		}
-		dropFrame(steps[at], s.call, fmt.Sprintf(lookupGone, s.video.Ref))
-		s.dropped, s.unsent = true, i >= sent
-		InfoLogger.Printf("[%s] [video] the frames of a lookup of video %s in chat %v taken out of the call: no longer available (sent: %t)",
-			b.config.ID, s.video.Ref, k, !s.unsent)
 	}
-	return ""
+	return dead
 }
 
 // holdsFrame reports whether the tool_result of call among blocks holds a
@@ -798,12 +827,20 @@ func (b *Bot) clientToolStep(ctx context.Context, k convKey, msg anthropic.BetaM
 }
 
 // withToolResults is resumed with the user message of results added, the
-// results of the assistant message last in it (resumePaused). The newest
-// tool_result carries the call's moving cache breakpoint (R7-12), and the
-// earlier ones none, so each later request reads the turn so far from
-// cache and holds at most three breakpoints in all: the system prompt's,
-// the history's last block's and this one.
+// results of the assistant message last in it (resumePaused), the moving
+// cache breakpoint on the newest of them (withBreakpoint).
 func withToolResults(resumed []anthropic.BetaMessageParam, results []anthropic.BetaContentBlockParamUnion) []anthropic.BetaMessageParam {
+	return withBreakpoint(append(resumed, anthropic.NewBetaUserMessage(results...)))
+}
+
+// withBreakpoint is resumed with the call's moving cache breakpoint on its
+// newest tool_result, the last one of its last step, and on no earlier one
+// (R7-12), so each later request reads the turn so far from cache and
+// holds at most three breakpoints in all: the system prompt's, the
+// history's last block's and this one. A rollback (rollBackTo) puts it
+// back on the step it keeps last.
+func withBreakpoint(resumed []anthropic.BetaMessageParam) []anthropic.BetaMessageParam {
+	var newest *anthropic.BetaToolResultBlockParam
 	for _, m := range resumed {
 		if m.OfUser == nil {
 			continue
@@ -811,9 +848,12 @@ func withToolResults(resumed []anthropic.BetaMessageParam, results []anthropic.B
 		for _, c := range m.OfUser.Content {
 			if c.OfToolResult != nil {
 				c.OfToolResult.CacheControl = anthropic.BetaCacheControlEphemeralParam{}
+				newest = c.OfToolResult
 			}
 		}
 	}
-	results[len(results)-1].OfToolResult.CacheControl = anthropic.NewBetaCacheControlEphemeralParam()
-	return append(resumed, anthropic.NewBetaUserMessage(results...))
+	if newest != nil {
+		newest.CacheControl = anthropic.NewBetaCacheControlEphemeralParam()
+	}
+	return resumed
 }
