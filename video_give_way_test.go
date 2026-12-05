@@ -545,3 +545,120 @@ func TestVideoPlace_APlaceFreedWhileAPostAsksWhoWaitsBehindItIsItsOwn(t *testing
 	assert.Zero(t, heldSenderChatPlaces(), "freed: no place is lost")
 	assert.Empty(t, logged.String(), "no free was refused")
 }
+
+// Batch C2 round 2, R2-3 (the scoped review's finding 5, its probe P3):
+// README's clause (a) under "One place in line per person", both halves.
+// Only a video or video sticker that comes to wait for its conversation's
+// video job makes a waiting post give way. On a "4-CPU" sizing, while a
+// group's post elsewhere holds the shared place (its render held), a
+// channel's post in group B waits for it; then a member of group B sends:
+//   - a 60 MB video with no quality, or one longer than
+//     max_duration_seconds: never asked for, it does not wait for the
+//     conversation's job, and the post still waits, and is then watched;
+//   - a 60 MB video with a 12 MB quality: asked for (HC2-22), it waits
+//     behind the post, which gives way; it is watched from the quality;
+//   - an album whose only video is too large: the album waits for the
+//     conversation's job, and the post gives way.
+func TestVideoPlace_OnlyAVideoThatComesToWaitForItsConversationsJobMakesAPostGiveWay(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	m := &models.User{ID: 9786, Username: "m"}
+	groupA := models.Chat{ID: -1009786, Type: models.ChatTypeSupergroup}
+	groupB := models.Chat{ID: -1009787, Type: models.ChatTypeSupergroup}
+	channel := &models.Chat{ID: -1009788, Type: models.ChatTypeChannel, Title: "c"}
+	for _, c := range []struct {
+		name     string
+		behind   func(b *Bot) []*models.Update
+		album    bool
+		givesWay bool
+	}{
+		{"too large, no quality", func(*Bot) []*models.Update {
+			u := videoIn(groupB, m, 262)
+			u.Message.Video.FileSize = 60 << 20
+			return []*models.Update{u}
+		}, false, false},
+		{"too long", func(b *Bot) []*models.Update {
+			u := videoIn(groupB, m, 262)
+			u.Message.Video.Duration = b.video.MaxDurationSeconds + 1
+			return []*models.Update{u}
+		}, false, false},
+		{"60 MB with a 12 MB quality", func(*Bot) []*models.Update {
+			u := videoIn(groupB, m, 262)
+			u.Message.Video.FileSize, u.Message.Video.Qualities = 60<<20, []models.VideoQuality{quality("q262", 12<<20)}
+			return []*models.Update{u}
+		}, false, true},
+		{"an album whose only video is too large", func(*Bot) []*models.Update {
+			return []*models.Update{
+				albumIn(groupB, m, 262, videoMedia(262, "and this?", models.Video{Duration: 5, FileSize: 60 << 20})),
+				albumIn(groupB, m, 263, photoMedia(263, "")),
+			}
+		}, true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			hostSizedFor(t, 4)
+			b, _, _, files, tools := albumBot(t, 263)
+			b.config.MessagePerHour, b.config.MessagePerDay = 10, 10
+			hold, entered, release := blockOnce(t)
+			tools.inRender = hold
+			for _, name := range []string{"v260", "v261", "v262", "q262"} {
+				files.put(name, standInClip)
+			}
+			files.size["q262"] = 12 << 20
+			ctx := context.Background()
+
+			holder := sendIn(ctx, b, anonymousVideoIn(groupA, 260))
+			await(t, entered, "the holder's render, elsewhere")
+			post := sendIn(ctx, b, channelVideoIn(groupB, 0, channel, 261))
+			require.Eventually(t, func() bool { return sharedPlaceWaiters() == 1 }, 10*time.Second, time.Millisecond, "the post waits for the shared place")
+			require.True(t, toldOfWaiters(b, chatKey(groupB.ID)))
+
+			var behind []<-chan struct{}
+			for _, u := range c.behind(b) {
+				behind = append(behind, sendIn(ctx, b, u))
+				time.Sleep(20 * time.Millisecond)
+			}
+			postDone := false
+			if c.givesWay {
+				await(t, post, "the post's update: it gave way")
+				postDone = true
+			} else {
+				for _, d := range behind {
+					await(t, d, "the member's update")
+				}
+				time.Sleep(300 * time.Millisecond)
+				select {
+				case <-post:
+					postDone = true
+				default:
+				}
+			}
+			assert.Equal(t, c.givesWay, postDone, "the post gives way")
+			if !c.givesWay {
+				assert.Equal(t, 1, sharedPlaceWaiters(), "it still waits")
+			}
+
+			release()
+			await(t, holder, "the holder's update")
+			if !postDone {
+				await(t, post, "the post's update")
+			}
+			for _, d := range behind {
+				await(t, d, "the member's update")
+			}
+			waitAllIdle(t, b)
+			postRow := rowOf(t, b, chatKey(groupB.ID), 261)
+			if c.givesWay {
+				assert.Equal(t, []MediaNote{{TelegramMessageID: 261, Note: placeBusy}}, postRow.MediaNotes, "busy: it gave way")
+			} else {
+				oneSheetNoNote(t, postRow)
+			}
+			if c.name == "60 MB with a 12 MB quality" {
+				assert.Equal(t, 1, files.gotten("q262"), "the member's video is watched from its quality")
+				assert.Zero(t, files.gotten("v262"))
+				oneSheetNoNote(t, rowOf(t, b, chatKey(groupB.ID), 262))
+			}
+			if c.album {
+				assert.Len(t, albumRowOf(t, b, chatKey(groupB.ID), 262).ImageLabels, 2, "the album is recorded")
+			}
+			requireJobsFree(t, b)
+		})
+	}
+}
