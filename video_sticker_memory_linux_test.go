@@ -4,9 +4,10 @@ package main
 
 // Video Task 6 r4, C, on Linux, where every run has its RLIMIT_AS: a video
 // sticker's probe and render run under the sticker's cap
-// (stickerToolMemoryLimit), every other kind's under the video's; a
-// run over it is "could not be processed", its slots free; real stickers
-// are watched under it.
+// (stickerToolMemoryLimit, 512 MiB since batch C3's HC2-18b) with one
+// malloc arena (stickerArenas), every other kind's under the video's with
+// PATH alone; a run over it is "could not be processed", its slots free;
+// real stickers are watched under it.
 
 import (
 	"context"
@@ -116,6 +117,33 @@ func TestStickerRuns_HaveAnAddressSpaceCapOfTheirOwn(t *testing.T) { //NOSONAR g
 				_, _, err := renderSheet(ctx, path, p, sheetSpec{Start: 0, End: 3, Frames: stickerSheetFrames, MaxEdge: stickerSheetEdge})
 				return err
 			})
+		})
+	}
+}
+
+// HC2-18b: through the real sandbox helper, a video sticker's probe and
+// render have MALLOC_ARENA_MAX=1 in their environment; a video's and a
+// video file's have it unset. The stand-in tools say only that variable's
+// value: the probe on its stderr (it then fails), the render as its sheet.
+func TestStickerRuns_HaveOneMallocArena(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	fakeTool(t, "ffprobe", `echo "arena=${MALLOC_ARENA_MAX-unset}" >&2; exit 1`)
+	fakeTool(t, "ffmpeg", `echo "arena=${MALLOC_ARENA_MAX-unset}"`)
+	ebml := append([]byte{0x1A, 0x45, 0xDF, 0xA3}, make([]byte, 28)...) // Matroska's first bytes, as probeDemuxer reads them
+	for _, tc := range []struct{ kind, want string }{
+		{"sticker", "arena=1"},
+		{"video", "arena=unset"},
+		{"document", "arena=unset"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "media")
+			require.NoError(t, os.WriteFile(path, ebml, 0o600))
+			_, err := probeMedia(context.Background(), path, tc.kind)
+			require.ErrorIs(t, err, errToolFailed)
+			assert.Equal(t, tc.want, strings.TrimSpace(toolStderr(err)), "the probe's")
+			p := mediaProbe{Format: "matroska,webm", Codec: "vp9", Duration: 3, Width: 512, Height: 512, Sticker: tc.kind == "sticker"}
+			out, _, err := renderSheet(context.Background(), path, p, sheetSpec{Start: 0, End: 3, Frames: stickerSheetFrames, MaxEdge: stickerSheetEdge})
+			require.NoError(t, err, "%q", toolStderr(err))
+			assert.Equal(t, tc.want, strings.TrimSpace(string(out)), "the render's")
 		})
 	}
 }

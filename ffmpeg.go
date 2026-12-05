@@ -84,8 +84,17 @@ const (
 
 // stickerToolMemoryLimit is the address space of each child of a video
 // sticker's run, its probe's and its render's, on Linux only
-// (toolMemoryFor): half of toolMemoryLimit.
-const stickerToolMemoryLimit = 768 << 20
+// (toolMemoryFor), whose environment has one malloc arena besides
+// (stickerArenas): a third of toolMemoryLimit. The measured need and the
+// residual are toolMemoryFor's.
+const stickerToolMemoryLimit = 512 << 20
+
+// stickerArenas is the entry a video sticker's runs have in their
+// environment on Linux (toolEnvFor), beside PATH: glibc's malloc then keeps
+// one arena, not one for each thread, and the run's address space shrinks
+// by the arenas' reservations (toolMemoryFor has the figures). musl, the
+// Docker image's libc, reads no such variable.
+const stickerArenas = "MALLOC_ARENA_MAX=1"
 
 // renderCodecs are the only decoders a render may open (item 4). It maps only
 // the chosen video stream, so it never needs an audio or subtitle decoder.
@@ -1249,24 +1258,35 @@ func runToolWithin(ctx context.Context, name, dir, font string, memory uint64, a
 
 // toolMemoryFor is the address space a run may take (RLIMIT_AS), on a file
 // probed as a video sticker or not (mediaProbe.Sticker): a sticker's probe
-// and render have stickerToolMemoryLimit, every other run toolMemoryLimit.
+// and render have stickerToolMemoryLimit, and one malloc arena
+// (stickerArenas, toolEnvFor), every other run toolMemoryLimit.
 // A sticker's alpha decodes through libvpx, which -max_pixels does not
 // bound (alphaDecoders), so a crafted one whose frames grow past its
-// header's 512 px once took up to 1 GiB, beside the videos' runs (blind
+// header's 512 px holds about 1 GiB with no cap (batch C3's crafted
+// 8192 px one: 994 to 1003 MiB resident), beside the videos' runs (blind
 // Task 6 r3 #1). The cap is address space, not memory in use: most of a
 // run's is its libraries' and, on glibc, its threads' malloc arenas,
-// reserved and never touched. Measured on 2 CPUs (round 4,
-// probes/task6-r4/evidence.md), a real sticker's probe and render need at
-// least 140 and 160 MiB on Alpine (musl, ffmpeg 8.1.3), but 272 and up to
-// 444 MiB on Ubuntu (glibc, ffmpeg 6.1.1), whose renders failed in up to
-// 3 of 10 runs at 384 MiB and slowed below 512, as glibc fell back to
-// shared arenas; so 256 MiB, the first try, refused every sticker there.
-// 768 MiB is 1.5 times that 512 for other glibc builds, and half a video's
-// cap. A crafted sticker under it is bounded by it: libvpx then fails on
-// its larger frames, and the run either fails ("could not be processed")
-// or renders the frames it could decode, as the frames' sizes fall. On
-// Linux only: elsewhere a tool runs directly, with no address-space cap at
-// all (toolMemoryCapped), so there a sticker's alpha is not decoded, and
+// reserved and never touched; hence the one arena. Measured on 2 CPUs,
+// and on 8 for glibc, with stickers made to Telegram's shape (batch C3,
+// probes/hc2-C3/evidence.md): Alpine 3.24's ffmpeg 8.1.4 (musl, the
+// Docker image's) needs 160 MiB for a sticker's probe and render (139 and
+// 159 at most); Ubuntu 24.04's ffmpeg 6.1.1 (glibc 2.39) needs 352 MiB
+// with one arena (its probe 269 MiB, nearly all its libraries; its render
+// 321), and 448 with glibc's default arenas (a render up to 569). 512 MiB
+// is 1.6 times that render's need and 1.9 times that probe's, about 190
+// MiB to spare for a glibc ffmpeg that maps more libraries. The residual:
+// a glibc build whose ffmpeg needs more than 512 MiB with one arena fails
+// every video sticker, "could not be processed", with a log line "its
+// probe failed: ffprobe: ..." or "its sheet failed: ffmpeg: ..." for each.
+// A crafted sticker under the cap is bounded by it: its render held at
+// most 349 MiB resident (454 of address space) on that Alpine, and 252
+// (505) on that Ubuntu, against 654 on Alpine under the earlier 768 MiB;
+// it was watched (its first frames, whatever the cap: -max_pixels drops
+// the large ones once libvpx has decoded them), and a heavier one has
+// libvpx fail on its larger frames, the run either failing ("could not be
+// processed") or rendering the frames it could decode. On Linux only:
+// elsewhere a tool runs directly, with no address-space cap at all
+// (toolMemoryCapped), so there a sticker's alpha is not decoded, and
 // libvpx never runs (alphaDecoder, HC2-18a).
 func toolMemoryFor(sticker bool) uint64 {
 	if sticker {
@@ -1326,7 +1346,7 @@ func newToolCmd(ctx context.Context, bin, dir, font string, memory uint64, args 
 	if err != nil {
 		return nil, err
 	}
-	return toolProcess(ctx, dir, path, argv...), nil
+	return toolProcess(ctx, dir, toolEnv(memory), path, argv...), nil
 }
 
 // lookupRunKey marks a context as a frame lookup's (lookupRun).
@@ -1363,24 +1383,39 @@ func ofRun(ctx context.Context, lookup, other int) int {
 }
 
 // toolProcess is a child of the ffmpeg layer: its stdin stays nil (the null
-// device), its environment holds only PATH (and SYSTEMROOT on Windows), and
-// it runs in dir, the directory that holds only the input file (item 9). On
-// Linux it leads its own process group, and a timeout kills that group
+// device), its environment is env and nothing else (toolEnv), and it runs in
+// dir, the directory that holds only the input file (item 9). On Linux it
+// leads its own process group, and a timeout kills that group
 // (ffmpeg_linux.go).
-func toolProcess(ctx context.Context, dir, path string, argv ...string) *exec.Cmd {
+func toolProcess(ctx context.Context, dir string, env []string, path string, argv ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, path, argv...) // #nosec G204 -- fixed binary, generated arguments
 	cmd.Dir = dir
-	cmd.Env = toolEnv()
+	cmd.Env = env
 	cmd.WaitDelay = toolWaitDelay
 	setToolProcAttr(cmd)
 	return cmd
 }
 
-// toolEnv is the child's whole environment.
-func toolEnv() []string {
+// toolEnv is the whole environment of a child with memory bytes of address
+// space (toolMemoryFor) on this OS (toolEnvFor).
+func toolEnv(memory uint64) []string {
+	return toolEnvFor(memory, runtime.GOOS)
+}
+
+// toolEnvFor is the whole environment of a child with memory bytes of
+// address space on goos: PATH alone, and SYSTEMROOT besides on Windows; on
+// Linux a video sticker's run (memory stickerToolMemoryLimit: toolMemoryFor)
+// has one malloc arena besides (stickerArenas), so its runs fit their cap.
+// Every other run, a video's, an animation's, a round video's, a lookup's,
+// has PATH alone, as before. Nothing else of the bot's own environment
+// reaches a tool.
+func toolEnvFor(memory uint64, goos string) []string {
 	env := []string{"PATH=" + os.Getenv("PATH")}
-	if runtime.GOOS == "windows" {
+	if goos == "windows" {
 		env = append(env, "SYSTEMROOT="+os.Getenv("SYSTEMROOT"))
+	}
+	if goos == "linux" && memory == stickerToolMemoryLimit {
+		env = append(env, stickerArenas)
 	}
 	return env
 }

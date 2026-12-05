@@ -509,9 +509,10 @@ func (l *videoLine) freePerson(id int64, take uint64) {
 // lookups' renders for a slot either, and the tool processes at once stay
 // at most maxToolConcurrency, which the task cap is sized for
 // (toolThreadHeadroom). Its probe and render have an
-// address-space cap of their own, half a video's (stickerToolMemoryLimit),
-// so a crafted sticker cannot take a video's share of memory beside the
-// video jobs (blind Task 6 r3 #1).
+// address-space cap of their own, a third of a video's
+// (stickerToolMemoryLimit), and one malloc arena (stickerArenas), so a
+// crafted sticker cannot take a video's share of memory beside the video
+// jobs (blind Task 6 r3 #1).
 const maxStickerJobs = 1
 
 // stickerJobSlots are the process's video sticker job slots

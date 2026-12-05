@@ -1077,6 +1077,7 @@ func TestToolConcurrency(t *testing.T) {
 
 func TestNewToolCmd(t *testing.T) {
 	allowUnsandboxedWhereNeeded(t)
+	t.Setenv("GTB_HC2C3_NOT_FOR_TOOLS", "x") // the bot's own environment: none of it reaches a tool
 	dir := inputDir(t)
 	cmd, err := newToolCmd(context.Background(), "/abs/ffmpeg", dir, "", toolMemoryLimit, []string{"-version"})
 	require.NoError(t, err)
@@ -1087,7 +1088,14 @@ func TestNewToolCmd(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		want = append(want, "SYSTEMROOT="+os.Getenv("SYSTEMROOT"))
 	}
-	assert.Equal(t, want, cmd.Env, "only PATH (and SYSTEMROOT on Windows) reaches the child")
+	assert.Equal(t, want, cmd.Env, "a video's run: exactly PATH (and SYSTEMROOT on Windows)")
+	// HC2-18b: a sticker's run (its cap) has one malloc arena besides, on Linux alone.
+	sticker, err := newToolCmd(context.Background(), "/abs/ffmpeg", dir, "", toolMemoryFor(true), []string{"-version"})
+	require.NoError(t, err)
+	if runtime.GOOS == "linux" {
+		want = append(want, "MALLOC_ARENA_MAX=1")
+	}
+	assert.Equal(t, want, sticker.Env, "a sticker's run: that, and MALLOC_ARENA_MAX=1 on Linux")
 	assert.Equal(t, 1536<<20, toolMemoryLimit)
 	if runtime.GOOS != "linux" {
 		// Linux runs the tool through the sandbox helper: TestNewToolCmd_Linux.

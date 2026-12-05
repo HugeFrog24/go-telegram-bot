@@ -72,7 +72,7 @@ func longToolRun(ctx context.Context, release <-chan struct{}) error {
 	}()
 	_, err = runToolCmd(ctx, "ffmpeg", func(ctx context.Context) (*exec.Cmd, error) {
 		// Read in real time, 20 s of silence take 20 s.
-		return toolProcess(ctx, os.TempDir(), bin, "-hide_banner", "-nostdin", "-re", "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono",
+		return toolProcess(ctx, os.TempDir(), toolEnv(toolMemoryLimit), bin, "-hide_banner", "-nostdin", "-re", "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono",
 			"-t", "20", "-f", "null", "-"), nil
 	})
 	return err

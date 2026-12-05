@@ -1144,7 +1144,7 @@ func sandboxSelfCheck(ctx context.Context, dir, inside string) (sandboxReport, e
 		return sandboxReport{}, err
 	}
 	out, err := runToolCmd(ctx, "media sandbox", func(ctx context.Context) (*exec.Cmd, error) {
-		return toolProcess(ctx, dir, sandboxExe, mediaSandboxArg, spec.String(), "--check", inside, outside), nil
+		return toolProcess(ctx, dir, toolEnv(toolMemoryLimit), sandboxExe, mediaSandboxArg, spec.String(), "--check", inside, outside), nil
 	})
 	if err != nil {
 		return sandboxReport{}, err

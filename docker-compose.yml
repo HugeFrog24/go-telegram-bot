@@ -183,17 +183,23 @@ services:
 
     # Optional: a memory limit, yours to decide. Each ffmpeg or ffprobe run
     # has an address-space cap: 1.5 GiB for a video's and a frame lookup's,
-    # 768 MiB for a video sticker's. Up to 3 CPUs the bot runs one video
-    # job, one sticker job and one lookup at once (3.75 GiB of caps), from
-    # 4 CPUs two video jobs (5.25 GiB). Measured resident on Linux: 48-124
-    # MiB an ordinary run, 56-63 MiB a real sticker; about 650 MiB a crafted
-    # sticker on Alpine (360 MiB on Ubuntu) and about 580 MiB a lookup into a
-    # crafted 4096x4096 video; a video's, a sticker's and a lookup's run at
-    # once, on 2 CPUs, 1465-1627 MiB together. The bot's own Go heap grows
-    # by about 40 MiB a video job, and the tmpfs mounts count too (up to 64
-    # MiB for /tmp, 64 MiB for /var/tmp). A limit that never cuts a run
-    # short is the runs at once x 1.5 GiB + 512 MiB: 5 GiB up to 3 CPUs,
-    # 6.5 GiB from 4 (the README's video "Memory"). Below it a crafted
+    # 512 MiB for a video sticker's, whose runs get one malloc arena
+    # (MALLOC_ARENA_MAX=1). Up to 3 CPUs the bot runs one video job, one
+    # sticker job and one lookup at once (3.5 GiB of caps), from 4 CPUs two
+    # video jobs (5 GiB). Measured resident on Linux: 48-124 MiB an ordinary
+    # run, 51-65 MiB a sticker; a crafted sticker, about 1 GiB with no cap,
+    # is held to about 350 MiB by its cap with this image's ffmpeg (Alpine
+    # 3.24, ffmpeg 8.1.4, musl) and 250 MiB with Ubuntu 24.04's (ffmpeg
+    # 6.1.1, glibc 2.39); about 580 MiB a lookup into a crafted 4096x4096
+    # video; a video's, a sticker's and a lookup's run at once, on 2 CPUs,
+    # 1465-1627 MiB together (under the earlier 768 MiB sticker cap). A
+    # glibc ffmpeg that needs more than 512 MiB for a sticker with one arena
+    # fails every video sticker (the README's "A video sticker's cap"). The
+    # bot's own Go heap grows by about 40 MiB a video job, and the tmpfs
+    # mounts count too (up to 64 MiB for /tmp, 64 MiB for /var/tmp). A limit
+    # that never cuts a run short is the runs at once x 1.5 GiB + 512 MiB:
+    # 5 GiB up to 3 CPUs, 6.5 GiB from 4 (the README's video "Memory").
+    # Below it a crafted
     # file can take the container to the limit, where the OOM killer takes
     # an ffmpeg run first, and that video, sticker or lookup fails:
     # mem_limit: 5g
