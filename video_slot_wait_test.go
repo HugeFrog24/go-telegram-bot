@@ -233,3 +233,46 @@ func TestVideoJob_ABusyVideoHoldsItsConversationUntilItsNoteIsRecorded(t *testin
 	assert.Zero(t, files.gotten("v88"))
 	requireJobsFree(t, b)
 }
+
+// The scoped re-check of C1 round 2, finding 1 (its Q6): a job's wait for a
+// slot, and its deadline (videoSlotWait), begin only once it holds its
+// conversation's video job (takeJob); its wait for that job, behind its
+// conversation's earlier videos, has no deadline (takeConversationJob). On
+// a "2-CPU" sizing, the deadline 1 s, a member's video in a group is
+// watched, its render held for one and a half deadlines, while another
+// member's video sticker waits behind it for the conversation's job: once
+// that job is its own, the sticker is watched, not busy, though it waited
+// longer than a deadline in all.
+func TestVideoJob_ADeadlineBeginsOnceTheJobHoldsItsConversation(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const wait = time.Second
+	hostSizedFor(t, 2)
+	shortSlotWait(t, wait)
+	b, _, _, files := videoTurnBot(t)
+	_ = captureInfoLocked(t)
+	tools := standInVideoTools(t)
+	hold, entered, release := blockOnce(t)
+	tools.inRender = hold
+	ctx := context.Background()
+	p, m := &models.User{ID: 9997, Username: "p"}, &models.User{ID: 9998, Username: "m"}
+	group := models.Chat{ID: -1009997, Type: models.ChatTypeSupergroup}
+	k := chatKey(group.ID)
+	files.put("v320", standInClip)
+	files.put("s321", standInClip)
+
+	video := sendIn(ctx, b, videoIn(group, p, 320))
+	await(t, entered, "the member's video's render")
+	sent := time.Now()
+	sticker := sendIn(ctx, b, stickerIn(group, 0, m, 321))
+	requireQueued(t, b, k, 1)
+	time.Sleep(wait + wait/2)
+	require.Equal(t, 1, queuedVideoJobs(b, k), "the sticker still waits for its conversation's job")
+	release()
+	await(t, video, "the video's update")
+	await(t, sticker, "the sticker's update")
+	waitAllIdle(t, b)
+
+	require.Greater(t, time.Since(sent), wait, "it waited longer than a deadline in all")
+	watchedNotBusy(t, b, k, 320)
+	stickerSheetNoNote(t, rowOf(t, b, k, 321))
+	requireJobsFree(t, b)
+}
