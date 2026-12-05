@@ -6,9 +6,11 @@ package main
 // from the largest of its qualities whose size is given and within it, a
 // quality with no size skipped; with none, today's note. Everything after is
 // as for any video, and the smaller file's: the capped download, the probe,
-// the sheet, the kept copy and its lookups. The duration rule is judged
-// before any download, as today; one quality at most is tried. A video
-// within the limit is fetched as today, whatever qualities it carries.
+// the sheet, the kept copy and its lookups; but a note on it gives the
+// video's own size, as Telegram gives it (batch C2 round 2, R2-2). The
+// duration rule is judged before any download, as today; one quality at
+// most is tried. A video within the limit is fetched as today, whatever
+// qualities it carries.
 
 import (
 	"bytes"
@@ -217,7 +219,8 @@ func TestVideoQuality_AVideoWithinTheLimitIsItsOwnFile(t *testing.T) { //NOSONAR
 
 // A video over max_duration_seconds by Telegram's duration is not asked
 // for, as today, whatever its qualities: nothing is fetched, and its note
-// says so, with the size of the quality it would have been watched from.
+// says so, with the video's own size, as Telegram gave it (R2-2: at
+// 76744bf, the size of the quality it would have been watched from).
 func TestVideoQuality_AVideoTooLongIsNotAskedFor(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _, files, tools, _ := qualityBot(t, quality("q12", 12<<20))
 	b.video.MaxDurationSeconds = 3
@@ -227,14 +230,15 @@ func TestVideoQuality_AVideoTooLongIsNotAskedFor(t *testing.T) { //NOSONAR go:S1
 	waitAllIdle(t, b)
 
 	requireFetchedAlone(t, files, "", "v63", "q12")
-	assert.Equal(t, []MediaNote{{TelegramMessageID: 63, Note: "[Video 0:05, 12 MB: not watched — longer than the 0:03 limit]"}},
+	assert.Equal(t, []MediaNote{{TelegramMessageID: 63, Note: "[Video 0:05, 60 MB: not watched — longer than the 0:03 limit]"}},
 		rowOf(t, b, chatKey(ownerChat), 63).MediaNotes)
 	assert.Zero(t, tools.probes.Load())
 }
 
 // A quality whose bytes pass the cap, though Telegram gives it as within
 // it, fails as any download past the cap does ("over the 20 MB limit"), and
-// no other quality is tried: one download per video.
+// no other quality is tried: one download per video. Its note gives the
+// video's own size (R2-2: at 76744bf, the quality's).
 func TestVideoQuality_AQualityPastTheCapFailsAsAnyDownload(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _, files, tools, _ := qualityBot(t, quality("q12", 12<<20), quality("q8", 8<<20))
 	files.put("q12", bytes.Repeat([]byte{'v'}, maxVideoDownloadBytes+1))
@@ -244,10 +248,66 @@ func TestVideoQuality_AQualityPastTheCapFailsAsAnyDownload(t *testing.T) { //NOS
 	waitAllIdle(t, b)
 
 	requireFetchedAlone(t, files, "q12", "v64", "q12", "q8")
-	assert.Equal(t, []MediaNote{{TelegramMessageID: 64, Note: "[Video 0:05, 12 MB: not watched — over the 20 MB limit]"}},
+	assert.Equal(t, []MediaNote{{TelegramMessageID: 64, Note: "[Video 0:05, 60 MB: not watched — over the 20 MB limit]"}},
 		rowOf(t, b, chatKey(ownerChat), 64).MediaNotes)
 	assert.Zero(t, tools.probes.Load(), "never probed")
 	assert.Empty(t, liveVideos(t, b, chatKey(ownerChat)))
+}
+
+// Batch C2 round 2, R2-2 (the scoped review's finding 4): a note on a video
+// a smaller quality stood in for gives the video's own size, as Telegram
+// gave it, in each class of note: before the download (too long), at it
+// (the quality's bytes pass the cap), after it (the probe refuses it), and
+// when its sheet fails. A video with no quality keeps the size it has
+// today in each: Telegram's before the download and at it, the bytes
+// downloaded after it. (At 76744bf, a quality's notes gave its size.)
+func TestVideoQuality_ANoteGivesTheVideosOwnSize(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	downloaded := videoSizeMB(int64(len(standInClip))) // the stand-in clip's bytes, as a note gives them
+	for _, c := range []struct {
+		class   string
+		set     func(b *Bot, files *videoFiles, tools *standInTools, file string)
+		reason  string
+		without string // the size a video of 15 MB with no quality is noted with
+	}{
+		{"before the download: too long", func(b *Bot, _ *videoFiles, _ *standInTools, _ string) {
+			b.video.MaxDurationSeconds = 3
+		}, "longer than the 0:03 limit", "15"},
+		{"at the download: its bytes pass the cap", func(_ *Bot, files *videoFiles, _ *standInTools, file string) {
+			files.put(file, bytes.Repeat([]byte{'v'}, maxVideoDownloadBytes+1))
+		}, "over the 20 MB limit", "15"},
+		{"after the download: the probe refuses it", func(_ *Bot, _ *videoFiles, tools *standInTools, _ string) {
+			tools.probeErr = fmt.Errorf("%w: codec %q", errUnsupportedMedia, "x")
+		}, "could not be decoded", downloaded},
+		{"its sheet fails", func(_ *Bot, _ *videoFiles, tools *standInTools, _ string) {
+			tools.sheetErr = fmt.Errorf("render: exit status 1")
+		}, "could not be processed", downloaded},
+	} {
+		for _, withQuality := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, a quality %v", c.class, withQuality), func(t *testing.T) {
+				b, _, files, tools, logged := qualityBot(t, quality("q12", 12<<20))
+				files.put("q12", standInClip)
+				files.put("v66", standInClip)
+				v, file, want := videoOverTheLimit(quality("q12", 12<<20)), "q12", "[Video 0:05, 60 MB: not watched — "+c.reason+"]"
+				if !withQuality {
+					v, file, want = models.Video{Duration: 5, FileSize: 15 << 20}, "v66", "[Video 0:05, "+c.without+" MB: not watched — "+c.reason+"]"
+				}
+				c.set(b, files, tools, file)
+
+				b.handleUpdate(context.Background(), nil, privateVideo(66, "", v))
+				waitAllIdle(t, b)
+
+				assert.Equal(t, []MediaNote{{TelegramMessageID: 66, Note: want}}, rowOf(t, b, chatKey(ownerChat), 66).MediaNotes)
+				assert.Empty(t, liveVideos(t, b, chatKey(ownerChat)), "nothing kept")
+				if withQuality && c.class != "before the download: too long" {
+					assert.Equal(t, 1, files.gotten("q12"), "watched from the quality")
+					assert.Zero(t, files.gotten("v66"))
+					assert.Contains(t, logged.String(), fmt.Sprintf("of %d bytes: the video itself, of %d bytes, is over the download limit", 12<<20, 60<<20),
+						"the log line gives both sizes, as before")
+				}
+				requireJobsFree(t, b)
+			})
+		}
+	}
 }
 
 // The same as an album's item: a 60 MB video beside a photo is watched from

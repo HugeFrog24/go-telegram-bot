@@ -939,8 +939,9 @@ type watchable struct {
 	SenderChat bool
 	// Original is the video's own size when FileID and FileSize are a
 	// smaller quality's of it, which the bot watches in its place
-	// (smallerQuality, HC2-22); 0 otherwise. Only its log line reads it:
-	// everything else goes by the quality's file and size.
+	// (smallerQuality, HC2-22); 0 otherwise. Its log line reads it, and
+	// every note on it gives it (noteSize, R2-2); everything else goes by
+	// the quality's file and size.
 	Original int64
 }
 
@@ -1001,6 +1002,19 @@ func smallerQuality(v *models.Video) (models.VideoQuality, bool) {
 		}
 	}
 	return best, found
+}
+
+// noteSize is the size a note on w gives (videoNote), where the note would
+// give size, Telegram's or the bytes downloaded: for a video a smaller
+// quality of it stood in for (Original, HC2-22), the video's own size as
+// Telegram gave it, so the model is told the size of the video its sender
+// sent (batch C2 round 2, R2-2); size otherwise. The sheet's label gives no
+// size, and the log line both.
+func (w watchable) noteSize(size int64) int64 {
+	if w.Original > 0 {
+		return w.Original
+	}
+	return size
 }
 
 // videoMIME reports whether a document's MIME type (as the sender's client
@@ -1518,7 +1532,7 @@ func (b *Bot) prepareVideo(ctx context.Context, row Message, w watchable, to rep
 	switch {
 	case errors.Is(err, errVideoPlaceTaken), errors.Is(err, errVideoBusy):
 		b.notWatched(row, err.Error()) // what it waited for, or whose place was taken
-		return videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.FileSize, videoBusy)}, job, true
+		return videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.noteSize(w.FileSize), videoBusy)}, job, true
 	case err != nil:
 		InfoLogger.Printf("[%s] video message %d in chat %v not watched: its update ended while it waited for its job", b.config.ID, row.ID, row.conv())
 		return videoPrep{stopped: err}, nil, false
@@ -1543,19 +1557,20 @@ func (b *Bot) prepareVideo(ctx context.Context, row Message, w watchable, to rep
 // never asked for: Telegram says it is over the download limit (a video
 // sticker's own, maxStickerDownloadBytes, for one; for a video watched from
 // a smaller quality, that quality's size: smallerQuality), or longer than
-// max_duration_seconds. Neither its job nor its download is begun.
+// max_duration_seconds. Neither its job nor its download is begun. Its note,
+// as every note on a video, gives the size noteSize says.
 func (b *Bot) notAskedFor(row Message, w watchable) (videoPrep, bool) {
 	limit := b.video.MaxDurationSeconds
 	switch {
 	case w.Kind == "sticker" && w.FileSize > maxStickerDownloadBytes:
 		b.notWatched(row, "Telegram's size is over the sticker download limit")
-		return videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.FileSize, stickerTooLarge)}, true
+		return videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.noteSize(w.FileSize), stickerTooLarge)}, true
 	case w.FileSize > maxVideoDownloadBytes:
 		b.notWatched(row, "Telegram's size is over the download limit")
-		return videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.FileSize, videoTooLarge)}, true
+		return videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.noteSize(w.FileSize), videoTooLarge)}, true
 	case w.Duration > limit:
 		b.notWatched(row, "Telegram's duration is over the limit")
-		return videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.FileSize, videoTooLong(limit))}, true
+		return videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.noteSize(w.FileSize), videoTooLong(limit))}, true
 	}
 	return videoPrep{}, false
 }
@@ -1625,7 +1640,7 @@ func (b *Bot) watchVideo(ctx context.Context, job *videoJob, row Message, item i
 	case ctx.Err() != nil:
 		return ended("download")
 	case err != nil:
-		return noted(float64(w.Duration), w.FileSize, videoFailed, "its temp directory: "+err.Error())
+		return noted(float64(w.Duration), w.noteSize(w.FileSize), videoFailed, "its temp directory: "+err.Error())
 	}
 	limit, tooLarge := b.downloadLimit(w.Kind)
 	data, err := b.downloadTelegramFileUpTo(ctx, w.FileID, limit)
@@ -1633,9 +1648,9 @@ func (b *Bot) watchVideo(ctx context.Context, job *videoJob, row Message, item i
 	case ctx.Err() != nil:
 		return ended("download")
 	case errors.Is(err, errTooLarge):
-		return noted(float64(w.Duration), w.FileSize, tooLarge, "its download is over the limit")
+		return noted(float64(w.Duration), w.noteSize(w.FileSize), tooLarge, "its download is over the limit")
 	case err != nil:
-		return noted(float64(w.Duration), w.FileSize, videoFailed, "its download failed: "+err.Error())
+		return noted(float64(w.Duration), w.noteSize(w.FileSize), videoFailed, "its download failed: "+err.Error())
 	}
 	size := int64(len(data))
 	if err := b.videoStopped(row, item, "during its download"); err != nil {
@@ -1646,22 +1661,22 @@ func (b *Bot) watchVideo(ctx context.Context, job *videoJob, row Message, item i
 	case ctx.Err() != nil:
 		return ended("download")
 	case err != nil:
-		return noted(float64(w.Duration), size, videoFailed, "writing its download: "+err.Error())
+		return noted(float64(w.Duration), w.noteSize(size), videoFailed, "writing its download: "+err.Error())
 	}
 	probe, err := videoProbe(ctx, path, w.Kind)
 	switch {
 	case ctx.Err() != nil:
 		return ended("probe")
 	case errors.Is(err, errUnsupportedMedia):
-		return noted(float64(w.Duration), size, videoUndecodable, "the probe refused it: "+err.Error())
+		return noted(float64(w.Duration), w.noteSize(size), videoUndecodable, "the probe refused it: "+err.Error())
 	case errors.Is(err, errSandboxRefused):
 		// For this file alone: a tool can forge the helper's exit status, so
 		// it never turns video off or backs off for the bot (Ruling 21).
-		return noted(float64(w.Duration), size, videoFailed, "the sandbox refused its probe")
+		return noted(float64(w.Duration), w.noteSize(size), videoFailed, "the sandbox refused its probe")
 	case err != nil:
-		return noted(float64(w.Duration), size, videoFailed, "its probe failed: "+err.Error())
+		return noted(float64(w.Duration), w.noteSize(size), videoFailed, "its probe failed: "+err.Error())
 	case math.Round(probe.Duration) > float64(b.video.MaxDurationSeconds):
-		return noted(probe.Duration, size, videoTooLong(b.video.MaxDurationSeconds), "its probed duration is over the limit")
+		return noted(probe.Duration, w.noteSize(size), videoTooLong(b.video.MaxDurationSeconds), "its probed duration is over the limit")
 	}
 	if err := b.videoStopped(row, item, "during its probe"); err != nil {
 		return videoPrep{stopped: err}, false // never saved
@@ -1712,7 +1727,7 @@ func (b *Bot) keepVideo(ctx context.Context, job *videoJob, row Message, item in
 		return videoPrep{stopped: errItemDeleted}, false
 	case err != nil:
 		b.notWatched(row, "its save failed: "+err.Error())
-		return videoPrep{note: videoNote(w.Kind, probe.Duration, size, videoFailed)}, true
+		return videoPrep{note: videoNote(w.Kind, probe.Duration, w.noteSize(size), videoFailed)}, true
 	}
 	drop := func(why string) { b.dropVideos([]Video{v}, why) }
 	if err := b.linkVideoToMessage(v.ID, row.ID); err != nil {
@@ -1724,7 +1739,7 @@ func (b *Bot) keepVideo(ctx context.Context, job *videoJob, row Message, item in
 			return videoPrep{stopped: stopped}, false
 		}
 		b.notWatched(row, "its link failed: "+err.Error())
-		return videoPrep{note: videoNote(w.Kind, probe.Duration, size, videoFailed)}, true
+		return videoPrep{note: videoNote(w.Kind, probe.Duration, w.noteSize(size), videoFailed)}, true
 	}
 	if err := b.videoStopped(row, item, "as it was saved"); err != nil {
 		drop("its message was deleted or cleared as it was saved")
@@ -1751,10 +1766,10 @@ func (b *Bot) sheetFailed(ctx context.Context, row Message, w watchable, duratio
 		return videoPrep{stopped: ctx.Err()}, false
 	case errors.Is(err, errUnsupportedMedia):
 		b.notWatched(row, "its render found nothing to show: "+err.Error())
-		return videoPrep{note: videoNote(w.Kind, duration, size, videoUndecodable)}, true
+		return videoPrep{note: videoNote(w.Kind, duration, w.noteSize(size), videoUndecodable)}, true
 	}
 	b.notWatched(row, "its sheet failed: "+err.Error())
-	return videoPrep{note: videoNote(w.Kind, duration, size, videoFailed)}, true
+	return videoPrep{note: videoNote(w.Kind, duration, w.noteSize(size), videoFailed)}, true
 }
 
 // sheetSize is how a job's sheet is rendered (sheetOf): its frames, its
@@ -1975,13 +1990,13 @@ func (b *Bot) prepareAlbumVideo(ctx context.Context, row Message, item *models.M
 		if prep, refused = b.notAskedFor(row, w); !refused {
 			InfoLogger.Printf("[%s] video item %d of album row %d in chat %v not watched: an earlier item of its album was not watched, as the bot was busy",
 				b.config.ID, item.ID, row.ID, row.conv())
-			prep, refused = videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.FileSize, videoBusy)}, true
+			prep, refused = videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.noteSize(w.FileSize), videoBusy)}, true
 		}
 	case !paid:
 		if !b.albumItemToken(key) {
 			InfoLogger.Printf("[%s] video item %d of album row %d in chat %v not watched: over its sender's rate limit",
 				b.config.ID, item.ID, row.ID, row.conv())
-			prep, refused = videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.FileSize, videoRateLimited)}, true
+			prep, refused = videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.noteSize(w.FileSize), videoRateLimited)}, true
 		}
 	}
 	if !refused {
@@ -1994,7 +2009,7 @@ func (b *Bot) prepareAlbumVideo(ctx context.Context, row Message, item *models.M
 			// err says what it waited for, or whose place was taken
 			InfoLogger.Printf("[%s] video item %d of album row %d in chat %v not watched: %v",
 				b.config.ID, item.ID, row.ID, row.conv(), err)
-			prep = videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.FileSize, videoBusy)}
+			prep = videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.noteSize(w.FileSize), videoBusy)}
 			av.busy = true // the album's next items are busy at once
 		case err != nil:
 			InfoLogger.Printf("[%s] video item %d of album row %d in chat %v not watched: its update ended while it waited for its place in line or a slot",
