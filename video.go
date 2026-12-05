@@ -1935,6 +1935,20 @@ type albumVideoItems struct {
 // cancels the item's job but its update's context (no per-item
 // cancellation: scoped Task 5 r2 F9 stays out of reach).
 //
+// An item can wait twice for the process's limit on such uploads
+// (uploadLimited, HC2-23). One whose sheet is not sent, its wait for the
+// limit run out (errSheetUploadWait) or its upload failed, is labelled
+// "could not be processed", as a single video's note says (sheetFailed),
+// and gets its not-watched picture, whose upload waits for the limit
+// again, up to sheetUploadWait more: if that wait runs out too, the album
+// fails, as one whose photo did not upload. Past its render, the item so
+// holds its album's conversation's video job for its sheet's wait and
+// upload, its picture's download (the media budget's downloadTimeout, a
+// minute) and its picture's wait and upload, each wait sheetUploadWait and
+// each upload photoUploadTimeout, 2 minutes: up to 9 minutes. One deadline
+// for an item, and a picture's failure failing the item, not the album,
+// are batch D's (batch C3's scoped F2, blind F2).
+//
 // The item is one message to its sender's limits, as a single video is
 // (decision 1, round 2), unless it is the one the album's own admission
 // paid for (av.paid, uploadPhotoItems): taken by key, before anything of
@@ -2061,7 +2075,10 @@ const previewQuality = 85
 // that is no baseline JPEG of at most previewEdge px a side, the bot's own
 // placeholder, which says nothing: the label says what it is.
 // errItemDeleted or errPhotoCleared when the item, or its album, is no
-// longer wanted.
+// longer wanted. Its wait for the limit is one of its own: an item whose
+// sheet's wait for it ran out, or whose sheet's upload failed, waits here
+// again, up to sheetUploadWait more, and one whose wait here runs out too
+// (errSheetUploadWait) fails its album (prepareAlbumVideo).
 func (b *Bot) notWatchedPicture(ctx context.Context, row Message, item *models.Message) (string, error) {
 	if err := b.mediaItemLive(row, item.ID, beforeFetch); err != nil {
 		return "", err
