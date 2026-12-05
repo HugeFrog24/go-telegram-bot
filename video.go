@@ -778,6 +778,16 @@ func (j *videoJob) writeDownload(data []byte) (string, error) {
 // number of times, from any goroutine: the watch of the job's update's
 // context calls it when that ends. Once the removal was tried and the slot
 // freed, its bot's shutdown waits no longer for it (videoJobsAtWork).
+//
+// That watch is its one caller that does not know the job's tools have
+// exited (F9, scoped Task 5 r2): the context's end kills a running tool
+// and, here, frees the slot and the place at once, while the killed tool
+// still exits. Only the process's shutdown ends an update's context today,
+// and after it no job begins, so no one takes the slot meanwhile (takeSlot
+// has the reasons). Every other caller comes after the job's last tool run
+// returned, which a run does only once its tool has exited (runToolCmd). A
+// later cancel of one job must free the slot only after the tool has
+// exited.
 func (j *videoJob) workDone() {
 	if j == nil {
 		return
@@ -1184,6 +1194,29 @@ func (b *Bot) takeSlot(ctx context.Context, k convKey, row uint, conversation bo
 	}
 	j := &videoJob{b: b, k: k, row: row, slots: slots, freePlace: freePlace, conversation: conversation}
 	j.mu.Lock()
+	// F9 (scoped Task 5 r2), out of reach today. This watch frees the job's
+	// place and slot the moment ctx ends (workDone), while a tool of the
+	// job's that the same end kills may still be exiting: a run returns only
+	// once its tool has exited (runToolCmd), and nothing here waits for
+	// that. For that while the slot is free though its job's tool is not
+	// gone, and a next job could take it and begin: one job more at work
+	// than the slots allow (not one tool more: the dying tool keeps its
+	// tool slot until it has exited, toolSlots).
+	//
+	// Only the process's shutdown reaches it: ctx is an update's context,
+	// which is the process's (main's signal context, the one every bot is
+	// started with), and nothing derives one that ends sooner for a video
+	// job (an album's video items run on their album's update's context,
+	// not on the one its photos' downloads are called off with,
+	// uploadPhotoItems; connectionWork serves voice notes alone). And once
+	// it ended no job begins, in any bot (the check above, and the select
+	// before it), so no one takes the slot that was freed early.
+	//
+	// A later per-job cancel (a Stop or a clear that ends one video's job,
+	// a deadline of a job's own) makes it reachable. It must not end the job
+	// through this watch as it stands: it must free the slot only after the
+	// tool has exited, as every other way out does (workDone once the
+	// job's last run returned).
 	j.stopWatch = context.AfterFunc(ctx, j.workDone)
 	j.mu.Unlock()
 	return j, nil
