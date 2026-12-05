@@ -21,9 +21,10 @@ const toolTimeLimitFlag = true
 // tools without a sandbox (video.allow_unsandboxed): there is none here.
 // Nor is there an address-space cap: the run's memory (toolMemoryFor) goes
 // unset, as every rlimit does off Linux, so a video sticker's run here is
-// bounded by -max_alloc alone (an existing gap of the dev-only OSes,
-// H-C2's). Nor a nice level: the run's (niceOf) is ignored, and the tool
-// keeps the bot's own.
+// bounded as a video's is, by -max_alloc and -max_pixels: its alpha is not
+// decoded here, so libvpx, which -max_pixels does not bound, never runs
+// (alphaDecoder, HC2-18a). Nor a nice level: the run's (niceOf) is
+// ignored, and the tool keeps the bot's own.
 func toolCommand(bin, _, _ string, _, _ int, _ uint64, args []string) (string, []string, error) {
 	if !unsandboxedAllowed() {
 		_, err := sandboxAvailable()

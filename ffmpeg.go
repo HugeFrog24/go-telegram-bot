@@ -115,8 +115,9 @@ var videoCodecs = []string{"h264", "hevc", "vp8", "vp9", "av1", "gif"}
 // alphaDecoders keep a WebM stream's alpha channel; the native vp8/vp9 decoders
 // drop it. libvpx checks a frame's size only after decoding it, so -max_pixels
 // does not bound it: it decodes stickers alone, and only sticker-sized ones
-// (Ruling 12 item 3). A size change mid-stream is left to the sticker's
-// memory cap (stickerToolMemoryLimit).
+// (Ruling 12 item 3), and only where the tools run under a memory cap
+// (alphaDecoder: toolMemoryCapped, Linux). A size change mid-stream is left
+// to the sticker's memory cap (stickerToolMemoryLimit).
 var alphaDecoders = map[string]string{"vp8": "libvpx", "vp9": "libvpx-vp9"}
 
 // A video sticker must probe at most this large and this long, or it is refused.
@@ -185,7 +186,7 @@ type mediaProbe struct {
 	Codec          string  // codec_name of the chosen stream (first video stream with attached_pic=0)
 	Duration       float64 // seconds of the chosen stream; 0 when unknown
 	Width, Height  int     // display size: swapped when the stream is rotated a quarter turn
-	HasAlpha       bool    // VP8/VP9 in WebM with alpha, for kind "sticker" only: decoded with libvpx
+	HasAlpha       bool    // VP8/VP9 in WebM with alpha, for kind "sticker" only: decoded with libvpx where the runs have a memory cap (alphaDecoder)
 	Sticker        bool    // probed as kind "sticker": its renders have the sticker's memory cap (toolMemoryFor)
 	StartTime      float64 // the chosen stream's first timestamp; every sheet time counts from it
 	ContainerStart float64 // the file's start time, which ffmpeg's -ss counts from
@@ -827,8 +828,15 @@ func renderOutcome(out []byte, err error) ([]byte, error) {
 	return out, nil
 }
 
-// planSheet checks a sheet request and works out every number the render uses.
+// planSheet checks a sheet request and works out every number the render
+// uses, for this build's tools (toolMemoryCapped: planSheetFor).
 func planSheet(probe mediaProbe, spec sheetSpec) (sheetPlan, error) {
+	return planSheetFor(probe, spec, toolMemoryCapped)
+}
+
+// planSheetFor is planSheet for tools that run under a memory cap or not
+// (capped), which decides a sticker's alpha (alphaDecoder).
+func planSheetFor(probe mediaProbe, spec sheetSpec, capped bool) (sheetPlan, error) {
 	if err := checkSheet(probe, spec); err != nil {
 		return sheetPlan{}, err
 	}
@@ -837,9 +845,7 @@ func planSheet(probe mediaProbe, spec sheetSpec) (sheetPlan, error) {
 	if spec.Quality != 0 {
 		p.quality = spec.Quality
 	}
-	if probe.HasAlpha {
-		p.decoder = alphaDecoders[probe.Codec]
-	}
+	p.decoder = alphaDecoder(probe, capped)
 	if probe.Duration > 0 {
 		if err := p.sample(spec.Start, spec.End, probe.Duration); err != nil {
 			return sheetPlan{}, err
@@ -853,6 +859,21 @@ func planSheet(probe mediaProbe, spec sheetSpec) (sheetPlan, error) {
 	gridW, gridH := fitImageSize(p.cols*probe.Width, p.rows*probe.Height, spec.MaxEdge)
 	p.tileW, p.tileH = max(2, gridW/p.cols&^1), max(2, gridH/p.rows&^1)
 	return p, nil
+}
+
+// alphaDecoder is the decoder a sheet of probe takes in place of the native
+// one: for a sticker's alpha (HasAlpha), libvpx (alphaDecoders), which keeps
+// the alpha but which -max_pixels does not bound, and only where the tools
+// run under a memory cap (capped: toolMemoryCapped, Linux), whose sticker cap
+// (stickerToolMemoryLimit) bounds it instead. Elsewhere, and for every other
+// probe, "": the native decoder, bounded by -max_pixels, which drops the
+// alpha, so a sticker there is still watched, without its transparency
+// (HC2-18a, batch C3's ruling 4).
+func alphaDecoder(probe mediaProbe, capped bool) string {
+	if !probe.HasAlpha || !capped {
+		return ""
+	}
+	return alphaDecoders[probe.Codec]
 }
 
 // sample sets the tile times, the sampling rate and the decode window for a
@@ -1245,7 +1266,8 @@ func runToolWithin(ctx context.Context, name, dir, font string, memory uint64, a
 // its larger frames, and the run either fails ("could not be processed")
 // or renders the frames it could decode, as the frames' sizes fall. On
 // Linux only: elsewhere a tool runs directly, with no address-space cap at
-// all (toolMemoryCapped; an existing gap, H-C2's).
+// all (toolMemoryCapped), so there a sticker's alpha is not decoded, and
+// libvpx never runs (alphaDecoder, HC2-18a).
 func toolMemoryFor(sticker bool) uint64 {
 	if sticker {
 		return stickerToolMemoryLimit

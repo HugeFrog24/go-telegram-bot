@@ -48,9 +48,10 @@ import (
 //
 // A video sticker (Task 6) is prepared so too, before its turn
 // (handleVideoSticker): its sheet of stickerSheetFrames frames, at most
-// stickerSheetEdge px, its alpha kept, recorded on its row with its label
-// (stickerLabel), or a note on its message; no video of it is kept. Then it
-// is answered as any sticker is (runStickerTurn), from its row as stored.
+// stickerSheetEdge px, its alpha kept on Linux (alphaDecoder), recorded
+// on its row with its label (stickerLabel), or a note on its message; no
+// video of it is kept. Then it is answered as any sticker is
+// (runStickerTurn), from its row as stored.
 
 // maxVideoDownloadBytes is the largest video the bot downloads: getFile's
 // limit (telegramDownloadLimit). A video Telegram says is larger is never
@@ -1700,7 +1701,8 @@ func (b *Bot) downloadLimit(kind string) (int64, string) {
 
 // stickerSheet is watchVideo for a video sticker once it is probed: its
 // sheet of stickerSheetFrames frames over its whole length, at most
-// stickerSheetEdge px, its alpha kept (the probe's HasAlpha: libvpx),
+// stickerSheetEdge px, its alpha kept on Linux (the probe's HasAlpha:
+// libvpx, under the sticker's memory cap; elsewhere dropped, alphaDecoder),
 // rendered within stickerSheetTimeout and uploaded as a video's is
 // (sheetOf), with its label (stickerLabel). No video of it is kept, so
 // there is nothing to save, link or drop again.

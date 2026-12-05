@@ -1681,13 +1681,14 @@ func TestViewFrames_ALookupDecodesWithOneThread(t *testing.T) { //NOSONAR go:S10
 	// sr1B1 (scoped r1 F1): an input with alpha, whose decoder the plan
 	// names (-c:v libvpx-vp9, alphaDecoders), decodes with the spec's one
 	// thread too, -threads 1 right before it. This pins the plan alone
-	// (planSheet, renderArgs), not a lookup: no lookup's probe has alpha in
+	// (planSheetFor with a memory cap, as on Linux, where alone libvpx runs:
+	// HC2-18a; renderArgs), not a lookup: no lookup's probe has alpha in
 	// production, as only a sticker's sets HasAlpha (probeMedia).
 	t.Run("an alpha input, the plan alone", func(t *testing.T) {
 		alpha := mediaProbe{Format: "matroska,webm", Codec: "vp9", Duration: 3, Width: 512, Height: 512, HasAlpha: true}
 		for _, spec := range []sheetSpec{{Start: 1, End: 1, Frames: 1}, {Start: 0, End: 2, Frames: 4}} {
 			spec.MaxEdge, spec.Threads = maxImageEdge, lookupThreads
-			plan, err := planSheet(alpha, spec)
+			plan, err := planSheetFor(alpha, spec, true)
 			require.NoError(t, err)
 			args := renderArgs(filepath.Join(t.TempDir(), "media"), plan, "", 40)
 			i := slices.Index(args, "-threads")

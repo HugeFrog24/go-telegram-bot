@@ -950,10 +950,14 @@ func TestToolArgs_Invariants(t *testing.T) { //NOSONAR go:S100 -- underscore sep
 			{Start: probe.Duration / 2, Frames: 1, MaxEdge: edge},
 			{Start: 0, End: probe.Duration, Frames: maxVideoMaxFramesPerLookup, MaxEdge: minSheetEdge},
 		} {
-			plan, err := planSheet(probe, spec)
-			require.NoError(t, err, "%s %+v", name, spec)
-			for _, font := range []string{"", "/fonts/DejaVuSans.ttf"} {
-				runs[fmt.Sprintf("render %s, %d frames, font %q", name, spec.Frames, font)] = renderArgs(in, plan, font, 120)
+			// Both plans on any host: with a memory cap (Linux's: a sticker's
+			// alpha through libvpx) and without (HC2-18a).
+			for _, capped := range []bool{true, false} {
+				plan, err := planSheetFor(probe, spec, capped)
+				require.NoError(t, err, "%s %+v", name, spec)
+				for _, font := range []string{"", "/fonts/DejaVuSans.ttf"} {
+					runs[fmt.Sprintf("render %s, %d frames, font %q, capped %v", name, spec.Frames, font, capped)] = renderArgs(in, plan, font, 120)
+				}
 			}
 		}
 	}
@@ -978,7 +982,7 @@ func TestToolArgs_Invariants(t *testing.T) { //NOSONAR go:S100 -- underscore sep
 			}
 		}
 	}
-	assert.Equal(t, 2*2*3, alpha, "the alpha path is covered: two codecs, two fonts, three specs")
+	assert.Equal(t, 2*2*3, alpha, "the alpha path is covered where capped: two codecs, two fonts, three specs")
 }
 
 func TestToolArgs_Probe(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
@@ -1933,6 +1937,12 @@ func TestRenderSheet_StickerAlpha(t *testing.T) { //NOSONAR go:S100 -- underscor
 	img := decodeSheet(t, data, stickerSheetEdge)
 	assert.Len(t, times, stickerSheetFrames)
 	r, g, b := tileCenter(img, 3, 2, 0, 0)
+	if !toolMemoryCapped {
+		// HC2-18a: with no memory cap for libvpx, the native decoder drops the
+		// alpha: the sticker is still watched, its colour shown.
+		assert.Greater(t, int(r)-int(g), 100, "no memory cap here: the native decoder, without the alpha (got %d,%d,%d)", r, g, b)
+		return
+	}
 	assert.InDelta(t, 128, r, 20, "transparent pixels show the gray background (got %d,%d,%d)", r, g, b)
 	assert.InDelta(t, 128, g, 20)
 	assert.InDelta(t, 128, b, 20)
@@ -1980,6 +1990,10 @@ func TestProbeMedia_AlphaOnlyForStickers(t *testing.T) { //NOSONAR go:S100 -- un
 		require.True(t, p.HasAlpha)
 		got := inputOptions(p, sheetSpec{Start: 0, End: p.Duration, Frames: stickerSheetFrames, MaxEdge: stickerSheetEdge})
 		i := slices.Index(got, "-c:v")
+		if !toolMemoryCapped {
+			assert.Negative(t, i, "no memory cap here: the native decoder (HC2-18a)")
+			return
+		}
 		require.GreaterOrEqual(t, i, 0)
 		assert.Equal(t, "libvpx-vp9", got[i+1])
 	})
@@ -2310,7 +2324,7 @@ func TestPlanSheet(t *testing.T) {
 
 	t.Run("alpha sticker", func(t *testing.T) {
 		sticker := mediaProbe{Format: "matroska,webm", Codec: "vp9", Duration: 3, Width: 512, Height: 512, HasAlpha: true}
-		p, err := planSheet(sticker, sheetSpec{Start: 0, End: 3, Frames: stickerSheetFrames, MaxEdge: stickerSheetEdge})
+		p, err := planSheetFor(sticker, sheetSpec{Start: 0, End: 3, Frames: stickerSheetFrames, MaxEdge: stickerSheetEdge}, true)
 		require.NoError(t, err)
 		assert.Equal(t, "libvpx-vp9", p.decoder)
 		assert.Equal(t, "matroska", p.demuxer)
@@ -2346,7 +2360,7 @@ func TestToolArgs_Render(t *testing.T) { //NOSONAR go:S100 -- underscore separat
 
 	t.Run("alpha, unknown duration, no font", func(t *testing.T) {
 		sticker := mediaProbe{Format: "matroska,webm", Codec: "vp9", Width: 512, Height: 512, HasAlpha: true}
-		plan, err := planSheet(sticker, sheetSpec{Frames: 6, MaxEdge: stickerSheetEdge})
+		plan, err := planSheetFor(sticker, sheetSpec{Frames: 6, MaxEdge: stickerSheetEdge}, true)
 		require.NoError(t, err)
 		got := renderArgs(in, plan, "", 40)
 		i := slices.Index(got, "-i")
@@ -2360,6 +2374,64 @@ func TestToolArgs_Render(t *testing.T) { //NOSONAR go:S100 -- underscore separat
 			"tile=3x2", got[slices.Index(got, "-vf")+1])
 		assertNoForbiddenArgs(t, got)
 	})
+
+	// HC2-18a: where the runs have no memory cap, the same sticker takes the
+	// native decoder: nothing is forced, libvpx is not whitelisted, and the
+	// filter has no alpha step.
+	t.Run("alpha, no memory cap", func(t *testing.T) {
+		sticker := mediaProbe{Format: "matroska,webm", Codec: "vp9", Width: 512, Height: 512, HasAlpha: true}
+		plan, err := planSheetFor(sticker, sheetSpec{Frames: 6, MaxEdge: stickerSheetEdge}, false)
+		require.NoError(t, err)
+		got := renderArgs(in, plan, "", 40)
+		i := slices.Index(got, "-i")
+		assert.Equal(t, []string{"-threads", "2", "-ss", "0.000000", "-t", "11.000000"}, got[i-6:i], "no decoder forced")
+		assert.NotContains(t, got[:i], "-c:v")
+		assert.Equal(t, "h264,hevc,vp8,vp9,libdav1d,gif", got[slices.Index(got, "-codec_whitelist")+1], "no libvpx")
+		assert.Equal(t, "trim=end_frame=1,loop=loop=5:size=1,setpts=0,trim=end_frame=6,"+
+			"scale=170:170,"+
+			`drawtext=text='%{pts\:hms}':fontsize=14:fontcolor=white:box=1:boxcolor=black@0.6:boxborderw=3:x=3:y=3,`+
+			"tile=3x2", got[slices.Index(got, "-vf")+1], "no alpha step")
+		assertNoForbiddenArgs(t, got)
+	})
+}
+
+// HC2-18a (batch C3's ruling 4): a sticker's alpha decodes through libvpx,
+// which -max_pixels does not bound, only where the tools run under a memory
+// cap (toolMemoryCapped, Linux); elsewhere it takes the native decoder,
+// without its alpha. The decoder is chosen by that value, passed in, so
+// both are tested on any host; planSheet passes this build's.
+func TestAlphaDecoder_OnlyWhereTheToolsHaveAMemoryCap(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	vp9 := mediaProbe{Format: "matroska,webm", Codec: "vp9", Duration: 3, Width: 512, Height: 512, HasAlpha: true}
+	vp8 := vp9
+	vp8.Codec = "vp8"
+	opaque := vp9
+	opaque.HasAlpha = false
+	for _, c := range []struct {
+		name   string
+		probe  mediaProbe
+		capped bool
+		want   string
+	}{
+		{"vp9 alpha, capped", vp9, true, "libvpx-vp9"},
+		{"vp8 alpha, capped", vp8, true, "libvpx"},
+		{"vp9 alpha, not capped", vp9, false, ""},
+		{"vp8 alpha, not capped", vp8, false, ""},
+		{"no alpha, capped", opaque, true, ""},
+		{"no alpha, not capped", opaque, false, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			assert.Equal(t, c.want, alphaDecoder(c.probe, c.capped))
+			p, err := planSheetFor(c.probe, sheetSpec{Start: 0, End: 3, Frames: stickerSheetFrames, MaxEdge: stickerSheetEdge}, c.capped)
+			require.NoError(t, err)
+			assert.Equal(t, c.want, p.decoder)
+			assert.Equal(t, c.want != "", strings.Contains(sheetFilter(p, ""), alphaOnGray), "the alpha step goes with the decoder")
+		})
+	}
+	p, err := planSheet(vp9, sheetSpec{Start: 0, End: 3, Frames: stickerSheetFrames, MaxEdge: stickerSheetEdge})
+	require.NoError(t, err)
+	assert.Equal(t, map[bool]string{true: "libvpx-vp9", false: ""}[toolMemoryCapped], p.decoder,
+		"this build's: libvpx on Linux, the native decoder elsewhere")
+	assert.Equal(t, runtime.GOOS == "linux", toolMemoryCapped)
 }
 
 func TestCPUTimeLimit(t *testing.T) {

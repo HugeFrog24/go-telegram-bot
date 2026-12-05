@@ -2,13 +2,14 @@ package main
 
 // Video Task 6, S: a video sticker, with the bot's video feature on, has
 // its sheet prepared before its turn, as a video's is (handleVideoSticker,
-// recordWatched): six frames, at most 512 px, its alpha kept, recorded on
-// its row with its label, "Video sticker (<dur>, 6 frames; no lookups)"
-// (the bot offers lookups of videos, Task 7, and a sticker has none), or a
-// note on its message when the bot cannot watch it; no video of it is
-// kept. Then it is answered as every sticker is (runStickerTurn): its
-// emoji text, the emoji-only rule and its fallbacks. With video off,
-// nothing changes (the golden, video_off_test.go).
+// recordWatched): six frames, at most 512 px, its alpha kept on Linux
+// (alphaDecoder), recorded on its row with its label, "Video sticker
+// (<dur>, 6 frames; no lookups)" (the bot offers lookups of videos, Task
+// 7, and a sticker has none), or a note on its message when the bot cannot
+// watch it; no video of it is kept. Then it is answered as every sticker
+// is (runStickerTurn): its emoji text, the emoji-only rule and its
+// fallbacks. With video off, nothing changes (the golden,
+// video_off_test.go).
 
 import (
 	"bytes"
