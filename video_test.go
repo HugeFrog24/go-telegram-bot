@@ -441,9 +441,36 @@ func stickerPlaceWaiters() int {
 
 // takeSharedPlace takes one of the sender chats' shared places in the video
 // line as a sender chat's post's job does (videoLine.take): at once when one
-// is free, else waiting for it on ctx until deadline fires (nil: never).
+// is free, else waiting for it on ctx until deadline fires (nil: never). No
+// job waits behind it: it gives way to none.
 func takeSharedPlace(ctx context.Context, deadline <-chan time.Time) (free func(), err error) {
-	return videoPlaces.take(ctx, videoPerson{id: -1, senderChat: true}, deadline)
+	return takeSharedPlaceAhead(ctx, deadline, nil)
+}
+
+// takeSharedPlaceAhead is takeSharedPlace for a post that is told by behind
+// that a job waits behind its own for its conversation's video job (batch
+// C1 round 2, R2-1): once behind is closed, or carries a value, it stops
+// waiting and gives way. nil: no one tells it.
+func takeSharedPlaceAhead(ctx context.Context, deadline <-chan time.Time, behind <-chan struct{}) (free func(), err error) {
+	return takeSharedPlaceAsking(ctx, deadline, func() <-chan struct{} { return behind })
+}
+
+// takeSharedPlaceAsking is takeSharedPlaceAhead for a post whose asking who
+// waits behind it is ask, called as the line calls it: once it found every
+// shared place taken, and not before.
+func takeSharedPlaceAsking(ctx context.Context, deadline <-chan time.Time, ask func() <-chan struct{}) (free func(), err error) {
+	return videoPlaces.take(ctx, videoPerson{id: -1, senderChat: true}, deadline, ask)
+}
+
+// toldOfWaiters reports whether the job that holds conversation k's video
+// job in b asked to be told of a job that comes to wait behind it, and none
+// has come since (videoJobQueue.behind): a post asks once it would wait for
+// the shared place.
+func toldOfWaiters(b *Bot, k convKey) bool {
+	b.videoJobsMu.Lock()
+	defer b.videoJobsMu.Unlock()
+	q := b.videoJobs[k]
+	return q != nil && q.behind != nil
 }
 
 // lockVideoLine takes the video line's lock for the test, and

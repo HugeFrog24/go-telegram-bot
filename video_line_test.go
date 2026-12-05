@@ -17,11 +17,17 @@ package main
 // the place), instead of being busy at once. A person's own place stays a
 // try-take. A waiter that leaves hands on a place that reached it as it
 // left. The place is the process's, one for every bot.
+//
+// Batch C1 round 2, R2-1 (blind C1 #1): a post waits for the place only
+// while no other job waits behind it for its conversation's video job; when
+// one does, it gives way and is busy at once (video_give_way_test.go has
+// the rest of that rule's tests).
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -390,23 +396,51 @@ func (c *endingContext) Err() error {
 	return nil
 }
 
+// leavingWaiter is what ends the wait of a post that waits for the shared
+// place, each by a send that the waiter alone takes: its update's context,
+// its deadline, and what tells it that a job waits behind its own.
+type leavingWaiter struct {
+	ctx      *endingContext
+	deadline chan time.Time
+	behind   chan struct{}
+}
+
+// taken sends v on ch, and reports whether the one waiting on ch took it
+// within 5 s.
+func taken[T any](ch chan<- T, v T) bool {
+	select {
+	case ch <- v:
+		return true
+	case <-time.After(5 * time.Second):
+		return false
+	}
+}
+
+// gaveWayWords is what the log says of a post that gave way at the shared
+// place of its line to a job waiting behind it, before how long it had
+// waited.
+const gaveWayWords = "it gave way to its conversation's next job after waiting "
+
 // HC2-14: a waiter that leaves just as the place reaches it hands it on.
 // The shared place is held, and two posts wait for it. The first waiter's
-// wait ends (its deadline fires; its context ends), and before it has left
-// the queue the holder's free gives it the place: the test holds the line's
-// lock from before the waiter's wait ends until after the free's part under
-// it, so the waiter finds the place its own as it leaves. It keeps none: it
-// returns its wait's error, and the place goes to the waiter behind it. So
-// no place is lost, none is held by a job that is not there, and no free is
-// refused.
+// wait ends (its deadline fires; its context ends; or, batch C1 round 2, a
+// job comes to wait behind it in its conversation, and it gives way), and
+// before it has left the queue the holder's free gives it the place: the
+// test holds the line's lock from before the waiter's wait ends until after
+// the free's part under it, so the waiter finds the place its own as it
+// leaves. It keeps none: it returns its wait's error, and the place goes to
+// the waiter behind it. So no place is lost, none is held by a job that is
+// not there, and no free is refused.
 func TestVideoPlace_AWaiterThatLeavesAsThePlaceReachesItHandsItOn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	for _, c := range []struct {
 		name string
-		end  func(ctx *endingContext, deadline chan time.Time) // ends the waiter's wait: it returns once the waiter took it
+		end  func(w leavingWaiter) bool // ends the waiter's wait: it returns once the waiter took it, false if it never did
 		want error
+		says string // its error's words
 	}{
-		{"its deadline fires", func(_ *endingContext, deadline chan time.Time) { deadline <- time.Now() }, errVideoBusy},
-		{"its context ends", func(ctx *endingContext, _ chan time.Time) { ctx.ended.Store(true); ctx.done <- struct{}{} }, context.Canceled},
+		{"its deadline fires", func(w leavingWaiter) bool { return taken(w.deadline, time.Now()) }, errVideoBusy, sharedPlaceWords},
+		{"its context ends", func(w leavingWaiter) bool { w.ctx.ended.Store(true); return taken(w.ctx.done, struct{}{}) }, context.Canceled, "context canceled"},
+		{"a job comes to wait behind it", func(w leavingWaiter) bool { return taken(w.behind, struct{}{}) }, errVideoBusy, gaveWayWords},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			freshVideoPlaces(t)
@@ -414,11 +448,10 @@ func TestVideoPlace_AWaiterThatLeavesAsThePlaceReachesItHandsItOn(t *testing.T) 
 			bg := context.Background()
 			_, err := takeSharedPlace(bg, nil) // the holder: its free is run below, by hand
 			require.NoError(t, err)
-			ctx := &endingContext{Context: bg, done: make(chan struct{})}
-			deadline := make(chan time.Time)
+			w := leavingWaiter{ctx: &endingContext{Context: bg, done: make(chan struct{})}, deadline: make(chan time.Time), behind: make(chan struct{})}
 			leaver := make(chan error, 1)
 			go func() {
-				free, err := takeSharedPlace(ctx, deadline)
+				free, err := takeSharedPlaceAhead(w.ctx, w.deadline, w.behind)
 				if free != nil {
 					free() // it left with a place: handed back, and told below by its nil error
 				}
@@ -433,12 +466,15 @@ func TestVideoPlace_AWaiterThatLeavesAsThePlaceReachesItHandsItOn(t *testing.T) 
 			require.Eventually(t, func() bool { return sharedPlaceWaiters() == 2 }, 5*time.Second, time.Millisecond, "the second waits behind it")
 
 			lockVideoLine()
-			c.end(ctx, deadline)              // the waiter's wait is over: it waits for the line's lock, to leave the queue
+			left := c.end(w)                  // the waiter's wait is over: it waits for the line's lock, to leave the queue
 			held := handOnSharedPlaceLocked() // the holder's free reaches it first
 			unlockVideoLine()
+			require.True(t, left, "the waiter's wait ended")
 			require.True(t, held)
 
-			assert.ErrorIs(t, await(t, leaver, "the waiter that left"), c.want, "it returns its wait's error")
+			err = await(t, leaver, "the waiter that left")
+			assert.ErrorIs(t, err, c.want, "it returns its wait's error")
+			assert.ErrorContains(t, err, c.says, "in the words of why it left")
 			free := await(t, behind, "the waiter behind it")
 			require.NotNil(t, free, "the place went on to the waiter behind it")
 			assert.Equal(t, 1, heldSenderChatPlaces(), "held once")
@@ -500,69 +536,167 @@ func TestVideoPlace_APersonsVideoGoesAheadOfSenderChatsWaitingAtThePlace(t *test
 	requireJobsFree(t, b)
 }
 
-// HC2-14, what a waiting post holds: its conversation's video job, and so
-// only one post of a conversation stands at the shared place at a time. On
-// a "2-CPU" sizing (one video job), the slot wait's deadline 3 s: while an
-// anonymous admin's video in one group renders, holding the shared place, a
-// channel's post in a second group waits for the place. A member's own
-// video sent there meanwhile, and then a member's video sticker, wait behind
-// it in their conversation: neither takes a place in its line, and nothing
-// of them is fetched. Their own deadlines have not begun: once the post's
-// ran out (busy), the member's video takes its place and waits for the
-// slot, and gets it more than a slot wait after it was sent; it is watched,
-// and the sticker after it.
-func TestVideoPlace_APostWaitingForTheSharedPlaceHoldsItsConversation(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	const wait = 3 * time.Second
-	hostSizedFor(t, 2)
-	require.Equal(t, 1, cap(videoJobSlots), "2 CPUs: one video job")
-	shortSlotWait(t, wait)
-	b, _, _, files := videoTurnBot(t)
-	_ = captureInfo(t)
-	tools := standInVideoTools(t)
-	renders := holdRenders(t, tools, files, 260, 261, 262)
+// HC2-14 and batch C1 round 2 (R2-1; blind C1 #1), what a waiting post
+// holds: its conversation's video job, and that only while no other job
+// waits behind it for it. On a "4-CPU" sizing (two video jobs), the slot
+// wait's deadline its default (five minutes): while a group's post
+// elsewhere is watched (its render held), holding the shared place of its
+// line, a channel's post in a second group waits for that place, and has
+// asked to be told of a job behind it. Then a job of a member's own comes
+// in that second group: a video, a video sticker, an album with a video.
+// The post gives way at once: busy, long before any deadline, nothing of it
+// fetched, out of the line's queue, charged its message all the same, its
+// log line saying that it gave way and after how long. The member's job
+// takes the conversation over and is watched. The holder elsewhere is not
+// disturbed: it holds the place throughout, and is watched in the end. So
+// it goes in both lines, whichever line the job behind is of: the
+// conversation's job is one for both. Before round 2 the member's job
+// waited behind the post for as long as the post waited, 5 minutes at most.
+func TestVideoPlace_APostWaitingForTheSharedPlaceGivesWayToItsConversationsNextJob(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	m := &models.User{ID: 9886, Username: "m"}
 	groupA := models.Chat{ID: -1009886, Type: models.ChatTypeSupergroup}
 	groupB := models.Chat{ID: -1009887, Type: models.ChatTypeSupergroup}
 	channel := &models.Chat{ID: -1009888, Type: models.ChatTypeChannel, Title: "c"}
-	for _, name := range []string{"v260", "v261", "v262", "s263"} {
-		files.put(name, standInClip)
+	videos := waitedLine{"video", sharedPlaceWaiters, heldSenderChatPlaces, placeBusy, oneSheetNoNote,
+		func() *models.Update { return anonymousVideoIn(groupA, 260) },
+		func() *models.Update { return channelVideoIn(groupB, 0, channel, 261) }}
+	stickers := waitedLine{"video sticker", stickerPlaceWaiters, heldStickerSharedPlaces, stickerBusy, stickerSheetNoNote,
+		func() *models.Update { return asAnonymousAdmin(stickerIn(groupA, 0, anonymousAdmin, 260)) },
+		func() *models.Update { return asChannel(stickerIn(groupB, 0, channelBot, 261), channel) }}
+	for _, c := range []struct {
+		name    string
+		line    waitedLine
+		behind  func() []*models.Update // the member's job that comes behind the post: one message, or an album's items
+		watched func(t *testing.T, row Message)
+	}{
+		{"a video behind a video post", videos, func() []*models.Update { return []*models.Update{videoIn(groupB, m, 262)} }, oneSheetNoNote},
+		{"a video sticker behind a video post", videos, func() []*models.Update { return []*models.Update{stickerIn(groupB, 0, m, 262)} }, stickerSheetNoNote},
+		{"a video behind a video sticker post", stickers, func() []*models.Update { return []*models.Update{videoIn(groupB, m, 262)} }, oneSheetNoNote},
+		{"an album with a video behind a video post", videos, func() []*models.Update {
+			return []*models.Update{albumIn(groupB, m, 262, videoMedia(262, "and this?", models.Video{Duration: 5})), albumIn(groupB, m, 263, photoMedia(263, ""))}
+		}, albumSheetsNoNote},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			hostSizedFor(t, 4)
+			require.Equal(t, 2, cap(videoJobSlots), "4 CPUs: two video jobs")
+			b, _, _, files, tools := albumBot(t, 263)
+			b.config.MessagePerHour, b.config.MessagePerDay = 10, 10
+			logged := captureInfoLocked(t)
+			hold, entered, release := blockOnce(t)
+			tools.inRender = hold
+			for _, name := range []string{"v260", "v261", "v262", "s260", "s261", "s262"} {
+				files.put(name, standInClip)
+			}
+			ctx := context.Background()
+
+			holder := sendIn(ctx, b, c.line.holder())
+			await(t, entered, "the holder's render, elsewhere")
+			post := sendIn(ctx, b, c.line.post())
+			require.Eventually(t, func() bool { return c.line.waiters() == 1 }, 10*time.Second, time.Millisecond, "the channel's post waits for the shared place")
+			require.True(t, toldOfWaiters(b, chatKey(groupB.ID)), "and has asked to be told of a job behind it")
+			require.False(t, toldOfWaiters(b, chatKey(groupA.ID)), "the holder, which found the place free, has not")
+			time.Sleep(200 * time.Millisecond) // its conversation quiet, it goes on waiting
+			require.Equal(t, 1, c.line.waiters(), "with no job behind it, it waits")
+
+			sent := time.Now()
+			var behind []<-chan struct{}
+			for _, u := range c.behind() {
+				behind = append(behind, sendIn(ctx, b, u))
+				time.Sleep(20 * time.Millisecond) // an album's items in their order
+			}
+			await(t, post, "the channel's post's update: it gave way")
+			gaveWay := time.Since(sent)
+			assert.Less(t, gaveWay, 5*time.Second+albumFlushWindow, "at once, long before its deadline (%v)", videoSlotWait)
+			row := rowOf(t, b, chatKey(groupB.ID), 261)
+			assert.Equal(t, []MediaNote{{TelegramMessageID: 261, Note: c.line.busy}}, row.MediaNotes, "the post is busy")
+			assert.Nil(t, row.ImageFileIDs)
+			assert.Zero(t, files.gotten("v261")+files.gotten("s261"), "nothing of it fetched")
+			assert.Zero(t, c.line.waiters(), "it left the line's queue")
+			assert.Equal(t, 1, c.line.held(), "the holder elsewhere still holds the place")
+			assert.InDelta(t, 9, tokensLeft(b, channel.ID), 0.01, "it is charged its message: no token back")
+			assert.Regexp(t, gaveWayLine(row, c.line.what), logged.String(), "its log line says that it gave way, and after how long")
+			waited := waitedBeforeGivingWay(logged.String(), row, c.line.what)
+			assert.GreaterOrEqual(t, waited, 200*time.Millisecond, "how long it had waited for the place: at least the time the test left it there")
+			assert.Less(t, waited, 200*time.Millisecond+gaveWay+5*time.Second, "and no more than it was there")
+
+			for _, done := range behind {
+				await(t, done, "the member's update")
+			}
+			waitAlbumsDone(t, b)
+			c.watched(t, albumRowOf(t, b, chatKey(groupB.ID), 262))
+			assert.Equal(t, 1, c.line.held(), "the member's job is watched while the holder elsewhere still holds the place")
+			release()
+			await(t, holder, "the holder's update")
+			waitAllIdle(t, b)
+			c.line.watched(t, rowOf(t, b, chatKey(groupA.ID), 260))
+			requireJobsFree(t, b)
+		})
 	}
+}
 
-	first := sendIn(context.Background(), b, anonymousVideoIn(groupA, 260))
-	require.Equal(t, 260, await(t, renders.began, "the anonymous admin's video's render"))
-	post := sendIn(context.Background(), b, channelVideoIn(groupB, 0, channel, 261))
-	require.Eventually(t, func() bool { return sharedPlaceWaiters() == 1 }, 10*time.Second, time.Millisecond, "the channel's post waits for the shared place")
-	sent := time.Now()
-	video := sendIn(context.Background(), b, videoIn(groupB, m, 262))
-	requireQueued(t, b, chatKey(groupB.ID), 1)
-	sticker := sendIn(context.Background(), b, stickerIn(groupB, 0, m, 263))
-	requireQueued(t, b, chatKey(groupB.ID), 2)
-	time.Sleep(300 * time.Millisecond) // behind the post, they stay where they are
-	assert.Equal(t, 2, queuedVideoJobs(b, chatKey(groupB.ID)), "the member's video and sticker wait for their conversation's job")
-	assert.False(t, placeHeldBy(m.ID), "the member's video has no place in the video line yet")
-	assert.Zero(t, heldStickerPlaces(), "nor the sticker one in the stickers'")
-	assert.Equal(t, 1, sharedPlaceWaiters(), "one post of the conversation stands at the shared place")
-	assert.Zero(t, files.gotten("v261")+files.gotten("v262")+files.gotten("s263"), "nothing of the three is fetched")
+// gaveWayLine matches the log line of row's post that gave way at the
+// shared place of the line named what ("video", "video sticker"), whatever
+// time it had waited.
+func gaveWayLine(row Message, what string) string {
+	return gaveWayLog(fmt.Sprintf("video message %d in chat %v", row.ID, row.conv()), what)
+}
 
-	await(t, post, "the channel's post's update: busy at its deadline")
-	assert.Equal(t, []MediaNote{{TelegramMessageID: 261, Note: placeBusy}}, rowOf(t, b, chatKey(groupB.ID), 261).MediaNotes, "the post is busy")
-	require.Eventually(t, func() bool { return placeHeldBy(m.ID) }, 10*time.Second, time.Millisecond, "the member's video takes its place now, and waits for the slot")
-	time.Sleep(500 * time.Millisecond)
-	require.Greater(t, time.Since(sent), wait, "by now it was sent more than a slot wait ago")
-	renders.next(t) // the first ends: the slot to the member's video
-	require.Equal(t, 262, await(t, renders.began, "the member's video's render"), "its own deadline began when the post's wait ended")
-	renders.rest()
+// gaveWayLog is gaveWayLine for the log line of whose job it was: a video
+// message, or an album's video item. Its one group is the time waited.
+func gaveWayLog(whose, what string) string {
+	return regexp.QuoteMeta(whose+" not watched: "+gaveWayWords) + `([0-9.]+(?:ms|s)) for the place every group's and channel's ` + what + ` shares\n`
+}
 
-	for _, done := range []<-chan struct{}{first, video, sticker} {
-		await(t, done, "an update")
+// waitedBeforeGivingWay is how long the log says row's post had waited at
+// the shared place of the line named what when it gave way; -1 when the log
+// has no such line.
+func waitedBeforeGivingWay(logged string, row Message, what string) time.Duration {
+	m := regexp.MustCompile(gaveWayLine(row, what)).FindStringSubmatch(logged)
+	if m == nil {
+		return -1
 	}
-	waitAllIdle(t, b)
-	watchedNotBusy(t, b, chatKey(groupA.ID), 260)
-	watchedNotBusy(t, b, chatKey(groupB.ID), 262)
-	row := rowOf(t, b, chatKey(groupB.ID), 263)
-	assert.Equal(t, []string{stickerWatched}, row.ImageLabels, "the sticker is watched")
-	assert.Nil(t, row.MediaNotes)
-	requireJobsFree(t, b)
+	d, err := time.ParseDuration(m[1])
+	if err != nil {
+		return -1
+	}
+	return d
+}
+
+// waitedLine is one of the two lines whose shared place a post waits for in
+// a test: its name in the log, how many posts wait for its shared place and
+// how many hold one, a busy post's note, what a watched one's row holds,
+// and two posts of its kind: one that takes the place (an anonymous
+// admin's, message 260 in a first group) and one that then waits for it (a
+// channel's, message 261 in a second group).
+type waitedLine struct {
+	what          string
+	waiters, held func() int
+	busy          string
+	watched       func(t *testing.T, row Message)
+	holder, post  func() *models.Update
+}
+
+// oneSheetNoNote asserts that row's video was watched: one sheet, no note.
+func oneSheetNoNote(t *testing.T, row Message) {
+	t.Helper()
+	assert.Len(t, row.ImageLabels, 1, "message %d is watched", row.TelegramMessageID)
+	assert.Nil(t, row.MediaNotes, "message %d is not busy", row.TelegramMessageID)
+}
+
+// stickerSheetNoNote asserts that row's video sticker was watched.
+func stickerSheetNoNote(t *testing.T, row Message) {
+	t.Helper()
+	assert.Equal(t, []string{stickerWatched}, row.ImageLabels, "sticker %d is watched", row.TelegramMessageID)
+	assert.Nil(t, row.MediaNotes, "sticker %d is not busy", row.TelegramMessageID)
+}
+
+// albumSheetsNoNote asserts that row's album of a video and a photo has its
+// video watched: its sheet's label, and no busy one.
+func albumSheetsNoNote(t *testing.T, row Message) {
+	t.Helper()
+	require.Len(t, row.ImageLabels, 2, "the album's two items")
+	assert.Contains(t, row.ImageLabels[0], "Video v", "its video is watched")
+	assert.NotContains(t, strings.Join(row.ImageLabels, " "), "not watched", "none is busy")
 }
 
 // HC2-14, an album: its items take the shared place one at a time, each
@@ -681,84 +815,219 @@ func TestVideoPlace_IsFreedBeforeItsSlot(t *testing.T) { //NOSONAR go:S100 -- un
 	}
 }
 
-// HC2-14, the stress (run with -race): many posts at once from many sender
-// chats and many people, in many conversations, on a "4-CPU" sizing (two
-// video jobs), with a slot wait short enough that some run out and some
-// updates ending while they wait or work. Throughout, the sender chats'
-// shared place is held by one job at most, and no sender chat's post is
-// refused for a place taken: it waits. At the end every post got a job, was
-// busy, or ended with its update; no place, slot or conversation is held,
-// and no post waits; no free was refused; and the place can be taken again
-// at once, so none was lost.
+// stressPost is one post of the stress: whose it is, its conversation, and
+// when its update ends after it came (never, when negative; before its job
+// begins, when 0).
+type stressPost struct {
+	person videoPerson
+	conv   convKey
+	ends   time.Duration
+}
+
+// stressNever is the ends of a stress post whose update does not end.
+const stressNever = time.Duration(-1)
+
+// stressFollowed is how many conversations of the stress have a sender
+// chat's post that waits for the shared place with no job behind it, and
+// then a person's video that comes behind it once it waits.
+const stressFollowed = 12
+
+// stressPosts are the stress's posts that come at once, 224 of them:
+//   - 60 sender chats' posts, each in a quiet conversation of its own, so
+//     each waits for the shared place with no job behind it: more of them
+//     than the place can serve within one deadline. Every sixth one's update
+//     ends 10 to 40 ms after it came, while most of them still wait;
+//   - 160 posts in 8 busy conversations, 20 in each, 13 of them sender
+//     chats' and 7 people's: a sender chat's post that finds the place taken
+//     there has jobs behind it already, and gives way. Every seventh one's
+//     update ends up to 12 ms after it came;
+//   - 4 people's, each in a conversation of their own, whose update ended
+//     before their job began.
+//
+// Ten sender chats and twelve people post the first two kinds between them.
+// The test adds stressFollowed pairs to them, which do not come at once: a
+// sender chat's post, and a person's video behind it once it waits.
+func stressPosts() []stressPost {
+	var posts []stressPost
+	for i := range 60 {
+		p := stressPost{videoPerson{id: int64(-1009920 - i%10), senderChat: true}, chatKey(int64(-1011000 - i)), stressNever}
+		if i%6 == 5 {
+			p.ends = time.Duration(i%4+1) * 10 * time.Millisecond
+		}
+		posts = append(posts, p)
+	}
+	for i := range 160 {
+		p := stressPost{videoPerson{id: int64(9920 + i%12)}, chatKey(int64(-1009960 - i%8)), stressNever}
+		if (i/8)%3 != 0 {
+			p.person = videoPerson{id: int64(-1009920 - i%10), senderChat: true}
+		}
+		if i%7 == 0 {
+			p.ends = time.Duration(i%5) * 3 * time.Millisecond
+		}
+		posts = append(posts, p)
+	}
+	for i := range 4 {
+		posts = append(posts, stressPost{videoPerson{id: int64(9990 + i)}, chatKey(int64(-1012000 - i)), 0})
+	}
+	return posts
+}
+
+// HC2-14, the stress (run with -race), as batch C1 round 2 left it (R2-1,
+// R2-4): many posts at once from many sender chats and many people, in many
+// conversations (stressPosts), on a "4-CPU" sizing (two video jobs), the
+// slot wait's deadline 300 ms, a sender chat's job at work for 10 ms and a
+// person's for 1 ms. The shared place is held as they come (by the test, as
+// another chat's video being watched would hold it). In stressFollowed more
+// conversations a sender chat's post waits for the place with no job behind
+// it, and a person's video comes behind it only once it has asked to be told
+// of one: that post gives way to a job that came while it waited, where a
+// busy conversation's post mostly finds jobs waiting behind it already. Once
+// those posts are done the place is freed and goes from post to post. A run
+// reaches every way a post leaves the place, and counts them in its log
+// line: some posts are watched; some give way to a job behind them, in the
+// busy conversations and in the followed ones; some are busy at their
+// deadline at the place (the quiet conversations' posts stand deeper there
+// than one deadline serves); and some updates end while their post waits
+// there. A job busy at a slot's deadline and a person's video busy by its
+// own place are counted too, and are none as a rule: the jobs here are 1 to
+// 10 ms long. Throughout, the sender chats' shared place is held by one job
+// at most, and no sender chat's post is refused for a place taken. At the
+// end every post got a job, was busy, or ended with its update; no place,
+// slot or conversation is held, and no post waits; no free was refused; and
+// the place can be taken again at once, so none was lost. What it cannot
+// count from outside is how many leavers were handed the place as they
+// left: the three cases of
+// TestVideoPlace_AWaiterThatLeavesAsThePlaceReachesItHandsItOn hold that.
 func TestVideoPlace_ManyPostsAtOnceNeverHoldTheSharedPlaceTwiceNorLoseIt(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	const posts = 240
 	hostSizedFor(t, 4)
 	require.Equal(t, 2, cap(videoJobSlots), "4 CPUs: two video jobs")
-	shortSlotWait(t, 100*time.Millisecond)
+	shortSlotWait(t, 300*time.Millisecond)
 	freshVideoPlaces(t)
 	b, _ := historyTestBot(t, nil)
 	_ = captureInfo(t)
 	logged := captureErrorsLocked(t)
-	var holders, twice, got, busy, taken, refused, ended atomic.Int32
+	posts := stressPosts()
+	total := len(posts) + 2*stressFollowed
+	var holders, twice, got, gotShared, gave, gaveLater, ranOut, slotOut, taken, refused, ended, left, finished, followedDone atomic.Int32
+	hold, err := takeSharedPlace(context.Background(), nil)
+	require.NoError(t, err)
+	holders.Add(1) // the test's own hold counts as a holder
+	// post is one post's job from its coming to its end, counted. quiet: a
+	// quiet conversation's post; later: what counts it when it gave way.
+	post := func(row uint, p stressPost, quiet bool, later *atomic.Int32) {
+		defer finished.Add(1)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		switch {
+		case p.ends == 0:
+			cancel()
+		case p.ends > 0:
+			go func() {
+				time.Sleep(p.ends)
+				cancel()
+			}()
+		}
+		j, err := b.takeVideoJob(ctx, p.conv, row, p.person)
+		counted := err == nil && p.person.senderChat && p.ends < 0 // a job whose update's end may free its place early is not counted
+		switch {
+		case err == nil:
+			got.Add(1)
+			work := time.Millisecond
+			if p.person.senderChat {
+				gotShared.Add(1)
+				work = 10 * time.Millisecond
+			}
+			if counted && holders.Add(1) > 1 {
+				twice.Add(1)
+			}
+			time.Sleep(work)
+			if counted {
+				holders.Add(-1)
+			}
+		case errors.Is(err, errVideoBusy) && strings.Contains(err.Error(), gaveWayWords):
+			gave.Add(1)
+			if later != nil {
+				later.Add(1)
+			}
+		case errors.Is(err, errVideoBusy) && strings.Contains(err.Error(), sharedPlaceWords):
+			ranOut.Add(1)
+		case errors.Is(err, errVideoBusy):
+			slotOut.Add(1)
+		case errors.Is(err, errVideoPlaceTaken):
+			taken.Add(1)
+			if p.person.senderChat {
+				refused.Add(1)
+			}
+		default:
+			ended.Add(1)
+			if quiet {
+				left.Add(1) // it waited for the shared place, or for a slot
+			}
+		}
+		j.end() // a job, a held conversation, or none
+	}
 	var wg sync.WaitGroup
-	for i := range posts {
+	for i, p := range posts {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			person := videoPerson{id: int64(9920 + i%12)} // one of 12 people
-			if i%2 == 0 {
-				person = videoPerson{id: int64(-1009920 - i%10), senderChat: true} // one of 10 sender chats
-			}
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			ends := i%5 == 0 // its update ends while it waits, or while it works
-			if ends {
-				go func() {
-					time.Sleep(time.Duration(i%7) * 5 * time.Millisecond)
-					cancel()
-				}()
-			}
-			j, err := b.takeVideoJob(ctx, chatKey(int64(-1009960-i%16)), uint(i+1), person) // one of 16 conversations
-			counted := err == nil && person.senderChat && !ends                             // a job whose update's end may free its place early is not counted
-			switch {
-			case err == nil:
-				got.Add(1)
-				if counted && holders.Add(1) > 1 {
-					twice.Add(1)
-				}
-				time.Sleep(time.Millisecond) // its work
-				if counted {
-					holders.Add(-1)
-				}
-			case errors.Is(err, errVideoBusy):
-				busy.Add(1)
-			case errors.Is(err, errVideoPlaceTaken):
-				taken.Add(1)
-				if person.senderChat {
-					refused.Add(1)
-				}
-			default:
-				ended.Add(1)
-			}
-			j.end() // a job, a held conversation, or none
+			post(uint(i+1), p, i < 60, nil)
 		}()
 	}
+	for i := range stressFollowed {
+		conv := chatKey(int64(-1013000 - i))
+		waited := make(chan struct{}) // closed once the conversation's first post is done
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			defer followedDone.Add(1)
+			defer close(waited)
+			post(uint(1000+i), stressPost{videoPerson{id: int64(-1009920 - i%10), senderChat: true}, conv, stressNever}, false, &gaveLater)
+		}()
+		go func() {
+			defer wg.Done()
+			asked := func() bool { // the first post waits for the place and asked to be told of a job behind it; or is done
+				select {
+				case <-waited:
+					return true
+				default:
+					return toldOfWaiters(b, conv)
+				}
+			}
+			for !asked() {
+				time.Sleep(time.Millisecond)
+			}
+			post(uint(2000+i), stressPost{videoPerson{id: int64(9940 + i)}, conv, stressNever}, false, nil)
+		}()
+	}
+	assert.Eventually(t, func() bool { return followedDone.Load() == stressFollowed || int(finished.Load()) == total }, 10*time.Second, time.Millisecond,
+		"the followed conversations' first posts are done: each gave way, or ran out of time first")
+	holders.Add(-1)
+	hold()
 	awaitGroup(t, &wg, "every post")
 
+	t.Logf("%d posts: %d watched (%d of them sender chats'), %d gave way to a job behind them (%d of them to one that came once they waited), "+
+		"%d busy at the shared place's deadline, %d busy at a slot's deadline, %d busy by their own place, "+
+		"%d ended with their update (%d of them quiet conversations' posts that waited for the shared place or a slot)",
+		total, got.Load(), gotShared.Load(), gave.Load(), gaveLater.Load(), ranOut.Load(), slotOut.Load(), taken.Load(), ended.Load(), left.Load())
 	assert.Zero(t, twice.Load(), "the shared place was never held by two jobs at once")
-	assert.Zero(t, refused.Load(), "no sender chat's post was refused for a place taken: each waited")
-	assert.EqualValues(t, posts, got.Load()+busy.Load()+taken.Load()+ended.Load(), "every post got a job, was busy, or ended")
+	assert.Zero(t, refused.Load(), "no sender chat's post was refused for a place taken")
+	assert.EqualValues(t, total, got.Load()+gave.Load()+ranOut.Load()+slotOut.Load()+taken.Load()+ended.Load(), "every post got a job, was busy, or ended")
 	assert.NotZero(t, got.Load(), "some were watched")
+	assert.Greater(t, gave.Load(), gaveLater.Load(), "some of the busy conversations' posts gave way to a job behind them")
+	assert.NotZero(t, gaveLater.Load(), "some waiting posts gave way to a job that came behind them once they waited")
+	assert.NotZero(t, ranOut.Load(), "some posts' deadlines ran out at the shared place")
+	assert.NotZero(t, left.Load(), "some updates ended while their post waited")
+	assert.GreaterOrEqual(t, ended.Load(), int32(4), "those whose update ended before their job began among them")
 	requireJobsFree(t, b)
 	assert.Empty(t, logged.String(), "no free was refused")
 	free, err := takeSharedPlace(context.Background(), time.After(2*time.Second))
 	require.NoError(t, err, "the shared place is there to take: none was lost")
 	free()
-	for id := int64(9920); id < 9932; id++ {
+	for id := int64(9920); id < 9952; id++ {
 		j, err := b.takeVideoSlot(context.Background(), chatKey(id), 1, false, videoPerson{id: id})
 		require.NoError(t, err, "person %d's place is there to take", id)
 		j.end()
 	}
 	requireJobsFree(t, b)
-	t.Logf("%d watched, %d busy at a deadline, %d busy by their own place, %d ended with their update", got.Load(), busy.Load(), taken.Load(), ended.Load())
 }
