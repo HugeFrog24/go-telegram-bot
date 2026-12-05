@@ -21,6 +21,15 @@ import (
 // every bot of the process: one each, as each holds its conversation's video
 // job through its wait (uploadLimited). A photo's upload
 // (uploadPhotoFromItem) never waits for it, on any bot, video on or off.
+//
+// The residual: the tokens are one pool for every bot and every API key of
+// the process, as ruled. A bot whose Files API is slow (429s, and the
+// retries the client makes within an upload's photoUploadTimeout) can hold
+// all 4, for up to 2 minutes each; the other bots' sheets and album
+// pictures wait meanwhile, and may fail so (errSheetUploadWait: "could not
+// be processed", or an album failing whole). A pool per bot or per key, or
+// a hold shorter than the wait, is batch D's, with HC2-25's per-bot
+// fairness (batch C3's scoped F6, blind F1).
 const maxSheetUploads = 4
 
 // sheetUploadTokens are the process's sheet upload tokens (maxSheetUploads).
