@@ -945,17 +945,19 @@ func TestVideoPlace_ASenderChatsPostIsBusyOnceItsWaitForTheSharedPlaceRanOut(t *
 	requireJobsFree(t, b)
 }
 
-// S, an album, as HC2-14 left it, the slot wait's deadline 400 ms: while an
-// anonymous admin's video in one group renders, holding the sender chats'
+// S, an album, as HC2-14 left it, the slot wait's deadline 4 s (long enough
+// that the time tells one deadline from two: batch C1 round 2, R2-4): while
+// an anonymous admin's video in one group renders, holding the sender chats'
 // shared place, a channel's album in another group (a photo and two
 // videos): its first video item waits for the shared place and is busy once
 // its deadline ran out there, its not-watched picture labelled busy, nothing
 // fetched or probed; and its later item is busy at once (av.busy), so the
-// album waits out one deadline, not one for each item. The charges, as a
-// person's: the album's admission paid for its photo; the first video item
-// took its message, as it asked for a place; the later one nothing.
+// album waits out one deadline, not one for each item: it is done well
+// within two of them. The charges, as a person's: the album's admission paid
+// for its photo; the first video item took its message, as it asked for a
+// place; the later one nothing.
 func TestVideoPlace_ASenderChatsAlbumItemIsBusyOnceItsWaitForTheSharedPlaceRanOut(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	const wait = 400 * time.Millisecond
+	const wait = 4 * time.Second
 	shortSlotWait(t, wait)
 	b, stub, _, files, tools := albumBot(t, 140)
 	logged := captureInfo(t)
@@ -989,7 +991,7 @@ func TestVideoPlace_ASenderChatsAlbumItemIsBusyOnceItsWaitForTheSharedPlaceRanOu
 	assert.EqualValues(t, 1, tools.probes.Load(), "nothing probed but the anonymous admin's video")
 	assert.True(t, uploadedWith(stub, placeholderJPEG()), "the busy items' pictures")
 	assert.GreaterOrEqual(t, waited, wait, "the first item waited out its deadline (%v)", waited)
-	assert.Less(t, waited, 2*wait+5*time.Second, "one deadline for the album, not one for each item (%v)", waited)
+	assert.Less(t, waited, wait+wait*3/4, "one deadline for the album, not one for each item, which would take %v (%v)", 2*wait, waited)
 	assert.InDelta(t, 8, tokensLeft(b, channel.ID), 0.01, "the admission, and the item that asked for its place; not the one after it")
 	assert.Zero(t, sharedPlaceWaiters(), "no item waits any more")
 

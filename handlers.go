@@ -668,8 +668,10 @@ func (b *Bot) uploadPhotoItems(ctx context.Context, items []*models.Message, row
 		// Each video item is one message to its sender's limits (decision 1,
 		// round 2): the album's own admission, as its first item arrived,
 		// paid for its photos, or, with none, for its first video item. Once
-		// an item's wait for a slot ran out, the rest are busy at once
-		// (round 3, A).
+		// an item is busy, the rest are busy at once (round 3, A): its wait
+		// for a slot ran out; its sender's own place in the video line was
+		// taken; or, a sender chat's, its wait for the line's shared place
+		// ran out, or it gave way there to a job behind its album.
 		av := &albumVideoItems{paid: !slices.ContainsFunc(items, func(m *models.Message) bool { return len(m.Photo) > 0 })}
 		g.Go(func() (err error) {
 			defer func() {

@@ -1008,8 +1008,13 @@ var (
 	stickerTooLarge  = "over the " + videoSizeMB(maxStickerDownloadBytes) + " MB limit"
 	videoUndecodable = "could not be decoded"
 	videoFailed      = "could not be processed"
-	// videoBusy: a video whose job waited videoSlotWait for a slot is not
-	// watched (decision 2, round 2).
+	// videoBusy: a video that got no slot is not watched. Its job waited
+	// videoSlotWait for one (decision 2, round 2); or its sender's own
+	// place in the line was taken (errVideoPlaceTaken); or it is a sender
+	// chat's post that waited for the line's shared place till that
+	// deadline ran out there (HC2-14), or that gave way there to its
+	// conversation's next job (batch C1 round 2, R2-1). An album's video
+	// items after one of those have it too (albumVideoItems.busy).
 	videoBusy = "the bot was busy"
 	// videoRateLimited: an album's video item over its sender's rate limit
 	// (decision 1, round 2), which the album's own admission did not pay
