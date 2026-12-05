@@ -54,7 +54,9 @@ import (
 
 // maxVideoDownloadBytes is the largest video the bot downloads: getFile's
 // limit (telegramDownloadLimit). A video Telegram says is larger is never
-// asked for, and one whose download runs past it is refused.
+// asked for (a smaller quality of it within the limit, when Telegram offers
+// one, is asked for in its place: smallerQuality), and one whose download
+// runs past it is refused.
 const maxVideoDownloadBytes = telegramDownloadLimit
 
 // maxVideoJobs is how many video jobs hold a download at once in the
@@ -920,7 +922,9 @@ const videoDownloadName = "media"
 
 // watchable is a Telegram message's media the bot can watch
 // (watchableMedia): its kind, which picks the probe's formats (Ruling 8),
-// its file, and the size and duration Telegram gives (0 when unknown).
+// its file, and the size and duration Telegram gives (0 when unknown); for
+// a video watched from a smaller quality, that quality's file and size
+// (Original).
 type watchable struct {
 	Kind     string // "video", "animation", "video_note", "document" or "sticker"
 	FileID   string
@@ -933,18 +937,30 @@ type watchable struct {
 	// (videoPlaces), or for a video sticker the stickers' (stickerPlaces).
 	// Set by watched.
 	SenderChat bool
+	// Original is the video's own size when FileID and FileSize are a
+	// smaller quality's of it, which the bot watches in its place
+	// (smallerQuality, HC2-22); 0 otherwise. Only its log line reads it:
+	// everything else goes by the quality's file and size.
+	Original int64
 }
 
 // watchableMedia is msg's media the bot can watch: a video, an animation (a
 // GIF, sent as one), a round video (video_note), a video file (a document
 // whose MIME type is video/* or image/gif), or a video sticker. An
 // animation's message carries the same file as a document too (Telegram,
-// for backward compatibility), so it is an animation. Nothing else is.
+// for backward compatibility), so it is an animation. Nothing else is. A
+// video Telegram says is over the download limit is its smaller quality
+// within it, when Telegram offers one (smallerQuality, HC2-22): its file
+// and size, the video's own duration.
 func watchableMedia(msg *models.Message) (watchable, bool) {
 	switch {
 	case msg.Video != nil:
 		v := msg.Video
-		return watchable{Kind: "video", FileID: v.FileID, FileSize: v.FileSize, Duration: v.Duration}, true
+		w := watchable{Kind: "video", FileID: v.FileID, FileSize: v.FileSize, Duration: v.Duration}
+		if q, ok := smallerQuality(v); ok {
+			w.FileID, w.FileSize, w.Original = q.FileID, q.FileSize, v.FileSize
+		}
+		return w, true
 	case msg.Animation != nil:
 		a := msg.Animation
 		return watchable{Kind: "animation", FileID: a.FileID, FileSize: a.FileSize, Duration: a.Duration}, true
@@ -959,6 +975,32 @@ func watchableMedia(msg *models.Message) (watchable, bool) {
 		return watchable{Kind: "document", FileID: d.FileID, FileSize: d.FileSize}, true
 	}
 	return watchable{}, false
+}
+
+// smallerQuality is the quality of video v the bot watches in v's place
+// (HC2-22): only when Telegram says v itself is over the download limit
+// (maxVideoDownloadBytes), the largest of v's qualities (Video.qualities,
+// Bot API 9.4) whose size Telegram gives and is within that limit. A quality
+// with no size given is skipped. With none, false: v is watched as it is,
+// and so, over the limit, never asked for (notAskedFor). A video within the
+// limit, or whose size Telegram does not give, is its own file, whatever
+// qualities it carries. One quality at most is ever tried: one that cannot
+// be downloaded or decoded is noted as any video is.
+func smallerQuality(v *models.Video) (models.VideoQuality, bool) {
+	if v.FileSize <= maxVideoDownloadBytes {
+		return models.VideoQuality{}, false
+	}
+	var best models.VideoQuality
+	found := false
+	for _, q := range v.Qualities {
+		if q.FileSize <= 0 || q.FileSize > maxVideoDownloadBytes {
+			continue // no size given, or over the limit too
+		}
+		if !found || q.FileSize > best.FileSize {
+			best, found = q, true
+		}
+	}
+	return best, found
 }
 
 // videoMIME reports whether a document's MIME type (as the sender's client
@@ -1435,7 +1477,8 @@ type videoPrep struct {
 // is still wanted: false when its message was deleted or cleared, or its
 // update ended, on the way (no note then, nor anything kept). In order:
 //
-//  1. A video Telegram says is over the download limit, or longer than
+//  1. A video Telegram says is over the download limit (with no smaller
+//     quality of it within the limit: smallerQuality), or longer than
 //     max_duration_seconds, is not asked for: a note, and no job.
 //  2. It waits for its conversation's earlier video job, then for a job
 //     slot (takeVideoJob). One that waited videoSlotWait for the slot is
@@ -1498,7 +1541,8 @@ func (b *Bot) prepareVideo(ctx context.Context, row Message, w watchable, to rep
 
 // notAskedFor is the note on video w of message row, and true, when it is
 // never asked for: Telegram says it is over the download limit (a video
-// sticker's own, maxStickerDownloadBytes, for one), or longer than
+// sticker's own, maxStickerDownloadBytes, for one; for a video watched from
+// a smaller quality, that quality's size: smallerQuality), or longer than
 // max_duration_seconds. Neither its job nor its download is begun.
 func (b *Bot) notAskedFor(row Message, w watchable) (videoPrep, bool) {
 	limit := b.video.MaxDurationSeconds
@@ -1572,6 +1616,10 @@ func (b *Bot) watchVideo(ctx context.Context, job *videoJob, row Message, item i
 	}
 	if err := b.videoStopped(row, item, "before its download"); err != nil {
 		return videoPrep{stopped: err}, false
+	}
+	if w.Original > 0 { // its sizes alone, as Telegram gives them
+		InfoLogger.Printf("[%s] video message %d in chat %v is watched from a smaller quality of it, of %d bytes: the video itself, of %d bytes, is over the download limit",
+			b.config.ID, row.ID, row.conv(), w.FileSize, w.Original)
 	}
 	switch err := job.makeDir(); {
 	case ctx.Err() != nil:
