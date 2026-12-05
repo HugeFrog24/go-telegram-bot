@@ -1199,9 +1199,11 @@ func (b *Bot) servedOrDirect(ctx context.Context, msg *models.Message) (business
 //   - already answered, or shown: only the record is corrected.
 //
 // An edit of the caption of an item of an album whose record is not written
-// yet is kept for that write, which applies it when the album keeps that
-// item's caption and logs it not applied otherwise (keepAlbumEdit, HC2-19):
-// it is not lost, whichever of the album's items was handled first.
+// yet is kept for that write (keepAlbumEdit, HC2-19), which applies it when
+// it makes that item the row's own message, and logs it not applied when
+// the row as written lists the item otherwise: the row holds what it would
+// had the edit come just after the write, whichever of the album's items was
+// handled first.
 //
 // An edit never puts back what a deletion of its message took (R1, D4). A
 // deletion can land after the edit's first look at the tombstones, while

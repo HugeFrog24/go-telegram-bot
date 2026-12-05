@@ -79,9 +79,10 @@ type pendingAlbum struct {
 // whose record is not written yet is kept here (keepAlbumEdit), each
 // item's newest by Telegram's date of the edit (an older one handled after
 // it is not kept), and the record write (recordAlbum) takes the edit of the
-// item whose caption the album keeps as the album's caption, and logs every
-// other as not applied: the row then holds what it would hold had each
-// edit come just after the record write. Once the record write ended,
+// item it makes the row's own message as the album's caption, and logs
+// every other of an item the row as written lists as not applied: the row
+// then holds what it would hold had each edit come just after the record
+// write. Once the record write ended,
 // written or not (recorded), an edit goes to the row, as every edit does.
 // mu is held by the record write throughout, so no edit falls between its
 // look at them and its write; it is taken under no other lock.
@@ -89,6 +90,19 @@ type albumEdits struct {
 	mu       sync.Mutex
 	recorded bool
 	captions map[int]albumEdit
+}
+
+// keptCaptions is the text of each edit kept, by item, a copy for the
+// record write (mediaRecord.captions); nil for none. Its caller holds mu.
+func (e *albumEdits) keptCaptions() map[int]string {
+	if len(e.captions) == 0 {
+		return nil
+	}
+	texts := make(map[int]string, len(e.captions))
+	for id, c := range e.captions {
+		texts[id] = c.text
+	}
+	return texts
 }
 
 // albumEdit is an edit of an album item's caption: its text, and the date

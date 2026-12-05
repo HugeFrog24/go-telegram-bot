@@ -1062,18 +1062,19 @@ func (b *Bot) photoRowLive(row Message) bool {
 // message as it reads them, so a caption edited during the preparation
 // survives (SPA9). edits are the caption edits the album kept until its
 // record write (albumEdits, HC2-19; nil: none), which that write reads
-// (recordAlbum); edited, that text is the newest of them, own's.
+// (recordAlbum); captions, the text of each as that write read them, by
+// item, a copy taken under their lock (nil: none).
 type mediaRecord struct {
-	images []string
-	items  []int
-	labels []string
-	notes  []MediaNote
-	text   string // the album write's alone
-	own    int    // the album write's alone
-	album  bool
-	expire *time.Time
-	edits  *albumEdits // the album write's alone
-	edited bool        // the album write's alone
+	images   []string
+	items    []int
+	labels   []string
+	notes    []MediaNote
+	text     string // the album write's alone
+	own      int    // the album write's alone
+	album    bool
+	expire   *time.Time
+	edits    *albumEdits    // the album write's alone
+	captions map[int]string // the album write's alone
 }
 
 // errNoteWouldNotCount is a record write that refused a media note that
@@ -1124,19 +1125,23 @@ func (b *Bot) recordMedia(row Message, rec mediaRecord) (Message, bool, error) {
 // written: false, with nothing written, when it lists none of rec's items.
 //
 // The caption edits the album kept until now (rec.edits, HC2-19) are read
-// and the write made under their lock, and the album then keeps none
-// (recorded): an edit handled meanwhile waits, and then goes to the row as
-// every edit does. The edit of rec.own, the item whose caption the album
-// keeps, is its caption; one of any other item it holds is not applied,
-// and is logged so, as for a recorded album (withAlbumEdits).
+// (rec.captions, a copy) and the write made under their lock, and the album
+// then keeps none (recorded): an edit handled meanwhile waits, and then goes
+// to the row as every edit does. The row then holds what it would hold had
+// each kept edit come just after the write, when an edit goes to the row's
+// own message alone (editRow): the kept edit of the item the write makes
+// the row's own message, whichever that is (albumOnto), is its caption;
+// each other kept edit of an item the row as written lists is not applied,
+// and is logged so, once, by what was written (logKeptEditsNotApplied); one
+// of an item the write did not keep (a deletion took it) is neither.
 func (b *Bot) recordAlbum(row Message, rec mediaRecord) (Message, bool, error) {
 	if edits := rec.edits; edits != nil {
 		edits.mu.Lock()
 		defer edits.mu.Unlock()
 		defer func() { edits.recorded = true }()
-		rec = b.withAlbumEdits(row, rec)
+		rec.captions = edits.keptCaptions()
 	}
-	return b.writeRecord(row, func(cur Message) (Message, bool, error) {
+	written, ok, err := b.writeRecord(row, func(cur Message) (Message, bool, error) {
 		if len(cur.ImageFileIDs) > 0 || len(cur.ImageLabels) > 0 {
 			ErrorLogger.Printf("[%s] album row %d holds uploads before its record is written, a writer's bug: it is not written", b.config.ID, cur.ID)
 			return Message{}, false, errRowHoldsMedia
@@ -1144,27 +1149,25 @@ func (b *Bot) recordAlbum(row Message, rec mediaRecord) (Message, bool, error) {
 		written := albumOnto(cur, rec)
 		return written, len(written.ImageFileIDs) > 0, nil
 	}, "ImageFileIDs", "TelegramMessageIDs", "ImageLabels", "Text", "TelegramMessageID", "UploadsExpireAt")
+	if ok {
+		b.logKeptEditsNotApplied(written, rec.captions)
+	}
+	return written, ok, err
 }
 
-// withAlbumEdits is album record rec of row with the caption edits its album
-// kept (rec.edits, HC2-19), whose lock its caller holds: the edit of
-// rec.own is its caption (rec.edited); the edit of any other item it holds
-// is not applied, as an edit of an item of a recorded album other than its
-// row's own message is not, and is logged so, by the row's id and the
-// message's alone (logCaptionEditNotApplied's words).
-func (b *Bot) withAlbumEdits(row Message, rec mediaRecord) mediaRecord {
-	for _, id := range rec.items {
-		e, ok := rec.edits.captions[id]
-		switch {
-		case !ok:
-		case id == rec.own:
-			rec.text, rec.edited = e.text, true
-		default:
+// logKeptEditsNotApplied logs each caption edit an album kept (captions,
+// HC2-19) of an item of its row as written other than that row's own
+// message: it is not applied, as an edit of such an item of a recorded
+// album is not, by the row's id and the message's alone
+// (logCaptionEditNotApplied's words). Once, by the write that was made: a
+// contended write's tries before it log nothing.
+func (b *Bot) logKeptEditsNotApplied(written Message, captions map[int]string) {
+	for _, id := range written.TelegramMessageIDs {
+		if _, kept := captions[id]; kept && id != written.TelegramMessageID {
 			InfoLogger.Printf("[%s] edit to the caption of message %d in chat %v not applied: it is an item of album row %d other than the row's own message",
-				b.config.ID, id, row.conv(), row.ID)
+				b.config.ID, id, written.conv(), written.ID)
 		}
 	}
-	return rec
 }
 
 // albumOnto is album record rec as it is written onto cur, the album's row
@@ -1173,10 +1176,12 @@ func (b *Bot) withAlbumEdits(row Message, rec mediaRecord) mediaRecord {
 // and that list; its own
 // message rec's (the captioned item, or its first kept), with rec's caption
 // unless cur already holds that message's (an edit made during the
-// preparation, SPA9) and rec's is not an edit its album kept (rec.edited,
-// the newest: HC2-19); when a deletion took rec's own message meanwhile, the
+// preparation, SPA9); when a deletion took rec's own message meanwhile, the
 // row's own message and caption as cur holds them if it still lists that
-// message, else its first item kept, with no caption. Its own message is
+// message, else its first item kept, with no caption. Whichever message it
+// is written on, the edit its album kept of that message (rec.captions, the
+// newest: HC2-19) is its caption, as such an edit just after the write
+// would be. Its own message is
 // always one of its list (scoped Task 4 r2 #2, blind Task 3 r3 #1). An
 // item whose own recordAlbumItem write failed (a database error, logged)
 // is not in cur's list either, so it is left out as a deleted one is: the
@@ -1204,13 +1209,16 @@ func albumOnto(cur Message, rec mediaRecord) Message {
 	}
 	switch {
 	case slices.Contains(kept, rec.own):
-		if cur.TelegramMessageID != rec.own || rec.edited {
+		if cur.TelegramMessageID != rec.own {
 			written.Text = rec.text
 		}
 		written.TelegramMessageID = rec.own
 	case slices.Contains(kept, cur.TelegramMessageID):
 	default:
 		written.TelegramMessageID, written.Text = kept[0], ""
+	}
+	if text, ok := rec.captions[written.TelegramMessageID]; ok {
+		written.Text = text // the edit kept of the message it is written on
 	}
 	written.UploadsExpireAt = rec.expire
 	return written
