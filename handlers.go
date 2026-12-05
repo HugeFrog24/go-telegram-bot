@@ -1272,7 +1272,11 @@ func (b *Bot) handleEditedMessage(ctx context.Context, edited *models.Message) {
 	}
 	if msgID == 0 {
 		if b.keepAlbumEdit(k, edited.ID, from.id, text, edited.EditDate) {
-			return // its album's record write applies it, or logs it not applied (HC2-19)
+			// Its album's record write takes it (HC2-19, R2-1): applied when the
+			// row is written on its item, logged not applied when the row lists
+			// the item otherwise, and dropped when the row lists it not (a
+			// deletion took it, or nothing was written).
+			return
 		}
 		if !b.editRow(k, edited.ID, from.id, text, true) && edited.Text == "" {
 			b.logCaptionEditNotApplied(k, edited.ID, from.id)
