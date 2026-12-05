@@ -1272,12 +1272,17 @@ func runToolWithin(ctx context.Context, name, dir, font string, memory uint64, a
 // Docker image's) needs 160 MiB for a sticker's probe and render (139 and
 // 159 at most); Ubuntu 24.04's ffmpeg 6.1.1 (glibc 2.39) needs 352 MiB
 // with one arena (its probe 269 MiB, nearly all its libraries; its render
-// 321), and 448 with glibc's default arenas (a render up to 569). 512 MiB
-// is 1.6 times that render's need and 1.9 times that probe's, about 190
-// MiB to spare for a glibc ffmpeg that maps more libraries. The residual:
-// a glibc build whose ffmpeg needs more than 512 MiB with one arena fails
-// every video sticker, "could not be processed", with a log line "its
-// probe failed: ffprobe: ..." or "its sheet failed: ffmpeg: ..." for each.
+// 321), and 448 with glibc's default arenas (a render up to 570 on 2 CPUs
+// and 569 on 8). 512 MiB is 1.6 times that render's need and 1.9 times
+// that probe's, about 190 MiB to spare for a glibc ffmpeg that maps more
+// libraries. The residual: a glibc build whose ffmpeg needs more than 512
+// MiB with one arena fails every video sticker, "could not be processed",
+// with a log line "its probe failed: the tool failed: ffprobe: ..." or
+// "its sheet failed: the tool failed: ffmpeg: ..." for each: the tool's
+// failure (errToolFailed), never the sandbox's refusal (errSandboxRefused),
+// as the helper sets the cap last, just before its execve (underLastLimits),
+// and what the cap refuses after that is the tool's (the dynamic loader's
+// exit 127 for a library it cannot map, a signal, or ffmpeg's own status).
 // A crafted sticker under the cap is bounded by it: its render held at
 // most 349 MiB resident (454 of address space) on that Alpine, and 252
 // (505) on that Ubuntu, against 654 on Alpine under the earlier 768 MiB;
