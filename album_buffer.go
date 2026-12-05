@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/go-telegram/bot/models"
@@ -61,6 +62,59 @@ type pendingAlbum struct {
 	// those a deletion took before they arrived included: a clear goes by
 	// the newest of them no deletion took (albumsSentAfter).
 	sent []int
+	// edits are its items' caption edits handled before its record write
+	// (HC2-19): nil for an album that stores none (a refused one), shared
+	// by every copy of it (settled).
+	edits *albumEdits
+}
+
+// albumEdits is what an album in flight keeps of its items' caption edits
+// until its record write (HC2-19). Telegram sends an album's items as
+// updates of their own, which the bot handles at once, so an item's caption
+// can be edited before the album's row names the item the album's caption
+// is on: that is its record write's to say (keptUploads: the last item, by
+// id, that came with a caption, else its first kept), and the row names an
+// item as its own message before it only when the first item handled came
+// with a caption (storeAlbumArrival). So an edit of an item of an album
+// whose record is not written yet is kept here (keepAlbumEdit), each
+// item's newest by Telegram's date of the edit (an older one handled after
+// it is not kept), and the record write (recordAlbum) takes the edit of the
+// item whose caption the album keeps as the album's caption, and logs every
+// other as not applied: the row then holds what it would hold had each
+// edit come just after the record write. Once the record write ended,
+// written or not (recorded), an edit goes to the row, as every edit does.
+// mu is held by the record write throughout, so no edit falls between its
+// look at them and its write; it is taken under no other lock.
+type albumEdits struct {
+	mu       sync.Mutex
+	recorded bool
+	captions map[int]albumEdit
+}
+
+// albumEdit is an edit of an album item's caption: its text, and the date
+// Telegram gave the edit (edit_date, Unix seconds; 0 when none was given).
+type albumEdit struct {
+	text string
+	date int
+}
+
+// albumEditsOf is the edits of the album in flight in conversation k
+// (albumsInFlight: buffered, or being answered) that senderID sent, one of
+// whose items is Telegram message telegramID, under albumBuffersMu; nil
+// when there is none.
+func (b *Bot) albumEditsOf(k convKey, telegramID int, senderID int64) *albumEdits {
+	b.albumBuffersMu.Lock()
+	defer b.albumBuffersMu.Unlock()
+	var edits *albumEdits
+	b.albumsInFlight.Range(func(key, _ any) bool {
+		album := key.(*pendingAlbum)
+		if album.edits != nil && album.userID == senderID && album.to.conv() == k && slices.Contains(album.sent, telegramID) {
+			edits = album.edits
+			return false
+		}
+		return true
+	})
+	return edits
 }
 
 func (b *Bot) bufferAlbumItem(
@@ -117,7 +171,7 @@ func (b *Bot) bufferAlbumItem(
 				messageTime:  messageTime,
 			}
 			if allowed {
-				album.storing = make(chan struct{})
+				album.storing, album.edits = make(chan struct{}), &albumEdits{}
 				first = album
 				b.albumsInFlight.Store(album, struct{}{}) // until it is answered or dropped
 				album.release = func() {
@@ -359,7 +413,7 @@ func (b *Bot) flushTaken(ctx context.Context, captured pendingAlbum) {
 	}
 
 	b.handleAlbumMessage(ctx, items, row, captured.to, mediaRequest(ctx, captured.to, captured.userID,
-		captured.username, captured.firstName, captured.lastName, captured.isPremium, captured.languageCode, captured.messageTime))
+		captured.username, captured.firstName, captured.lastName, captured.isPremium, captured.languageCode, captured.messageTime), captured.edits)
 }
 
 // takeAlbum removes the album's buffer and returns it, under albumBuffersMu,

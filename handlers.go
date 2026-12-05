@@ -384,7 +384,7 @@ func (b *Bot) handlePhotoMessage(
 	languageCode string,
 	messageTime int,
 ) {
-	b.handleMediaItems(ctx, items, row, to, mediaRequest(ctx, to, userID, username, firstName, lastName, isPremium, languageCode, messageTime), false)
+	b.handleMediaItems(ctx, items, row, to, mediaRequest(ctx, to, userID, username, firstName, lastName, isPremium, languageCode, messageTime), false, nil)
 }
 
 // handleAlbumMessage answers an album, taken off its buffer (flushTaken),
@@ -392,16 +392,18 @@ func (b *Bot) handlePhotoMessage(
 // aside as its first item arrived (storeAlbumArrival); its items' uploads
 // are recorded on it by the album's record write (recordMediaRow,
 // recordAlbum), routed so by this caller, never by the row's list (scoped
-// Task 5 r1 SM13).
-func (b *Bot) handleAlbumMessage(ctx context.Context, items []*models.Message, row Message, to replyTarget, req turnRequest) {
-	b.handleMediaItems(ctx, items, row, to, req, true)
+// Task 5 r1 SM13), with the caption edits the album kept until then
+// (edits, HC2-19; nil: none kept).
+func (b *Bot) handleAlbumMessage(ctx context.Context, items []*models.Message, row Message, to replyTarget, req turnRequest, edits *albumEdits) {
+	b.handleMediaItems(ctx, items, row, to, req, true, edits)
 }
 
 // handleMediaItems uploads items, a photo's or an album's
 // (uploadPhotoItems), records them on row (recordMediaRow: an album's by
-// the album's write), and answers it (answerMedia); a clear that deleted
-// the row meanwhile refuses it.
-func (b *Bot) handleMediaItems(ctx context.Context, items []*models.Message, row Message, to replyTarget, req turnRequest, album bool) {
+// the album's write, with edits, its caption edits kept until then), and
+// answers it (answerMedia); a clear that deleted the row meanwhile refuses
+// it.
+func (b *Bot) handleMediaItems(ctx context.Context, items []*models.Message, row Message, to replyTarget, req turnRequest, album bool, edits *albumEdits) {
 	if len(items) == 0 || b.connectionDropped(to, "photo") {
 		return
 	}
@@ -450,8 +452,8 @@ func (b *Bot) handleMediaItems(ctx context.Context, items []*models.Message, row
 	if album {
 		// The row stands for every item's message (R2): each picture's, and
 		// as its own Telegram id the one the caption is on, which an edit
-		// names.
-		rec.album, rec.text, rec.own = true, up.caption, up.captionID
+		// names. An edit of it kept until now is its caption (HC2-19).
+		rec.album, rec.text, rec.own, rec.edits = true, up.caption, up.captionID, edits
 	}
 	kept, ok := b.recordMediaRow(ctx, row, rec, to, "photo")
 	if holding {
@@ -1196,6 +1198,11 @@ func (b *Bot) servedOrDirect(ctx context.Context, msg *models.Message) (business
 //   - being read by a turn that has shown nothing yet: that turn restarts;
 //   - already answered, or shown: only the record is corrected.
 //
+// An edit of the caption of an item of an album whose record is not written
+// yet is kept for that write, which applies it when the album keeps that
+// item's caption and logs it not applied otherwise (keepAlbumEdit, HC2-19):
+// it is not lost, whichever of the album's items was handled first.
+//
 // An edit never puts back what a deletion of its message took (R1, D4). A
 // deletion can land after the edit's first look at the tombstones, while
 // the edit is applied: memory refuses the edit of a message deleted by then,
@@ -1257,6 +1264,9 @@ func (b *Bot) handleEditedMessage(ctx context.Context, edited *models.Message) {
 		return
 	}
 	if msgID == 0 {
+		if b.keepAlbumEdit(k, edited.ID, from.id, text, edited.EditDate) {
+			return // its album's record write applies it, or logs it not applied (HC2-19)
+		}
 		if !b.editRow(k, edited.ID, from.id, text, true) && edited.Text == "" {
 			b.logCaptionEditNotApplied(k, edited.ID, from.id)
 		}
@@ -1328,6 +1338,42 @@ func (b *Bot) editRow(k convKey, telegramID int, senderID int64, text string, ap
 		b.reapplyDeletions(k, telegramID, row())
 	}
 	return result.RowsAffected > 0
+}
+
+// keepAlbumEdit keeps text, an edit of the caption of Telegram message
+// telegramID that senderID sent in conversation k, dated date (Telegram's
+// edit_date), when that message is an item of an album in flight there
+// whose record is not written yet, for the album's record write (albumEdits,
+// HC2-19), and reports whether it kept it: the edit then needs nothing
+// more. An edit Telegram dated before one of the same item kept already is
+// not kept, and is logged so. A kept edit is also written to the album's
+// row, as before, when the row names the message as its own (its first
+// item handled came with that caption: storeAlbumArrival), so a row whose
+// record is never written holds it, as it did; under the album's lock, so
+// the row is never left with an edit older than the one kept. An album whose
+// record write ended keeps nothing: the edit goes to the row (editRow).
+func (b *Bot) keepAlbumEdit(k convKey, telegramID int, senderID int64, text string, date int) bool {
+	edits := b.albumEditsOf(k, telegramID, senderID)
+	if edits == nil {
+		return false
+	}
+	edits.mu.Lock()
+	defer edits.mu.Unlock()
+	if edits.recorded {
+		return false
+	}
+	if was, ok := edits.captions[telegramID]; ok && date < was.date {
+		InfoLogger.Printf("[%s] edit to the caption of message %d in chat %v not kept: a later edit of it is kept for its album's record",
+			b.config.ID, telegramID, k)
+		return true
+	}
+	if edits.captions == nil {
+		edits.captions = map[int]albumEdit{}
+	}
+	edits.captions[telegramID] = albumEdit{text: text, date: date}
+	b.editRow(k, telegramID, senderID, text, true) // the row's own message's alone, as before
+	InfoLogger.Printf("[%s] edit to the caption of message %d in chat %v kept for its album's record", b.config.ID, telegramID, k)
+	return true
 }
 
 // logCaptionEditNotApplied logs, by the row's id and the message's alone,

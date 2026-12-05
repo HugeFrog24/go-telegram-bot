@@ -262,7 +262,7 @@ func TestAlbum_AnAlbumWhoseItemsAreAllDeletedDuringTheirDownloadGoes(t *testing.
 		close(held.release)
 	}()
 
-	b.handleAlbumMessage(context.Background(), items, row, shopTarget, mediaRequest(context.Background(), shopTarget, customer.ID, customer.Username, "", "", false, "", 0))
+	b.handleAlbumMessage(context.Background(), items, row, shopTarget, mediaRequest(context.Background(), shopTarget, customer.ID, customer.Username, "", "", false, "", 0), nil)
 	waitAllIdle(t, b)
 
 	assert.Zero(t, stub.uploadCount())
@@ -326,7 +326,7 @@ func TestAlbum_ASiblingOfAClearSeenBeforeItsDownloadIsDeletedWithIt(t *testing.T
 			row, err := b.storeMediaArrival(items[0], shopTarget, 55, []int{55, 56})
 			require.NoError(t, err)
 
-			b.handleAlbumMessage(context.Background(), items, row, shopTarget, mediaRequest(context.Background(), shopTarget, customer.ID, customer.Username, "", "", false, "", 0))
+			b.handleAlbumMessage(context.Background(), items, row, shopTarget, mediaRequest(context.Background(), shopTarget, customer.ID, customer.Username, "", "", false, "", 0), nil)
 			waitAllIdle(t, b)
 
 			stored, live := rowExists(t, b, row.ID)
