@@ -13,9 +13,14 @@ import (
 // (sheetOf), and an album video's picture when the video is not watched
 // (notWatchedPicture). One more waits for one of them to end
 // (uploadLimited). It is above the most sheets the job slots turn out at
-// once (maxVideoJobsCap and maxStickerJobs), so a sheet waits only while
-// the Files API is slow to take them. A photo's upload (uploadPhotoFromItem)
-// never waits for it, on any bot, video on or off.
+// once (maxVideoJobsCap and maxStickerJobs), so a sheet waits while the
+// Files API is slow to take them, and also behind album videos' not-watched
+// pictures, which take tokens holding no job slot and no place in the video
+// line (prepareAlbumVideo: the item's job, if it had one, ended first). The
+// waiters are bounded by the conversations with a video job in flight, on
+// every bot of the process: one each, as each holds its conversation's video
+// job through its wait (uploadLimited). A photo's upload
+// (uploadPhotoFromItem) never waits for it, on any bot, video on or off.
 const maxSheetUploads = 4
 
 // sheetUploadTokens are the process's sheet upload tokens (maxSheetUploads).
@@ -46,7 +51,12 @@ var errSheetUploadWait = errors.New("no upload of a video's picture ended in tim
 // It bounds the uploads in flight, not memory: the token is asked for once
 // the render returned (sheetOf, after workDone), so a waiting sheet holds
 // no job slot, but it holds its JPEG, and its conversation's video job, as
-// an upload does; how many wait is not bounded here.
+// an upload does. How many wait is not bounded here, only by the
+// conversations with a video job in flight: one waiter each, as each holds
+// that job through its wait (a single video's or sticker's, takeJob, until
+// its record write ends; an album's, handleMediaItems, whose video items go
+// one at a time); and each waiter's JPEG is at most toolOutputLimit (a
+// sheet's, the render's output bound; a preview frame's is far less).
 func (b *Bot) uploadLimited(ctx context.Context, row Message, itemID int, data []byte, live func() error) (string, error) {
 	ready := func() error {
 		if err := live(); err != nil {
