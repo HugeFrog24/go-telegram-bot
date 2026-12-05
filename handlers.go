@@ -1198,6 +1198,11 @@ func (b *Bot) servedOrDirect(ctx context.Context, msg *models.Message) (business
 //   - being read by a turn that has shown nothing yet: that turn restarts;
 //   - already answered, or shown: only the record is corrected.
 //
+// An edit that leaves its message with no text and no caption, one that
+// removes a caption altogether, is not applied anywhere (blind C2 review,
+// finding 1; routed to batch I): the stored caption stays, in memory and on
+// the row, and the model still reads it.
+//
 // An edit of the caption of an item of an album whose record is not written
 // yet is kept for that write (keepAlbumEdit, HC2-19), which applies it when
 // it makes that item the row's own message, and logs it not applied when
