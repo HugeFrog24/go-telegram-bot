@@ -7,9 +7,12 @@ package main
 // to say (recordAlbum), and the row names it sooner only when the first
 // update handled came with that caption (storeAlbumArrival). The album keeps
 // such edits until its record write (keepAlbumEdit), which applies the edit
-// of the item whose caption it keeps and logs any other as not applied: the
-// row then holds what it would hold had each edit come just after the record
-// write, on a bot with video on or off, whichever item was handled first.
+// of the item it makes the row's own message (the item whose caption it
+// keeps, unless a deletion took that item meanwhile:
+// album_edit_fallback_test.go) and logs any other of an item the row lists
+// as not applied: the row then holds what it would hold had each edit come
+// just after the record write, on a bot with video on or off, whichever
+// item was handled first.
 
 import (
 	"context"
