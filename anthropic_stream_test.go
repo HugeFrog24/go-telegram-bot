@@ -173,6 +173,10 @@ type anthropicStub struct {
 	// server error.
 	failFiles map[string]bool
 
+	// failUploads makes every Files API upload fail with a 400 (no retry):
+	// it is not counted as an upload.
+	failUploads bool
+
 	// uploadGate, once set (holdUploads), holds each Files API upload until
 	// it is closed; uploadStarted is told of each as it reaches the stub.
 	uploadGate, uploadStarted chan struct{}
@@ -281,6 +285,11 @@ func serveAnthropicStub(t *testing.T, stub *anthropicStub) *anthropicStub {
 					return
 				}
 			case http.MethodPost:
+				if stub.failUploads {
+					stub.mu.Unlock()
+					http.Error(w, `{"type":"error","error":{"type":"invalid_request_error","message":"refused"}}`, http.StatusBadRequest)
+					return
+				}
 				stub.uploads++
 				body, _ := io.ReadAll(r.Body)
 				stub.uploaded = append(stub.uploaded, body)

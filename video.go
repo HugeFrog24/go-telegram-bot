@@ -1795,14 +1795,15 @@ var stickerSheetTimeout = 15 * time.Second
 // bot builds keeps, its long edge at most size.maxEdge, within
 // size.timeout: a video's sheet_frames, maxImageEdge and sheetTimeout, a
 // sticker's stickerSheetFrames, stickerSheetEdge and stickerSheetTimeout)
-// and uploads it as a photo of item item of row is
-// (uploadItemImage), once its message is checked again after the render:
+// and uploads it as a photo of item item of row is, within the process's
+// limit on such uploads (uploadLimited, HC2-23), once its message is
+// checked again after the render, and again after a wait for the limit:
 // errItemDeleted or errPhotoCleared when it is no longer wanted then. A
 // render past its timeout is a failure (sheetFailed: "could not be
-// processed"). The job's work with the download is done once the render
-// returned, whatever it returned (workDone): the download goes, and the
-// slot frees, before the check and the upload, which needs the JPEG alone
-// (E1).
+// processed"), and so is a wait for the limit that runs out. The job's
+// work with the download is done once the render returned, whatever it
+// returned (workDone): the download goes, and the slot frees, before the
+// check, the wait and the upload, which need the JPEG alone (E1).
 func (b *Bot) sheetOf(ctx context.Context, job *videoJob, row Message, item int, path string, probe mediaProbe, size sheetSize) (string, error) {
 	render, cancel := context.WithTimeout(ctx, size.timeout)
 	jpeg, _, err := videoSheet(render, path, probe, sheetSpec{
@@ -1813,13 +1814,7 @@ func (b *Bot) sheetOf(ctx context.Context, job *videoJob, row Message, item int,
 	if err != nil {
 		return "", err
 	}
-	if err := b.videoStopped(row, item, "before its sheet was sent"); err != nil {
-		return "", err
-	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	return b.uploadItemImage(ctx, row, item, jpeg)
+	return b.uploadLimited(ctx, row, item, jpeg, func() error { return b.videoStopped(row, item, "before its sheet was sent") })
 }
 
 // handleVideoMessage answers video w, a single message's (Task 5), stored
@@ -2056,7 +2051,9 @@ const previewQuality = 85
 // notWatchedPicture uploads the picture of album item item, a video the
 // bot did not watch (decision 1), through the photo path's checks and
 // upload (mediaItemLive before its download and before its upload,
-// uploadItemImage): Telegram's preview frame of it (its thumbnail),
+// uploadItemImage), within the limit a sheet's upload keeps (uploadLimited,
+// HC2-23; its check asked again after a wait for it): Telegram's preview
+// frame of it (its thumbnail),
 // re-encoded (previewFrame), or, with none, or one whose download fails or
 // that is no baseline JPEG of at most previewEdge px a side, the bot's own
 // placeholder, which says nothing: the label says what it is.
@@ -2067,13 +2064,7 @@ func (b *Bot) notWatchedPicture(ctx context.Context, row Message, item *models.M
 		return "", err
 	}
 	data := b.previewFrame(ctx, row, item)
-	if err := b.mediaItemLive(row, item.ID, beforeUpload); err != nil {
-		return "", err
-	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	return b.uploadItemImage(ctx, row, item.ID, data)
+	return b.uploadLimited(ctx, row, item.ID, data, func() error { return b.mediaItemLive(row, item.ID, beforeUpload) })
 }
 
 // previewFrame is album item item's preview frame, its video's thumbnail
