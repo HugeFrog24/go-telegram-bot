@@ -692,6 +692,12 @@ const staleVideoJobAge = 30 * time.Minute
 // a variable so a test can age them.
 var videoJobsNow = time.Now
 
+// openVideoJobsRoot opens a video jobs' directory as an os.Root, once it was
+// checked by os.Lstat (os.OpenRoot): a variable, so a test can open another
+// directory in its place, as a swap between the check and the open would,
+// and show that the check after the open (os.SameFile) refuses it (E2m).
+var openVideoJobsRoot = os.OpenRoot
+
 // sweepStaleVideoJobs removes the directories of b's install's video jobs
 // (videoJobsDir) older than staleVideoJobAge, by when each last changed:
 // those a process left as it stopped, or crashed, mid-job, each with a
@@ -721,7 +727,7 @@ func (b *Bot) sweepStaleVideoJobs() {
 		ErrorLogger.Printf("[%s] video sweep: the video jobs' directory %s: %v; nothing in it is swept", b.config.ID, parent, err)
 		return
 	}
-	dir, err := os.OpenRoot(parent)
+	dir, err := openVideoJobsRoot(parent)
 	if err != nil {
 		ErrorLogger.Printf("[%s] video sweep: the video jobs' directory: %v", b.config.ID, err)
 		return

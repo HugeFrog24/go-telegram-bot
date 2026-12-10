@@ -1160,6 +1160,34 @@ func TestSweepStaleVideoJobs_SweepsNothingInADirectoryNotOfItsOwn(t *testing.T) 
 	assert.Contains(t, logged.String(), "nothing in it is swept")
 }
 
+// HC2-28 (Task 5 r2's F8, E2m): the directory the sweep opens must be the
+// one it checked. Here the open (openVideoJobsRoot) gives another
+// directory, as a swap between the check and the open would: nothing in
+// it is removed though its job's directory is stale, that is logged, and
+// nothing else is swept either, the stale job's directory in the jobs'
+// directory checked among it.
+func TestSweepStaleVideoJobs_SweepsNothingWhenTheDirectoryOpenedIsNotTheOneChecked(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _, _, _ := videoTurnBot(t)
+	logged := captureErrors(t)
+	counted := captureInfo(t)
+	parent, err := videoJobsDir(b.install)
+	require.NoError(t, err)
+	ageVideoJobs(t)
+	checked := jobDirWith(t, filepath.Join(parent, "video-job-checked"))
+	other := t.TempDir()
+	opened := jobDirWith(t, filepath.Join(other, "video-job-opened"))
+	prev := openVideoJobsRoot
+	t.Cleanup(func() { openVideoJobsRoot = prev })
+	openVideoJobsRoot = func(string) (*os.Root, error) { return os.OpenRoot(other) }
+
+	b.sweepStaleVideoJobs()
+
+	assert.FileExists(t, opened, "nothing in the directory opened is removed")
+	assert.FileExists(t, checked, "nor in the one checked")
+	assert.Contains(t, logged.String(), "changed as it was opened; nothing in it is swept")
+	assert.NotContains(t, counted.String(), "removed", "nothing is swept")
+}
+
 // E2: the sweep of stale video jobs' directories runs as the bot starts and
 // with each run of the video sweep after (hourly; here every 10 ms): a
 // directory a crashed process left goes at startup, one left later at the
