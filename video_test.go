@@ -1139,6 +1139,56 @@ func TestSweepStaleVideoJobs_TakesOnlyTheStaleJobDirectories(t *testing.T) { //N
 	assert.Empty(t, logged.String(), "nothing stale left: nothing logged")
 }
 
+// HC2-27 (Task 5 r2's F6, its probe SR7 written again): a job's directory
+// stamped ahead of the clock, as after the clock stepped back, is young
+// only within staleVideoJobAge of it. One stamped 10 days ahead goes, as a
+// stale one does; one 10 minutes ahead stays, as a job may be using it. By
+// the host's own clock, which stamps the directories.
+func TestSweepStaleVideoJobs_TakesOneStampedFarAhead(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _, _, _ := videoTurnBot(t)
+	logged := captureInfo(t)
+	parent, err := videoJobsDir(b.install)
+	require.NoError(t, err)
+	now := time.Now()
+	ahead := filepath.Join(parent, "video-job-days-ahead")
+	aheadDownload := jobDirWith(t, ahead)
+	require.NoError(t, os.Chtimes(ahead, now.Add(10*24*time.Hour), now.Add(10*24*time.Hour)))
+	soon := filepath.Join(parent, "video-job-minutes-ahead")
+	soonDownload := jobDirWith(t, soon)
+	require.NoError(t, os.Chtimes(soon, now.Add(10*time.Minute), now.Add(10*time.Minute)))
+
+	b.sweepStaleVideoJobs()
+
+	assert.True(t, gone(ahead), "10 days ahead: stale, it goes")
+	assert.True(t, gone(aheadDownload))
+	assert.FileExists(t, soonDownload, "10 minutes ahead: young, it stays")
+	assert.Contains(t, logged.String(), "video sweep: 1 stale video job directories removed, 0 could not be")
+}
+
+// HC2-27: videoJobYoung's bounds, by a clock of the test's: a directory is
+// young from staleVideoJobAge before the clock to staleVideoJobAge after
+// it, both included, and stale a nanosecond past either.
+func TestVideoJobYoung_WithinStaleVideoJobAgeEitherSide(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	prev := videoJobsNow
+	videoJobsNow = func() time.Time { return now }
+	t.Cleanup(func() { videoJobsNow = prev })
+	for _, c := range []struct {
+		changed time.Time
+		young   bool
+	}{
+		{now, true},
+		{now.Add(-staleVideoJobAge), true},
+		{now.Add(-staleVideoJobAge - time.Nanosecond), false},
+		{now.Add(staleVideoJobAge), true},
+		{now.Add(staleVideoJobAge + time.Nanosecond), false},
+		{now.Add(10 * time.Minute), true},
+		{now.Add(10 * 24 * time.Hour), false},
+	} {
+		assert.Equal(t, c.young, videoJobYoung(c.changed), "changed %v from the clock", c.changed.Sub(now))
+	}
+}
+
 // E2: a jobs' directory that is no directory of the bot's own (here a link
 // to another directory) is not swept at all: nothing in what it leads to is
 // touched, and that is logged.

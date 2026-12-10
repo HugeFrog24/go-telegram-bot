@@ -684,13 +684,29 @@ func videoJobsReady(install string) error {
 // step bounded by its timeout (the download's, the probe's and the
 // render's; the directory goes once the render returns), so the sweep
 // never takes the directory of a job still running, in this process or in
-// another of the install's that shares the temp directory.
+// another of the install's that shares the temp directory. It is the
+// tolerance the other way too (videoJobYoung): a directory stamped more
+// than this ahead of the clock counts as stale.
 const staleVideoJobAge = 30 * time.Minute
 
 // videoJobsNow is the time the sweep of stale video jobs' directories goes
 // by: the host's clock, which stamps the directories it judges (time.Now),
 // a variable so a test can age them.
 var videoJobsNow = time.Now
+
+// videoJobYoung reports whether a video job's directory that last changed
+// at changed is young, so the sweep leaves it (sweepStaleVideoJobs): it
+// changed at most staleVideoJobAge before the clock (videoJobsNow), or at
+// most that far ahead of it (HC2-27, Task 5 r2's F6). One stamped further
+// ahead, as after the clock stepped back that far, counts as stale and
+// goes, rather than staying until the clock passes its stamp. A live job's
+// directory is then swept only if the clock stepped back more than
+// staleVideoJobAge during the job's own few minutes: that job is not
+// watched ("could not be processed").
+func videoJobYoung(changed time.Time) bool {
+	age := videoJobsNow().Sub(changed)
+	return -staleVideoJobAge <= age && age <= staleVideoJobAge
+}
 
 // openVideoJobsRoot opens a video jobs' directory as an os.Root, once it was
 // checked by os.Lstat (os.OpenRoot): a variable, so a test can open another
@@ -699,15 +715,17 @@ var videoJobsNow = time.Now
 var openVideoJobsRoot = os.OpenRoot
 
 // sweepStaleVideoJobs removes the directories of b's install's video jobs
-// (videoJobsDir) older than staleVideoJobAge, by when each last changed:
-// those a process left as it stopped, or crashed, mid-job, each with a
-// customer's download in it (E2). It runs once as the bot starts, whatever
-// its video (Start), and with each hourly video sweep (sweepVideos). It
-// never reaches outside the jobs' directory (an os.Root of the one it
-// checked), never sweeps one that is no directory of the bot's own
-// (ownVideoJobsDir; no link followed), and takes only entries named as a
-// job's directory is (videoJobDirPrefix), each looked at by Lstat: a link
-// is removed as a link, never followed. It logs counts only, never a name.
+// (videoJobsDir) that are not young by when each last changed
+// (videoJobYoung: older than staleVideoJobAge, or stamped more than that
+// ahead of the clock): those a process left as it stopped, or crashed,
+// mid-job, each with a customer's download in it (E2). It runs once as the
+// bot starts, whatever its video (Start), and with each hourly video sweep
+// (sweepVideos). It never reaches outside the jobs' directory (an os.Root
+// of the one it checked), never sweeps one that is no directory of the
+// bot's own (ownVideoJobsDir; no link followed), and takes only entries
+// named as a job's directory is (videoJobDirPrefix), each looked at by
+// Lstat: a link is removed as a link, never followed. It logs counts only,
+// never a name.
 // A bot of no install, the stand-in for a bot no process runs (orphan),
 // sweeps nothing (blind Task 5 r2 M3): no install's jobs' directory is its
 // own, and the bots its install runs sweep theirs.
@@ -754,7 +772,7 @@ func (b *Bot) sweepStaleVideoJobs() {
 		case err != nil:
 			failed++
 			continue
-		case videoJobsNow().Sub(entry.ModTime()) <= staleVideoJobAge:
+		case videoJobYoung(entry.ModTime()):
 			continue // a job may still use it
 		}
 		if entry.Mode().Type() == fs.ModeDir {
