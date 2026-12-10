@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -1144,12 +1145,12 @@ func TestVideoJob_ARemovalThatFailsIsLoggedAndTriedAgain(t *testing.T) { //NOSON
 	prev := removeVideoJobDir
 	t.Cleanup(func() { removeVideoJobDir = prev })
 	failed := false
-	removeVideoJobDir = func(dir string) error {
+	removeVideoJobDir = func(parent *os.Root, name string) error {
 		if !failed {
 			failed = true
 			return errors.New("simulated: the file is in use")
 		}
-		return prev(dir)
+		return prev(parent, name)
 	}
 
 	job.workDone()

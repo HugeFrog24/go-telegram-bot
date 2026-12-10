@@ -29,3 +29,19 @@ func ownedVideoJobsDir(info fs.FileInfo) error {
 	}
 	return nil
 }
+
+// videoTempRefused says why tmp, the temp directory the video jobs'
+// directories lie in (videoJobsTemp), is refused, or returns nil: one any
+// user may write that is not sticky (HC2-26), where anyone could rename or
+// replace what the bot makes in it. A link is followed, as macOS's /tmp
+// is one (os.Stat). One its group alone may write is not refused.
+func videoTempRefused(tmp string) error {
+	info, err := os.Stat(tmp)
+	if err != nil {
+		return fmt.Errorf("the temp directory: %w", err)
+	}
+	if mode := info.Mode(); mode&0o002 != 0 && mode&fs.ModeSticky == 0 {
+		return fmt.Errorf("the temp directory %s is writable by every user and not sticky", tmp)
+	}
+	return nil
+}

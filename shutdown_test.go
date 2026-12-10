@@ -93,9 +93,9 @@ func stopDuringARender(t *testing.T, slow time.Duration) {
 	if slow > 0 {
 		prev := removeVideoJobDir
 		t.Cleanup(func() { removeVideoJobDir = prev })
-		removeVideoJobDir = func(dir string) error {
+		removeVideoJobDir = func(parent *os.Root, name string) error {
 			time.Sleep(slow)
-			return prev(dir)
+			return prev(parent, name)
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -138,10 +138,10 @@ func TestShutdown_AVideoJobAtWorkPastTheDeadlineIsLoggedByCount(t *testing.T) { 
 	removing, held := make(chan struct{}), make(chan struct{})
 	prev := removeVideoJobDir
 	t.Cleanup(func() { removeVideoJobDir = prev })
-	removeVideoJobDir = func(dir string) error {
+	removeVideoJobDir = func(parent *os.Root, name string) error {
 		close(removing)
 		<-held
-		return prev(dir)
+		return prev(parent, name)
 	}
 	const grace = 300 * time.Millisecond
 

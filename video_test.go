@@ -864,21 +864,21 @@ func TestHandleMediaMessage_ADownloadIsHeldToTwentyMiB(t *testing.T) { //NOSONAR
 }
 
 // V3 step 3, E2: the job's download goes to a temp directory of its own,
-// in the install's video jobs' directory (named for the install, in the
-// OS's temp directory: here the test's), outside data/ and the video
-// store, both of mode 0700, under an extensionless name; the job's
-// directory is removed once its render returned, and the install's stays,
-// empty.
+// in the process's video jobs' directory (named for the install, and
+// random, in the OS's temp directory: here the test's), outside data/ and
+// the video store, both of mode 0700, under an extensionless name; the
+// job's directory is removed once its render returned, and the process's
+// jobs' directory stays, empty.
 func TestVideoJob_DownloadsIntoATempDirectoryOfItsOwn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _, _, files := videoTurnBot(t)
 	tools := standInVideoTools(t)
-	parent := filepath.Join(videoTempRoot, "tgbot-"+b.install+"-video-jobs")
-	var seen, name string
+	var parent, seen, name string
 	var mode, parentMode fs.FileMode
 	tools.beforeProbe = func() {
 		top, err := os.ReadDir(videoTempRoot)
 		require.NoError(t, err)
-		require.Len(t, top, 1, "the install's video jobs' directory alone")
+		require.Len(t, top, 1, "the process's video jobs' directory alone")
+		parent = filepath.Join(videoTempRoot, top[0].Name())
 		info, err := os.Lstat(parent)
 		require.NoError(t, err)
 		parentMode = info.Mode()
@@ -901,6 +901,8 @@ func TestVideoJob_DownloadsIntoATempDirectoryOfItsOwn(t *testing.T) { //NOSONAR 
 
 	assert.Equal(t, videoDownloadName, seen, "extensionless")
 	assert.True(t, strings.HasPrefix(name, "video-job-"), name)
+	assert.Equal(t, videoJobsParent(b.install), parent, "the process's own")
+	assert.True(t, strings.HasPrefix(filepath.Base(parent), "tgbot-"+b.install+"-video-jobs-"), parent)
 	assert.True(t, parentMode.IsDir(), "a real directory")
 	if !onWindows() {
 		assert.Equal(t, fs.FileMode(0o700), mode)
@@ -913,7 +915,7 @@ func TestVideoJob_DownloadsIntoATempDirectoryOfItsOwn(t *testing.T) { //NOSONAR 
 }
 
 // Scoped Task 5 r2 F4: a relative temp directory (a relative TMPDIR) is
-// taken from the working directory: the install's video jobs' directory,
+// taken from the working directory: the process's video jobs' directory,
 // and every job's in it, is absolute, as each job's guard takes the paths
 // it is given (inputDirSafe), so the startup check sees what the guard
 // does.
@@ -926,42 +928,52 @@ func TestVideoJobsParent_IsAbsoluteForARelativeTempDirectory(t *testing.T) { //N
 	videoTempRoot = "tmp" // as a relative TMPDIR would have it
 	t.Cleanup(func() { videoTempRoot = prev })
 
-	parent := videoJobsParent("0123456789abcdef")
-	assert.Equal(t, filepath.Join(wd, "tmp", "tgbot-0123456789abcdef-video-jobs"), parent)
 	dir, err := newVideoJobDir("0123456789abcdef")
 	require.NoError(t, err)
-	assert.True(t, filepath.IsAbs(dir), "a job's directory is absolute: %s", dir)
-	assert.Equal(t, parent, filepath.Dir(dir))
+	t.Cleanup(dir.close)
+	parent := videoJobsParent("0123456789abcdef")
+	assert.True(t, strings.HasPrefix(parent, filepath.Join(wd, "tmp", "tgbot-0123456789abcdef-video-jobs-")), parent)
+	assert.True(t, filepath.IsAbs(dir.path), "a job's directory is absolute: %s", dir.path)
+	assert.Equal(t, parent, filepath.Dir(dir.path))
 }
 
-// E2: the install's video jobs' directory lies in the OS's temp directory
-// (videoTempRoot), named for the install, is made mode 0700 by the first
+// E2, HC2-26: the process's video jobs' directory lies in the OS's temp
+// directory (videoTempRoot), named for the install and random
+// (tgbot-<install>-video-jobs-<random>), is made mode 0700 by the first
 // that needs it (a job, or the startup check), and is used as it is after;
-// every job's directory lies in it, and another install's jobs have one of
-// their own. The startup check's own job directory is removed again.
+// every job's directory lies in it, under a random name (video-job-<random>)
+// and mode 0700, and another install's jobs have one of their own. The
+// startup check's own job directory is removed again.
 func TestVideoJobsDir_IsTheInstallsOwn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	root := useVideoTempRoot(t)
 	const install = "0123456789abcdef"
-	parent, err := videoJobsDir(install)
+	parent, info, err := videoJobsDir(install)
 	require.NoError(t, err)
-	assert.Equal(t, filepath.Join(root, "tgbot-"+install+"-video-jobs"), parent)
-	info, err := os.Lstat(parent)
-	require.NoError(t, err)
+	assert.Equal(t, root, filepath.Dir(parent))
+	assert.True(t, strings.HasPrefix(filepath.Base(parent), "tgbot-"+install+"-video-jobs-"), parent)
 	assert.NoError(t, ownVideoJobsDir(info), "a directory of the bot's own")
 	if !onWindows() {
 		assert.Equal(t, fs.ModeDir|0o700, info.Mode())
 	}
-	again, err := videoJobsDir(install)
+	again, _, err := videoJobsDir(install)
 	require.NoError(t, err)
 	assert.Equal(t, parent, again, "used as it is")
 
 	dir, err := newVideoJobDir(install)
 	require.NoError(t, err)
-	assert.Equal(t, parent, filepath.Dir(dir))
-	assert.True(t, strings.HasPrefix(filepath.Base(dir), "video-job-"))
+	t.Cleanup(dir.close)
+	assert.Equal(t, parent, filepath.Dir(dir.path))
+	assert.Equal(t, filepath.Base(dir.path), dir.name)
+	assert.True(t, strings.HasPrefix(dir.name, "video-job-"), dir.name)
+	if !onWindows() {
+		made, err := os.Lstat(dir.path)
+		require.NoError(t, err)
+		assert.Equal(t, fs.ModeDir|0o700, made.Mode())
+	}
 	other, err := newVideoJobDir("fedcba9876543210")
 	require.NoError(t, err)
-	assert.NotEqual(t, parent, filepath.Dir(other), "another install's jobs have their own")
+	t.Cleanup(other.close)
+	assert.NotEqual(t, parent, filepath.Dir(other.path), "another install's jobs have their own")
 
 	require.NoError(t, videoJobsReady(install))
 	entries, err := os.ReadDir(parent)
@@ -995,11 +1007,12 @@ func makeDirLink(t *testing.T, target, link string) {
 	}
 }
 
-// E2: a video jobs' directory that is no directory of the bot's own (a
-// file, a link to a directory, or on Unix one of another mode) is refused:
-// each video job then refuses its video before its download, "could not be
-// processed", with the cause logged, and none falls back to the shared temp
-// directory or writes through the link.
+// E2, HC2-26: the process's video jobs' directory found no longer a
+// directory of the bot's own (a file, a link to a directory, or on Unix
+// one of another mode, in its place) is refused: the next video job makes
+// a new one under a new random name, never by the name it had, and its
+// video is watched; what took the old one's place is left as it is, and
+// nothing is written through the link.
 func TestVideoJobsDir_RefusesOneNotOfItsOwn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	cases := []struct {
 		name  string
@@ -1021,28 +1034,31 @@ func TestVideoJobsDir_RefusesOneNotOfItsOwn(t *testing.T) { //NOSONAR go:S100 --
 				t.Skip("modes are not checked on Windows")
 			}
 			b, stub, _, files := videoTurnBot(t)
-			logged := captureInfo(t)
+			_ = captureInfo(t)
 			standInVideoTools(t)
-			parent, target := videoJobsParent(b.install), t.TempDir()
+			parent, _, err := videoJobsDir(b.install)
+			require.NoError(t, err)
+			require.NoError(t, os.Remove(parent))
+			target := t.TempDir()
 			c.setUp(t, parent, target)
+			squat, err := os.Lstat(parent)
+			require.NoError(t, err)
 
-			_, err := videoJobsDir(b.install)
-			assert.ErrorContains(t, err, "the video jobs' directory "+parent+": ")
-			assert.Error(t, videoJobsReady(b.install), "the startup check refuses it too")
 			files.put("v50", standInClip)
 			b.handleUpdate(context.Background(), nil, privateVideo(50, "SECRET", models.Video{Duration: 5}))
 			waitAllIdle(t, b)
 
-			assert.Equal(t, []MediaNote{{TelegramMessageID: 50, Note: "[Video 0:05: not watched — could not be processed]"}},
-				rowOf(t, b, chatKey(ownerChat), 50).MediaNotes)
-			assert.Zero(t, files.gotten("v50"), "refused before its download")
-			assert.Contains(t, logged.String(), "not watched: its temp directory: the video jobs' directory "+parent+": ")
-			assert.NotContains(t, logged.String(), "SECRET")
+			made := videoJobsParent(b.install)
+			assert.NotEqual(t, parent, made, "made again under a new name")
+			assert.True(t, strings.HasPrefix(filepath.Base(made), "tgbot-"+b.install+"-video-jobs-"), made)
+			row := rowOf(t, b, chatKey(ownerChat), 50)
+			assert.Nil(t, row.MediaNotes, "its video is watched")
+			assert.Len(t, row.ImageLabels, 1)
 			assert.Empty(t, storedFiles(t, target), "nothing is written through a link")
-			top, err := os.ReadDir(videoTempRoot)
+			now, err := os.Lstat(parent)
 			require.NoError(t, err)
-			assert.Len(t, top, 1, "nothing falls back to the shared temp directory")
-			assert.Len(t, stub.requestBetas(), 1, "the note is answered")
+			assert.True(t, os.SameFile(squat, now), "what took its place is left as it is")
+			assert.Len(t, stub.requestBetas(), 1, "the video is answered")
 		})
 	}
 }
@@ -1094,7 +1110,7 @@ func gone(p string) bool {
 func TestSweepStaleVideoJobs_TakesOnlyTheStaleJobDirectories(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _, _, _ := videoTurnBot(t)
 	logged := captureInfo(t)
-	parent, err := videoJobsDir(b.install)
+	parent, _, err := videoJobsDir(b.install)
 	require.NoError(t, err)
 	later := ageVideoJobs(t)
 
@@ -1109,7 +1125,9 @@ func TestSweepStaleVideoJobs_TakesOnlyTheStaleJobDirectories(t *testing.T) { //N
 	notAJob := filepath.Join(parent, "other-entry")
 	notAJobFile := jobDirWith(t, notAJob)
 	outside := jobDirWith(t, filepath.Join(videoTempRoot, "video-job-outside"))
-	otherInstall := jobDirWith(t, filepath.Join(videoJobsParent("fedcba9876543210"), "video-job-333"))
+	otherParent, _, err := videoJobsDir("fedcba9876543210")
+	require.NoError(t, err)
+	otherInstall := jobDirWith(t, filepath.Join(otherParent, "video-job-333"))
 	target := t.TempDir()
 	targetFile := jobDirWith(t, filepath.Join(target, "video-job-444"))
 	link := filepath.Join(parent, "video-job-link")
@@ -1147,7 +1165,7 @@ func TestSweepStaleVideoJobs_TakesOnlyTheStaleJobDirectories(t *testing.T) { //N
 func TestSweepStaleVideoJobs_TakesOneStampedFarAhead(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _, _, _ := videoTurnBot(t)
 	logged := captureInfo(t)
-	parent, err := videoJobsDir(b.install)
+	parent, _, err := videoJobsDir(b.install)
 	require.NoError(t, err)
 	now := time.Now()
 	ahead := filepath.Join(parent, "video-job-days-ahead")
@@ -1189,25 +1207,33 @@ func TestVideoJobYoung_WithinStaleVideoJobAgeEitherSide(t *testing.T) { //NOSONA
 	}
 }
 
-// E2: a jobs' directory that is no directory of the bot's own (here a link
-// to another directory) is not swept at all: nothing in what it leads to is
-// touched, and that is logged.
+// E2, HC2-26: a jobs' directory that is no directory of the bot's own
+// (here a link to another directory, in place of the process's own, and
+// one planted under an earlier process's name) is not swept at all:
+// nothing in what it leads to is touched, the link stays, and that is
+// counted, never named.
 func TestSweepStaleVideoJobs_SweepsNothingInADirectoryNotOfItsOwn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _, _, _ := videoTurnBot(t)
 	logged := captureErrors(t)
 	ageVideoJobs(t)
 	target := t.TempDir()
 	download := jobDirWith(t, filepath.Join(target, "video-job-555"))
-	parent := videoJobsParent(b.install)
-	if !dirLink(t, target, parent) {
+	parent, _, err := videoJobsDir(b.install)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(parent))
+	planted := filepath.Join(videoTempRoot, "tgbot-"+b.install+"-video-jobs-planted")
+	if !dirLink(t, target, parent) || !dirLink(t, target, planted) {
 		t.Skip("no link to a directory can be made here")
 	}
 
 	b.sweepStaleVideoJobs()
 
-	assert.FileExists(t, download, "nothing behind the link is touched")
-	assert.Contains(t, logged.String(), "video sweep: the video jobs' directory "+parent+": not a directory but a link")
-	assert.Contains(t, logged.String(), "nothing in it is swept")
+	assert.FileExists(t, download, "nothing behind the links is touched")
+	assert.False(t, gone(parent), "the links stay")
+	assert.False(t, gone(planted))
+	assert.Contains(t, logged.String(), "video sweep: 0 stale video job directories removed, 0 could not be; "+
+		"0 earlier video jobs' directories removed, 0 could not be; 2 not the bot's own, or changed as they were opened, not swept")
+	assert.NotContains(t, logged.String(), "tgbot-", "counts only, never a name")
 }
 
 // HC2-28 (Task 5 r2's F8, E2m): the directory the sweep opens must be the
@@ -1220,7 +1246,7 @@ func TestSweepStaleVideoJobs_SweepsNothingWhenTheDirectoryOpenedIsNotTheOneCheck
 	b, _, _, _ := videoTurnBot(t)
 	logged := captureErrors(t)
 	counted := captureInfo(t)
-	parent, err := videoJobsDir(b.install)
+	parent, _, err := videoJobsDir(b.install)
 	require.NoError(t, err)
 	ageVideoJobs(t)
 	checked := jobDirWith(t, filepath.Join(parent, "video-job-checked"))
@@ -1234,7 +1260,8 @@ func TestSweepStaleVideoJobs_SweepsNothingWhenTheDirectoryOpenedIsNotTheOneCheck
 
 	assert.FileExists(t, opened, "nothing in the directory opened is removed")
 	assert.FileExists(t, checked, "nor in the one checked")
-	assert.Contains(t, logged.String(), "changed as it was opened; nothing in it is swept")
+	assert.Contains(t, logged.String(), "video sweep: 0 stale video job directories removed, 0 could not be; "+
+		"0 earlier video jobs' directories removed, 0 could not be; 1 not the bot's own, or changed as they were opened, not swept")
 	assert.NotContains(t, counted.String(), "removed", "nothing is swept")
 }
 
@@ -1247,7 +1274,7 @@ func TestStart_SweepsStaleVideoJobs(t *testing.T) { //NOSONAR go:S100 -- undersc
 	useVideoTempRoot(t)
 	oneConnection(t, b)
 	_ = captureInfo(t)
-	parent, err := videoJobsDir(b.install)
+	parent, _, err := videoJobsDir(b.install)
 	require.NoError(t, err)
 	old := time.Now().Add(-2 * staleVideoJobAge)
 	left := filepath.Join(parent, "video-job-before")
@@ -1279,7 +1306,7 @@ func TestStart_SweepsStaleVideoJobsWithVideoOff(t *testing.T) { //NOSONAR go:S10
 	oneConnection(t, b)
 	_ = captureInfo(t)
 	require.False(t, b.mayHoldVideos())
-	parent, err := videoJobsDir(b.install)
+	parent, _, err := videoJobsDir(b.install)
 	require.NoError(t, err)
 	old := time.Now().Add(-2 * staleVideoJobAge)
 	left := filepath.Join(parent, "video-job-crashed")
@@ -1328,7 +1355,7 @@ func TestSweepStaleVideoJobs_AnOrphansStandInSweepsNone(t *testing.T) { //NOSONA
 		planted := filepath.Join(none, "video-job-planted")
 		jobDirWith(t, planted)
 		require.NoError(t, os.Chtimes(planted, old, old))
-		parent, err := videoJobsDir(b.install)
+		parent, _, err := videoJobsDir(b.install)
 		require.NoError(t, err)
 		stale := filepath.Join(parent, "video-job-orphan")
 		jobDirWith(t, stale)

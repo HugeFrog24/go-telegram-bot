@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"image"
 	"image/jpeg"
+	"io"
 	"io/fs"
 	"math"
 	"os"
@@ -547,14 +549,15 @@ var stickerPlaces = newVideoLine("video sticker")
 // is refused (downloadLimit).
 const maxStickerDownloadBytes = 512 << 10
 
-// videoTempRoot is where the install's video jobs' directory lies
-// (videoJobsParent): "" for the OS's temp directory, outside data/ and the
-// video store, as the sandbox's input-directory guard wants
+// videoTempRoot is the temp directory the install's video jobs'
+// directories lie in (videoJobsTemp): "" for the OS's, outside data/ and
+// the video store, as the sandbox's input-directory guard wants
 // (inputDirRefusal). Tests point it at their own.
 var videoTempRoot = ""
 
-// videoJobsDirMode is the mode of the install's video jobs' directory, as
-// of each job's own: the bot's user's alone.
+// videoJobsDirMode is the mode of the install's video jobs' directories
+// (os.MkdirTemp makes them so), as of each job's own: the bot's user's
+// alone.
 const videoJobsDirMode = 0o700
 
 // videoJobDirPrefix begins the name of every video job's directory
@@ -589,48 +592,120 @@ func (b *Bot) keyframeGapOf(ctx context.Context, row Message, path string, probe
 	return gap
 }
 
-// removeVideoJobDir removes a video job's temp directory: os.RemoveAll, a
+// removeVideoJobDir removes a video job's temp directory, name in its
+// jobs' directory parent, through parent's os.Root (Root.RemoveAll: a link
+// there is removed as a link, never followed), never by its path: a
 // variable so a test can make a removal fail.
-var removeVideoJobDir = os.RemoveAll
+var removeVideoJobDir = func(parent *os.Root, name string) error { return parent.RemoveAll(name) }
 
-// videoJobsParent is where the video jobs of install (the database's
-// install marker) make their directories: one directory of the install's
-// own in the OS's temp directory (videoTempRoot in tests), named for it, so
-// what deals with the jobs' directories never reaches into another
-// install's, nor anything else of the temp directory's. It is absolute: a
-// relative TMPDIR is taken from the working directory (filepath.Abs), as
-// each job's guard takes the paths it is given (inputDirSafe), so the
-// startup check (videoJobsReady) refuses what the guard would refuse
-// (scoped Task 5 r2 F4). With no working directory to take it from, the
-// guard finds none of the bot's directories either, and refuses every job
-// directory, the startup check's among them.
-func videoJobsParent(install string) string {
-	parent := filepath.Join(cmp.Or(videoTempRoot, os.TempDir()), "tgbot-"+install+"-video-jobs")
-	if abs, err := filepath.Abs(parent); err == nil {
+// videoJobsTemp is the temp directory the video jobs' directories lie in:
+// the OS's (os.TempDir; videoTempRoot in tests), absolute: a relative
+// TMPDIR is taken from the working directory (filepath.Abs), as each job's
+// guard takes the paths it is given (inputDirSafe), so the startup check
+// (videoJobsReady) refuses what the guard would refuse (scoped Task 5 r2
+// F4). With no working directory to take it from, the guard finds none of
+// the bot's directories either, and refuses every job directory, the
+// startup check's among them.
+func videoJobsTemp() string {
+	tmp := cmp.Or(videoTempRoot, os.TempDir())
+	if abs, err := filepath.Abs(tmp); err == nil {
 		return abs
 	}
-	return parent
+	return tmp
 }
 
-// videoJobsDir makes install's video jobs' directory (videoJobsParent),
-// mode 0700, if none is there, and checks the one that is, by os.Lstat (no
-// link followed): it must be a directory of the process's own
-// (ownVideoJobsDir). It returns its path, or why the jobs cannot use it:
-// they then refuse every video ("could not be processed"), and never fall
-// back to the shared temp directory.
-func videoJobsDir(install string) (string, error) {
-	parent := videoJobsParent(install)
-	if err := os.Mkdir(parent, videoJobsDirMode); err != nil && !errors.Is(err, fs.ErrExist) {
-		return "", fmt.Errorf("making the video jobs' directory: %w", err)
+// videoJobsName is what the names of the video jobs' directories of
+// install (the database's install marker) begin with, each process's
+// followed by "-" and a random suffix (videoJobsDir), so what deals with
+// them never reaches into another install's, nor anything else of the
+// temp directory's. An install before H-C2 batch D1 named its one
+// directory videoJobsName alone; the sweep takes that one too
+// (videoJobsCandidates).
+func videoJobsName(install string) string {
+	return "tgbot-" + install + "-video-jobs"
+}
+
+// videoJobsParents holds the video jobs' directory this process made for
+// each install, in each temp directory, by the path its name begins with
+// (videoJobsDir): one an install, as every bot of a process shares its
+// install.
+var videoJobsParents = struct {
+	sync.Mutex
+	made map[string]string
+}{made: make(map[string]string)}
+
+// videoJobsParent is install's video jobs' directory that this process
+// made in the temp directory and uses (videoJobsDir), or "" while it made
+// none: the one the sweep leaves, however long it is empty
+// (sweepStaleVideoJobs).
+func videoJobsParent(install string) string {
+	videoJobsParents.Lock()
+	defer videoJobsParents.Unlock()
+	return videoJobsParents.made[filepath.Join(videoJobsTemp(), videoJobsName(install))]
+}
+
+// videoJobsDir is install's video jobs' directory, this process's own,
+// and its os.Lstat (no link followed), checked: a directory of the bot's
+// own (ownVideoJobsDir). The process makes it once, mode 0700, under a
+// random name in the temp directory (os.MkdirTemp:
+// tgbot-<install>-video-jobs-<random>, HC2-26), and keeps it
+// (videoJobsParents); one that went, or is no longer a directory of the
+// bot's own, is made again under a new random name, the way the first was,
+// never by reusing the name it had, which anyone who saw it in a shared
+// temp directory could take first. Before anything, the temp directory
+// itself must not be refused (videoTempRefused: on Unix, one every user may
+// write that is not sticky). It returns why the jobs cannot have one
+// otherwise: they then refuse every video ("could not be processed"), and
+// never fall back to the shared temp directory.
+func videoJobsDir(install string) (string, fs.FileInfo, error) {
+	tmp := videoJobsTemp()
+	if err := videoTempRefused(tmp); err != nil {
+		return "", nil, err
+	}
+	key := filepath.Join(tmp, videoJobsName(install))
+	videoJobsParents.Lock()
+	defer videoJobsParents.Unlock()
+	if parent := videoJobsParents.made[key]; parent != "" {
+		if info, err := os.Lstat(parent); err == nil && ownVideoJobsDir(info) == nil {
+			return parent, info, nil
+		}
+		delete(videoJobsParents.made, key) // gone, or no longer the bot's own: never made again by its name
+	}
+	parent, err := os.MkdirTemp(tmp, videoJobsName(install)+"-")
+	if err != nil {
+		return "", nil, fmt.Errorf("making the video jobs' directory: %w", err)
 	}
 	info, err := os.Lstat(parent)
 	if err == nil {
 		err = ownVideoJobsDir(info)
 	}
 	if err != nil {
-		return "", fmt.Errorf("the video jobs' directory %s: %w", parent, err)
+		return "", nil, fmt.Errorf("the video jobs' directory %s: %w", parent, err)
 	}
-	return parent, nil
+	videoJobsParents.made[key] = parent
+	return parent, info, nil
+}
+
+// errVideoJobsDirChanged is a video jobs' directory that is not, as it is
+// opened, the one checked (openVideoJobsDir).
+var errVideoJobsDirChanged = errors.New("it changed as it was opened")
+
+// openVideoJobsDir opens the video jobs' directory parent, whose os.Lstat
+// is info, checked, as an os.Root (openVideoJobsRoot), and returns it if
+// it is the directory checked (os.SameFile): one swapped between the check
+// and the open, for a link to another among others, is refused
+// (errVideoJobsDirChanged). From then on what is made, written and removed
+// in it goes through the Root: the directory opened, wherever it is moved.
+func openVideoJobsDir(parent string, info fs.FileInfo) (*os.Root, error) {
+	dir, err := openVideoJobsRoot(parent)
+	if err != nil {
+		return nil, err
+	}
+	if opened, err := dir.Stat("."); err != nil || !os.SameFile(info, opened) {
+		_ = dir.Close()
+		return nil, errVideoJobsDirChanged
+	}
+	return dir, nil
 }
 
 // ownVideoJobsDir says why info, an Lstat of the install's video jobs'
@@ -645,35 +720,127 @@ func ownVideoJobsDir(info fs.FileInfo) error {
 	return ownedVideoJobsDir(info)
 }
 
+// videoJobDir is a video job's temp directory, open (newVideoJobDir): made,
+// written and removed through the os.Root of its jobs' directory and its
+// own, never by its path, so none of those resolves the path again after
+// the check (blind Task 5 r2 M5).
+type videoJobDir struct {
+	parent *os.Root // its jobs' directory, as checked and opened (openVideoJobsDir)
+	root   *os.Root // its own, opened through parent
+	name   string   // its name in parent
+	path   string   // its path, which the tools are given
+}
+
+// newVideoJobDirName is a new name for a video job's directory:
+// videoJobDirPrefix and 26 random characters (crypto/rand.Text). A
+// variable, so a test can give a name taken.
+var newVideoJobDirName = func() string { return videoJobDirPrefix + rand.Text() }
+
+// videoJobDirTries is how many names a video job's directory is tried
+// under before it fails: one is taken only by chance, which 130 random
+// bits make as good as never.
+const videoJobDirTries = 8
+
 // newVideoJobDir makes a video job's temp directory, mode 0700, in
 // install's video jobs' directory (videoJobsDir) in the OS's temp
 // directory: never beneath data/ or the video store, so the sandbox's
 // input-directory guard lets the tools read it while it holds the download
-// alone (inputDirSafe).
-func newVideoJobDir(install string) (string, error) {
-	parent, err := videoJobsDir(install)
+// alone (inputDirSafe). The jobs' directory is opened as checked
+// (openVideoJobsDir), and the job's is made in it under a random name
+// (newVideoJobDirName; another name tried while one is taken) with
+// Root.Mkdir, and opened with Root.OpenRoot (HC2-26).
+func newVideoJobDir(install string) (*videoJobDir, error) {
+	path, info, err := videoJobsDir(install)
+	if err != nil {
+		return nil, err
+	}
+	parent, err := openVideoJobsDir(path, info)
+	if err != nil {
+		return nil, fmt.Errorf("the video jobs' directory %s: %w", path, err)
+	}
+	for range videoJobDirTries {
+		name := newVideoJobDirName()
+		err = parent.Mkdir(name, videoJobsDirMode)
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		if err != nil {
+			break
+		}
+		root, err := parent.OpenRoot(name)
+		if err != nil {
+			_ = parent.Remove(name)
+			_ = parent.Close()
+			return nil, fmt.Errorf("opening a video job's directory: %w", err)
+		}
+		return &videoJobDir{parent: parent, root: root, name: name, path: filepath.Join(path, name)}, nil
+	}
+	_ = parent.Close()
+	return nil, fmt.Errorf("making a video job's directory: %w", err)
+}
+
+// write writes data, a job's download, into d as a new file
+// (videoDownloadName, extensionless), through d's os.Root: with O_EXCL, so
+// one there already, a link among them, is an error (writeVideoFile), and
+// into the directory made, wherever it was moved meanwhile. It returns the
+// path the tools are given, once it checked that path names the file
+// written (os.Lstat, os.SameFile): one that does not, as when the job's
+// directory was swapped for another, is an error, so the job fails as a
+// failed download does, and no tool reads what the bot did not write.
+func (d *videoJobDir) write(data []byte) (string, error) {
+	if err := writeVideoFile(d.root, videoDownloadName, data); err != nil {
+		return "", err
+	}
+	written, err := d.root.Lstat(videoDownloadName)
 	if err != nil {
 		return "", err
 	}
-	return os.MkdirTemp(parent, videoJobDirPrefix)
+	path := filepath.Join(d.path, videoDownloadName)
+	if at, err := os.Lstat(path); err != nil || !os.SameFile(written, at) {
+		return "", errors.New("its path no longer names the file written")
+	}
+	return path, nil
+}
+
+// remove removes d through its jobs' directory's os.Root
+// (removeVideoJobDir), its own Root closed first; once the removal
+// succeeded, the jobs' directory's Root is closed too. One that failed
+// keeps it, for the next try (close lets it go).
+func (d *videoJobDir) remove() error {
+	_ = d.root.Close()
+	if err := removeVideoJobDir(d.parent, d.name); err != nil {
+		return err
+	}
+	return d.parent.Close()
+}
+
+// close closes both of d's os.Roots, whatever became of its removal: a
+// directory left is the sweep's (sweepStaleVideoJobs).
+func (d *videoJobDir) close() {
+	_ = d.root.Close()
+	_ = d.parent.Close()
 }
 
 // videoJobsReady says why install's video jobs could not make their
 // directories, or returns nil: the startup check of a bot with video on
-// (resolveVideo). It makes their parent (videoJobsDir) and a job's
-// directory in it, which must lie where the sandbox's input-directory
-// guard lets the tools read it, as each job's directory is checked
-// (inputDirPlaced: a TMPDIR beneath the bot's own directories is refused
-// there), then removes that directory again. Without it, every video would
-// be "could not be processed".
+// (resolveVideo). It makes their parent (videoJobsDir; on Unix, a temp
+// directory every user may write that is not sticky is refused there:
+// videoTempRefused) and a job's directory in it, which must lie where the
+// sandbox's input-directory guard lets the tools read it, as each job's
+// directory is checked (inputDirPlaced: a TMPDIR beneath the bot's own
+// directories is refused there), then removes that directory again.
+// Without it, every video would be "could not be processed".
 func videoJobsReady(install string) error {
 	dir, err := newVideoJobDir(install)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.Remove(dir) }()
-	if err := inputDirPlaced(dir); err != nil {
-		return fmt.Errorf("a video job's directory in %s: %w", filepath.Dir(dir), err)
+	defer func() {
+		_ = dir.remove()
+		dir.close()
+	}()
+	if err := inputDirPlaced(dir.path); err != nil {
+		return fmt.Errorf("a video job's directory in %s: %w", filepath.Dir(dir.path), err)
 	}
 	return nil
 }
@@ -714,53 +881,137 @@ func videoJobYoung(changed time.Time) bool {
 // and show that the check after the open (os.SameFile) refuses it (E2m).
 var openVideoJobsRoot = os.OpenRoot
 
-// sweepStaleVideoJobs removes the directories of b's install's video jobs
-// (videoJobsDir) that are not young by when each last changed
-// (videoJobYoung: older than staleVideoJobAge, or stamped more than that
-// ahead of the clock): those a process left as it stopped, or crashed,
-// mid-job, each with a customer's download in it (E2). It runs once as the
-// bot starts, whatever its video (Start), and with each hourly video sweep
-// (sweepVideos). It never reaches outside the jobs' directory (an os.Root
-// of the one it checked), never sweeps one that is no directory of the
-// bot's own (ownVideoJobsDir; no link followed), and takes only entries
-// named as a job's directory is (videoJobDirPrefix), each looked at by
-// Lstat: a link is removed as a link, never followed. It logs counts only,
-// never a name.
-// A bot of no install, the stand-in for a bot no process runs (orphan),
-// sweeps nothing (blind Task 5 r2 M3): no install's jobs' directory is its
-// own, and the bots its install runs sweep theirs.
+// sweepStaleVideoJobs sweeps b's install's video jobs' directories in the
+// temp directory (videoJobsCandidates): this process's own, those earlier
+// processes of the install made, each under a random name of its own
+// (videoJobsDir), and the one an install before H-C2 batch D1 made under
+// its fixed name. In each that is a directory of the bot's own
+// (ownVideoJobsDir, by os.Lstat: no link followed) and, as it is opened,
+// still the one checked (openVideoJobsDir), it removes the video jobs'
+// directories that are not young by when each last changed (videoJobYoung:
+// older than staleVideoJobAge, or stamped more than that ahead of the
+// clock): those a process left as it stopped, or crashed, mid-job, each
+// with a customer's download in it (E2). Then it removes the jobs'
+// directory itself, if nothing is left in it, it is not this process's own
+// (videoJobsParent), and it was not young as the sweep found it, by the
+// same rule: so the directory of another of the install's processes that
+// shares the temp directory stays while that process uses it. It runs once
+// as the bot starts, whatever its video (Start), and with each hourly
+// video sweep (sweepVideos). It never reaches into a jobs' directory but
+// through the os.Root of the one it checked, takes only entries named as a
+// job's directory is (videoJobDirPrefix), each looked at by Lstat: a link
+// is removed as a link, never followed. It logs counts only, never a name,
+// in one line at most however many directories it found
+// (videoJobsSweep.log), so names planted in a shared temp directory cost
+// no line each. A bot of no install, the stand-in for a bot no process
+// runs (orphan), sweeps nothing (blind Task 5 r2 M3): no install's jobs'
+// directory is its own, and the bots its install runs sweep theirs.
+//
+// The race it leaves: another of the install's processes, whose jobs'
+// directory went idle (empty, and not young), loses the job that begins
+// just as the sweep removes it, between that job's check of the directory
+// and its making of its own in it: that video is "could not be processed",
+// and the process's next job makes a new jobs' directory (videoJobsDir).
 func (b *Bot) sweepStaleVideoJobs() {
 	if b.install == "" {
 		return
 	}
-	parent := videoJobsParent(b.install)
-	info, err := os.Lstat(parent)
+	tmp := videoJobsTemp()
+	names, err := videoJobsCandidates(tmp, b.install)
+	if err != nil {
+		ErrorLogger.Printf("[%s] video sweep: reading the temp directory: %v", b.config.ID, err)
+		return
+	}
+	own := videoJobsParent(b.install)
+	var s videoJobsSweep
+	for _, name := range names {
+		path := filepath.Join(tmp, name)
+		s.sweep(path, path == own)
+	}
+	s.log(b.config.ID)
+}
+
+// videoJobsCandidates is the names in tmp that a video jobs' directory of
+// install's may have: videoJobsName followed by "-" and anything (each
+// process's, videoJobsDir), and videoJobsName alone (an install's before
+// H-C2 batch D1). It reads tmp's names a batch at a time and keeps these
+// alone, so a temp directory of many entries costs no more memory than
+// its candidates.
+func videoJobsCandidates(tmp, install string) ([]string, error) {
+	f, err := os.Open(tmp) // #nosec G304 -- the temp directory (os.TempDir, or the test's), read for its names alone
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	name := videoJobsName(install)
+	var found []string
+	for {
+		batch, err := f.Readdirnames(256)
+		for _, n := range batch {
+			if n == name || strings.HasPrefix(n, name+"-") {
+				found = append(found, n)
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return found, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
+// videoJobsSweep counts what a sweep of the video jobs' directories did
+// (sweepStaleVideoJobs), for its one line.
+type videoJobsSweep struct {
+	removed, failed        int // stale video jobs' directories removed, and those that could not be
+	parents, parentsFailed int // earlier jobs' directories removed, emptied, and those that could not be
+	refused                int // jobs' directories not swept: not the bot's own, or changed as they were opened
+}
+
+// sweep sweeps the video jobs' directory at path, a candidate found in the
+// temp directory, unless it is no directory of the bot's own or changed as
+// it was opened; own: it is this process's, which stays however empty.
+func (s *videoJobsSweep) sweep(path string, own bool) {
+	info, err := os.Lstat(path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return // no job made it yet
+		return // gone meanwhile
 	case err == nil:
 		err = ownVideoJobsDir(info)
 	}
 	if err != nil {
-		ErrorLogger.Printf("[%s] video sweep: the video jobs' directory %s: %v; nothing in it is swept", b.config.ID, parent, err)
+		s.refused++
 		return
 	}
-	dir, err := openVideoJobsRoot(parent)
+	dir, err := openVideoJobsDir(path, info)
 	if err != nil {
-		ErrorLogger.Printf("[%s] video sweep: the video jobs' directory: %v", b.config.ID, err)
+		s.refused++
 		return
 	}
-	defer func() { _ = dir.Close() }()
-	if opened, err := dir.Stat("."); err != nil || !os.SameFile(info, opened) {
-		ErrorLogger.Printf("[%s] video sweep: the video jobs' directory %s changed as it was opened; nothing in it is swept", b.config.ID, parent)
+	empty := s.sweepJobs(dir)
+	_ = dir.Close()
+	if own || !empty || videoJobYoung(info.ModTime()) {
 		return
 	}
+	switch err := os.Remove(path); {
+	case err == nil:
+		s.parents++
+	case !errors.Is(err, fs.ErrNotExist):
+		s.parentsFailed++ // a job began in it meanwhile, among others: it stays
+	}
+}
+
+// sweepJobs removes the video jobs' directories in dir, a jobs' directory
+// opened, that are not young (videoJobYoung), and reports whether nothing
+// is left in dir.
+func (s *videoJobsSweep) sweepJobs(dir *os.Root) bool {
 	names, err := dirNames(dir)
 	if err != nil {
-		ErrorLogger.Printf("[%s] video sweep: reading the video jobs' directory: %v", b.config.ID, err)
-		return
+		s.failed++
+		return false
 	}
-	removed, failed := 0, 0
+	left := len(names)
 	for _, name := range names {
 		if !strings.HasPrefix(name, videoJobDirPrefix) {
 			continue
@@ -768,9 +1019,10 @@ func (b *Bot) sweepStaleVideoJobs() {
 		entry, err := dir.Lstat(name)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
+			left--
 			continue // its job removed it meanwhile
 		case err != nil:
-			failed++
+			s.failed++
 			continue
 		case videoJobYoung(entry.ModTime()):
 			continue // a job may still use it
@@ -781,14 +1033,28 @@ func (b *Bot) sweepStaleVideoJobs() {
 			err = dir.Remove(name) // a link, removed as a link; or a file
 		}
 		if err != nil {
-			failed++
+			s.failed++
 		} else {
-			removed++
+			s.removed++
+			left--
 		}
 	}
-	if removed > 0 || failed > 0 {
-		InfoLogger.Printf("[%s] video sweep: %d stale video job directories removed, %d could not be", b.config.ID, removed, failed)
+	return left == 0
+}
+
+// log logs what the sweep did, in one line, counts only, if it did or
+// found anything: as an error if anything could not be removed or was not
+// swept.
+func (s videoJobsSweep) log(bot string) {
+	if s == (videoJobsSweep{}) {
+		return
 	}
+	logger := InfoLogger
+	if s.failed > 0 || s.parentsFailed > 0 || s.refused > 0 {
+		logger = ErrorLogger
+	}
+	logger.Printf("[%s] video sweep: %d stale video job directories removed, %d could not be; %d earlier video jobs' directories removed, %d could not be; %d not the bot's own, or changed as they were opened, not swept",
+		bot, s.removed, s.failed, s.parents, s.parentsFailed, s.refused)
 }
 
 // dirNames is the names of the entries of dir itself.
@@ -832,8 +1098,8 @@ type videoJob struct {
 	// mu guards the rest: a leaf, held for the directory's making, the
 	// download's write and the directory's removal, never across a wait.
 	mu         sync.Mutex
-	dir        string // its temp directory; "" before it is made, and once removed
-	done       bool   // its work with the download is done: no directory is made or written any more
+	dir        *videoJobDir // its temp directory, open; nil before it is made, and once removed or let go (end)
+	done       bool         // its work with the download is done: no directory is made or written any more
 	slotFreed  bool
 	stopWatch  func() bool // the watch of its update's context (context.AfterFunc)
 	conversing sync.Once   // its conversation's job handed on
@@ -859,18 +1125,18 @@ func (j *videoJob) makeDir() error {
 	return nil
 }
 
-// writeDownload writes data, the job's download, into its temp directory,
-// extensionless (videoDownloadName), and returns its path; unless the job's
-// work with the download is done already, so nothing is ever written into a
-// directory removed, or being removed.
+// writeDownload writes data, the job's download, into its temp directory
+// (videoJobDir.write: through its os.Root, a new file, extensionless), and
+// returns its path; unless the job's work with the download is done
+// already, so nothing is ever written into a directory removed, or being
+// removed.
 func (j *videoJob) writeDownload(data []byte) (string, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.done || j.dir == "" {
+	if j.done || j.dir == nil {
 		return "", errVideoJobDone
 	}
-	path := filepath.Join(j.dir, videoDownloadName)
-	return path, os.WriteFile(path, data, videoFileMode)
+	return j.dir.write(data)
 }
 
 // workDone ends the job's work with its download: its temp directory, the
@@ -908,11 +1174,11 @@ func (j *videoJob) endWork() (freed bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.done = true
-	if j.dir != "" {
-		if err := removeVideoJobDir(j.dir); err != nil {
+	if j.dir != nil {
+		if err := j.dir.remove(); err != nil {
 			ErrorLogger.Printf("[%s] removing the temp directory of video message %d: %v", j.b.config.ID, j.row, err)
 		} else {
-			j.dir = ""
+			j.dir = nil
 		}
 	}
 	if !j.slotFreed {
@@ -929,15 +1195,29 @@ func (j *videoJob) endWork() (freed bool) {
 
 // end ends the job: its work with the download (workDone), then its hold on
 // its conversation, if it is its own (takeVideoJob), which goes to the
-// conversation's oldest waiter (handOnConversationJob). Once however often
-// it is called; nil is no job.
+// conversation's oldest waiter (handOnConversationJob). A temp directory
+// whose removal failed at every try is let go: its os.Roots are closed,
+// and the directory is left to the sweep (sweepStaleVideoJobs). Once
+// however often it is called; nil is no job.
 func (j *videoJob) end() {
 	if j == nil {
 		return
 	}
 	j.workDone()
+	j.letGoOfDir()
 	if j.conversation {
 		j.conversing.Do(func() { j.b.handOnConversationJob(j.k) })
+	}
+}
+
+// letGoOfDir closes the os.Roots of the job's temp directory if it is
+// still there, its removal having failed (end).
+func (j *videoJob) letGoOfDir() {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.dir != nil {
+		j.dir.close()
+		j.dir = nil
 	}
 }
 

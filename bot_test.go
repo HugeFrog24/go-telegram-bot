@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -515,12 +516,12 @@ func TestNewBot_VideoGate(t *testing.T) { //NOSONAR go:S100 -- underscore separa
 		assert.NotContains(t, logged.String(), "nice level")
 	})
 
-	// E2, the startup check (scoped F5): video on makes the install's video
+	// E2, the startup check (scoped F5): video on makes the process's video
 	// jobs' directory, a directory of the bot's own, and leaves it empty;
-	// one there already that is no directory of its own (here a file)
-	// turns video off, with one line naming the cause, before the sandbox
-	// is probed (so no unsandboxed grant is taken), rather than every video
-	// being "could not be processed".
+	// a temp directory none can be made in (here a file) turns video off,
+	// with one line naming the cause, before the sandbox is probed (so no
+	// unsandboxed grant is taken), rather than every video being "could not
+	// be processed".
 	t.Run("the video jobs' directory: made, or unusable and off", func(t *testing.T) {
 		onPath(t)
 		stubGate(t, func() (int, error) { return 7, nil }, reporting(sandboxReport{ABI: 7, Seccomp: true, TaskCap: true}))
@@ -537,10 +538,9 @@ func TestNewBot_VideoGate(t *testing.T) { //NOSONAR go:S100 -- underscore separa
 		assert.Empty(t, entries, "the startup check's job directory is removed again")
 
 		db := setupTestDB(t)
-		install, err := installMarker(db)
-		require.NoError(t, err)
-		parent := videoJobsParent(install)
-		require.NoError(t, os.WriteFile(parent, []byte("not a directory"), 0o600))
+		notADir := filepath.Join(t.TempDir(), "tmp")
+		require.NoError(t, os.WriteFile(notADir, []byte("not a directory"), 0o600))
+		videoTempRoot = notADir // useVideoTempRoot puts it back
 		// No Landlock now: the opt-out would take a grant, were the jobs'
 		// directory not checked first.
 		stubGate(t, func() (int, error) { return 0, errors.New("simulated: no Landlock") }, reporting(sandboxReport{Seccomp: true, TaskCap: true}))
@@ -549,7 +549,7 @@ func TestNewBot_VideoGate(t *testing.T) { //NOSONAR go:S100 -- underscore separa
 		b = videoGateBot(t, db, &VideoConfig{AllowUnsandboxed: true})
 		assert.False(t, b.videoOn())
 		assert.Nil(t, b.video)
-		assert.Contains(t, logged.String(), "[video_gate_bot] video: the video jobs' directory "+parent+": not a directory but a link")
+		assert.Contains(t, logged.String(), "[video_gate_bot] video: making the video jobs' directory: ")
 		assert.Contains(t, logged.String(), "; video watching is off\n")
 		assert.Equal(t, 1, strings.Count(logged.String(), "video watching is off"), "one line")
 		assert.Empty(t, warned.String())
