@@ -620,7 +620,7 @@ func videoJobsTemp() string {
 // them never reaches into another install's, nor anything else of the
 // temp directory's. An install before H-C2 batch D1 named its one
 // directory videoJobsName alone; the sweep takes that one too
-// (videoJobsCandidates).
+// (videoJobsSweep.candidates).
 func videoJobsName(install string) string {
 	return "tgbot-" + install + "-video-jobs"
 }
@@ -887,10 +887,10 @@ func videoJobYoung(changed time.Time) bool {
 var openVideoJobsRoot = os.OpenRoot
 
 // sweepStaleVideoJobs sweeps b's install's video jobs' directories in the
-// temp directory (videoJobsCandidates): this process's own, those earlier
-// processes of the install made, each under a random name of its own
-// (videoJobsDir), and the one an install before H-C2 batch D1 made under
-// its fixed name. In each that is a directory of the bot's own
+// temp directory (videoJobsSweep.candidates): this process's own, those
+// earlier processes of the install made, each under a random name of its
+// own (videoJobsDir), and the one an install before H-C2 batch D1 made
+// under its fixed name. In each that is a directory of the bot's own
 // (ownVideoJobsDir, by os.Lstat: no link followed) and, as it is opened,
 // still the one checked (openVideoJobsDir), it removes the video jobs'
 // directories that are not young by when each last changed (videoJobYoung:
@@ -901,15 +901,17 @@ var openVideoJobsRoot = os.OpenRoot
 // (videoJobsParent), and it was not young as the sweep found it, by the
 // same rule: so the directory of another of the install's processes that
 // shares the temp directory stays while that process uses it. It runs once
-// as the bot starts, whatever its video (Start), and with each hourly
-// video sweep (sweepVideos). It never reaches into a jobs' directory but
-// through the os.Root of the one it checked, takes only entries named as a
-// job's directory is (videoJobDirPrefix), each looked at by Lstat: a link
-// is removed as a link, never followed. It logs counts only, never a name,
-// in one line at most however many directories it found
-// (videoJobsSweep.log), so names planted in a shared temp directory cost
-// no line each. A bot of no install, the stand-in for a bot no process
-// runs (orphan), sweeps nothing (blind Task 5 r2 M3): no install's jobs'
+// as the bot starts, whatever its video (Start), and with each hourly video
+// sweep (sweepVideos). It never reaches into a jobs' directory but through
+// the os.Root of the one it checked, takes only entries named as a job's
+// directory is (videoJobDirPrefix), each looked at by Lstat: a link is
+// removed as a link, never followed. It logs counts only, never a name, in
+// one line at most however many directories it found (videoJobsSweep.log),
+// so names planted in a shared temp directory cost no line each, and no
+// memory each either: each name is looked at as it is read, and only the
+// bot's own directories are kept (videoJobsSweep.candidates, D1 round 2's
+// R2-5). A bot of no install, the stand-in for a bot no process runs
+// (orphan), sweeps nothing (blind Task 5 r2 M3): no install's jobs'
 // directory is its own, and the bots its install runs sweep theirs.
 //
 // The race it leaves: another of the install's processes, whose jobs'
@@ -921,40 +923,58 @@ func (b *Bot) sweepStaleVideoJobs() {
 	if b.install == "" {
 		return
 	}
-	tmp := videoJobsTemp()
-	names, err := videoJobsCandidates(tmp, b.install)
+	var s videoJobsSweep
+	found, err := s.candidates(videoJobsTemp(), b.install)
 	if err != nil {
 		ErrorLogger.Printf("[%s] video sweep: reading the temp directory: %v", b.config.ID, err)
 		return
 	}
 	own := videoJobsParent(b.install)
-	var s videoJobsSweep
-	for _, name := range names {
-		path := filepath.Join(tmp, name)
-		s.sweep(path, path == own)
+	for _, c := range found {
+		s.sweep(c.path, c.info, c.path == own)
 	}
 	s.log(b.config.ID)
 }
 
-// videoJobsCandidates is the names in tmp that a video jobs' directory of
-// install's may have: videoJobsName followed by "-" and anything (each
-// process's, videoJobsDir), and videoJobsName alone (an install's before
-// H-C2 batch D1). It reads tmp's names a batch at a time and keeps these
-// alone, so a temp directory of many entries costs no more memory than
-// its candidates.
-func videoJobsCandidates(tmp, install string) ([]string, error) {
+// videoJobsCandidate is a video jobs' directory of the install's that the
+// sweep found in the temp directory, a directory of the bot's own, and its
+// os.Lstat as found (videoJobsSweep.candidates).
+type videoJobsCandidate struct {
+	path string
+	info fs.FileInfo
+}
+
+// videoJobsBatch is how many of the temp directory's names the sweep reads
+// at a time (videoJobsNames).
+const videoJobsBatch = 256
+
+// videoJobsNames reads the next batch of the temp directory's names from f,
+// videoJobsBatch at most (os.File.Readdirnames): a variable, so a test can
+// see what the sweep looked at before each batch.
+var videoJobsNames = func(f *os.File) ([]string, error) { return f.Readdirnames(videoJobsBatch) }
+
+// candidates is the video jobs' directories of install's in tmp that are
+// directories of the bot's own. A name such a directory may have is
+// videoJobsName followed by "-" and anything (each process's, videoJobsDir)
+// or videoJobsName alone (an install's before H-C2 batch D1). It reads
+// tmp's names a batch at a time (videoJobsNames) and looks at each such
+// name as it is read (candidate), keeping only directories of the bot's
+// own and counting the rest without keeping them (D1 round 2's R2-5), so
+// names planted in a shared temp directory cost the sweep no memory each,
+// and hide none of the install's.
+func (s *videoJobsSweep) candidates(tmp, install string) ([]videoJobsCandidate, error) {
 	f, err := os.Open(tmp) // #nosec G304 -- the temp directory (os.TempDir, or the test's), read for its names alone
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
 	name := videoJobsName(install)
-	var found []string
+	var found []videoJobsCandidate
 	for {
-		batch, err := f.Readdirnames(256)
+		batch, err := videoJobsNames(f)
 		for _, n := range batch {
 			if n == name || strings.HasPrefix(n, name+"-") {
-				found = append(found, n)
+				found = s.candidate(found, filepath.Join(tmp, n))
 			}
 		}
 		if errors.Is(err, io.EOF) {
@@ -966,32 +986,49 @@ func videoJobsCandidates(tmp, install string) ([]string, error) {
 	}
 }
 
+// candidate looks at path, a name in the temp directory a video jobs'
+// directory of the install's may have, by os.Lstat (no link followed),
+// and returns found with it added if it is a directory of the bot's own
+// (ownVideoJobsDir); one that is not (another user's, one of another
+// mode, a link, a file) is counted (planted), one gone meanwhile passed
+// over, and one that cannot be looked at counted as one that could not be
+// removed.
+func (s *videoJobsSweep) candidate(found []videoJobsCandidate, path string) []videoJobsCandidate {
+	info, err := os.Lstat(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return found // gone meanwhile
+	case err != nil:
+		s.parentsFailed++
+		return found
+	case ownVideoJobsDir(info) != nil:
+		s.planted++
+		return found
+	}
+	return append(found, videoJobsCandidate{path: path, info: info})
+}
+
 // videoJobsSweep counts what a sweep of the video jobs' directories did
 // (sweepStaleVideoJobs), for its one line.
 type videoJobsSweep struct {
 	removed, failed        int // stale video jobs' directories removed, and those that could not be
 	parents, parentsFailed int // earlier jobs' directories removed, emptied, and those that could not be
-	refused                int // jobs' directories not swept: not the bot's own, or changed as they were opened
+	planted                int // names a jobs' directory may have that are not the bot's own: another user's, of another mode, a link, a file
+	changed                int // jobs' directories of the bot's own that changed as they were opened: not swept
 }
 
-// sweep sweeps the video jobs' directory at path, a candidate found in the
-// temp directory, unless it is no directory of the bot's own or changed as
-// it was opened; own: it is this process's, which stays however empty.
-func (s *videoJobsSweep) sweep(path string, own bool) {
-	info, err := os.Lstat(path)
+// sweep sweeps the video jobs' directory at path, a candidate whose
+// os.Lstat as found is info (candidates), unless, as it is opened, it is
+// not the directory found (openVideoJobsDir): changed meanwhile, a race
+// with whoever changed it; own: it is this process's, which stays however
+// empty.
+func (s *videoJobsSweep) sweep(path string, info fs.FileInfo, own bool) {
+	dir, err := openVideoJobsDir(path, info)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return // gone meanwhile
-	case err == nil:
-		err = ownVideoJobsDir(info)
-	}
-	if err != nil {
-		s.refused++
-		return
-	}
-	dir, err := openVideoJobsDir(path, info)
-	if err != nil {
-		s.refused++
+	case err != nil:
+		s.changed++
 		return
 	}
 	empty := s.sweepJobs(dir)
@@ -1048,18 +1085,20 @@ func (s *videoJobsSweep) sweepJobs(dir *os.Root) bool {
 }
 
 // log logs what the sweep did, in one line, counts only, if it did or
-// found anything: as an error if anything could not be removed or was not
-// swept.
+// found anything: as an error if anything could not be removed, or a
+// directory of the bot's own changed as it was opened (a race); as
+// information otherwise, names not the bot's own among it, which anyone
+// may plant in a shared temp directory (D1 round 2's R2-5).
 func (s videoJobsSweep) log(bot string) {
 	if s == (videoJobsSweep{}) {
 		return
 	}
 	logger := InfoLogger
-	if s.failed > 0 || s.parentsFailed > 0 || s.refused > 0 {
+	if s.failed > 0 || s.parentsFailed > 0 || s.changed > 0 {
 		logger = ErrorLogger
 	}
-	logger.Printf("[%s] video sweep: %d stale video job directories removed, %d could not be; %d earlier video jobs' directories removed, %d could not be; %d not the bot's own, or changed as they were opened, not swept",
-		bot, s.removed, s.failed, s.parents, s.parentsFailed, s.refused)
+	logger.Printf("[%s] video sweep: %d stale video job directories removed, %d could not be; %d earlier video jobs' directories removed, %d could not be; %d names not the bot's own, not swept; %d of the bot's own changed as they were opened, not swept",
+		bot, s.removed, s.failed, s.parents, s.parentsFailed, s.planted, s.changed)
 }
 
 // dirNames is the names of the entries of dir itself.

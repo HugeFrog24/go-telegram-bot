@@ -227,7 +227,7 @@ func TestSweepStaleVideoJobs_LeavesOneOfAnotherModeOrUser(t *testing.T) { //NOSO
 	b, _, _, _ := videoTurnBot(t)
 	root := videoTempRoot
 	errs := captureErrors(t)
-	_ = captureInfo(t)
+	logged := captureInfo(t)
 	name := jobsDirName(b.install)
 	old := time.Now().Add(-2 * staleVideoJobAge)
 	open := filepath.Join(root, name+"-0755")
@@ -257,6 +257,7 @@ func TestSweepStaleVideoJobs_LeavesOneOfAnotherModeOrUser(t *testing.T) { //NOSO
 		assert.FileExists(t, foreignJob, "nothing in another user's is swept")
 		assert.DirExists(t, foreign, "and it stays")
 	}
-	assert.Contains(t, errs.String(), fmt.Sprintf("video sweep: 0 stale video job directories removed, 0 could not be; 0 earlier video jobs' directories removed, 0 could not be; %d not the bot's own, or changed as they were opened, not swept", refused))
-	assert.NotContains(t, errs.String(), "tgbot-", "counts only, never a name")
+	assert.Contains(t, logged.String(), fmt.Sprintf("video sweep: 0 stale video job directories removed, 0 could not be; 0 earlier video jobs' directories removed, 0 could not be; %d names not the bot's own, not swept; 0 of the bot's own changed as they were opened, not swept", refused))
+	assert.Empty(t, errs.String(), "names not the bot's own are logged as information (R2-5)")
+	assert.NotContains(t, logged.String(), "tgbot-", "counts only, never a name")
 }

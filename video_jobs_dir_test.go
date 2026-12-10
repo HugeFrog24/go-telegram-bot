@@ -310,7 +310,8 @@ func TestVideoJob_AVideoWhosePathNoLongerNamesTheFileWrittenIsNotWatched(t *test
 // (however empty and old), a young earlier one, an old one that still
 // holds a young job's directory, another install's, a link of such a name
 // (never followed: its target's stale job stays) and a file of one. It
-// logs one line, counts only, never a name.
+// logs one line, counts only, never a name: as information, the link and
+// the file counted as names not the bot's own (R2-5).
 func TestSweepStaleVideoJobs_TakesTheEarlierJobsDirectoriesOfTheInstall(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _, _, _ := videoTurnBot(t)
 	root := videoTempRoot
@@ -369,7 +370,8 @@ func TestSweepStaleVideoJobs_TakesTheEarlierJobsDirectoriesOfTheInstall(t *testi
 	}
 	all := logged.String() + errs.String()
 	assert.Equal(t, 1, strings.Count(all, "video sweep:"), "one line")
-	assert.Contains(t, errs.String(), fmt.Sprintf("video sweep: 2 stale video job directories removed, 0 could not be; 2 earlier video jobs' directories removed, 0 could not be; %d not the bot's own, or changed as they were opened, not swept", refused))
+	assert.Contains(t, logged.String(), fmt.Sprintf("video sweep: 2 stale video job directories removed, 0 could not be; 2 earlier video jobs' directories removed, 0 could not be; %d names not the bot's own, not swept; 0 of the bot's own changed as they were opened, not swept", refused))
+	assert.Empty(t, errs.String(), "nothing failed: no error")
 	assert.NotContains(t, all, "tgbot-", "counts only, never a name")
 	assert.NotContains(t, all, "video-job-")
 
@@ -501,10 +503,16 @@ func TestNewVideoJobDir_AParentSwappedAfterItsOpenGetsNothingByPath(t *testing.T
 	assert.Empty(t, atPath, "nothing written at the path")
 }
 
-// D1 round 2, R2-1 (the scoped review's SP6): names planted in the temp
-// directory cost the sweep no line each and hide no stale parent of the
-// install's: 3000 files of the install's prefix, then an earlier
-// process's stale parent named to sort last. One line; the real one goes.
+// D1 round 2, R2-1 and R2-5 (the scoped review's SP6, the blind review's
+// ZZ5): names planted in the temp directory cost the sweep no line each,
+// no entry kept each, and hide no stale parent of the install's: 3000
+// files of the install's prefix, then an earlier process's stale parent
+// named to sort last. The names are read a batch at a time, and each batch
+// looked at before the next is read (videoJobsNames' seam: before each
+// batch, every planted name of the batches before is counted); only the
+// bot's own directory is kept. The sweep takes the stale parent, in one
+// line, as information, the planted names counted; a sweep that meets
+// only those logs them as information again.
 func TestSweepStaleVideoJobs_PlantedNamesHideNoStaleParent(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _, _, _ := videoTurnBot(t)
 	root := videoTempRoot
@@ -522,12 +530,42 @@ func TestSweepStaleVideoJobs_PlantedNamesHideNoStaleParent(t *testing.T) { //NOS
 	require.NoError(t, os.Chmod(earlier, 0o700))
 	require.NoError(t, os.Chtimes(earlier, old, old))
 
+	var s videoJobsSweep
+	read, batches := 0, 0 // planted names read so far; batches read
+	prev := videoJobsNames
+	t.Cleanup(func() { videoJobsNames = prev })
+	videoJobsNames = func(f *os.File) ([]string, error) {
+		assert.Equal(t, read, s.planted, "batch %d: every planted name read before is looked at before it is read", batches)
+		batch, err := prev(f)
+		batches++
+		for _, n := range batch {
+			if strings.HasPrefix(n, name+"-") && n != filepath.Base(earlier) {
+				read++
+			}
+		}
+		return batch, err
+	}
+	found, err := s.candidates(root, b.install)
+	require.NoError(t, err)
+	assert.Greater(t, batches, planted/videoJobsBatch, "read a batch at a time")
+	assert.Equal(t, planted, s.planted, "every planted name counted")
+	require.Len(t, found, 1, "only the bot's own directory kept")
+	assert.Equal(t, earlier, found[0].path)
+	videoJobsNames = prev
+
 	b.sweepStaleVideoJobs()
 
 	assert.True(t, gone(job), "the stale job goes")
 	assert.True(t, gone(earlier), "and its emptied, stale parent")
 	all := logged.String() + errs.String()
 	assert.Equal(t, 1, strings.Count(all, "video sweep:"), "one line")
-	assert.Contains(t, errs.String(), fmt.Sprintf("video sweep: 1 stale video job directories removed, 0 could not be; 1 earlier video jobs' directories removed, 0 could not be; %d not the bot's own", planted))
+	assert.Contains(t, logged.String(), fmt.Sprintf("video sweep: 1 stale video job directories removed, 0 could not be; 1 earlier video jobs' directories removed, 0 could not be; %d names not the bot's own, not swept; 0 of the bot's own changed as they were opened, not swept", planted))
+	assert.Empty(t, errs.String(), "names not the bot's own are no error")
 	assert.NotContains(t, all, "tgbot-")
+
+	logged.Reset()
+	b.sweepStaleVideoJobs()
+	assert.Contains(t, logged.String(), fmt.Sprintf("video sweep: 0 stale video job directories removed, 0 could not be; 0 earlier video jobs' directories removed, 0 could not be; %d names not the bot's own, not swept; 0 of the bot's own changed as they were opened, not swept", planted),
+		"a sweep that met only names not the bot's own")
+	assert.Empty(t, errs.String(), "logs them as information")
 }

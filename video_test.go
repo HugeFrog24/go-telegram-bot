@@ -1214,7 +1214,8 @@ func TestVideoJobYoung_WithinStaleVideoJobAgeEitherSide(t *testing.T) { //NOSONA
 // counted, never named.
 func TestSweepStaleVideoJobs_SweepsNothingInADirectoryNotOfItsOwn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _, _, _ := videoTurnBot(t)
-	logged := captureErrors(t)
+	logged := captureInfo(t)
+	errs := captureErrors(t)
 	ageVideoJobs(t)
 	target := t.TempDir()
 	download := jobDirWith(t, filepath.Join(target, "video-job-555"))
@@ -1232,7 +1233,8 @@ func TestSweepStaleVideoJobs_SweepsNothingInADirectoryNotOfItsOwn(t *testing.T) 
 	assert.False(t, gone(parent), "the links stay")
 	assert.False(t, gone(planted))
 	assert.Contains(t, logged.String(), "video sweep: 0 stale video job directories removed, 0 could not be; "+
-		"0 earlier video jobs' directories removed, 0 could not be; 2 not the bot's own, or changed as they were opened, not swept")
+		"0 earlier video jobs' directories removed, 0 could not be; 2 names not the bot's own, not swept; 0 of the bot's own changed as they were opened, not swept")
+	assert.Empty(t, errs.String(), "names not the bot's own are logged as information (R2-5)")
 	assert.NotContains(t, logged.String(), "tgbot-", "counts only, never a name")
 }
 
@@ -1261,7 +1263,8 @@ func TestSweepStaleVideoJobs_SweepsNothingWhenTheDirectoryOpenedIsNotTheOneCheck
 	assert.FileExists(t, opened, "nothing in the directory opened is removed")
 	assert.FileExists(t, checked, "nor in the one checked")
 	assert.Contains(t, logged.String(), "video sweep: 0 stale video job directories removed, 0 could not be; "+
-		"0 earlier video jobs' directories removed, 0 could not be; 1 not the bot's own, or changed as they were opened, not swept")
+		"0 earlier video jobs' directories removed, 0 could not be; 0 names not the bot's own, not swept; 1 of the bot's own changed as they were opened, not swept",
+		"a race: an error (R2-5)")
 	assert.NotContains(t, counted.String(), "removed", "nothing is swept")
 }
 
