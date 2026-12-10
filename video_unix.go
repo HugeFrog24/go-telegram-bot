@@ -53,7 +53,9 @@ const videoTempLinks = 40
 // makes there, between the bot's check of a file and the tools' opening of
 // it by path (blind review hc2d1's ZZ1, ZZ2, ZZ3); on one accepted, only
 // root or the bot's user can change what the path names. The refusal names
-// the component and why: its owner, or that it is writable and not sticky.
+// the component and why: its owner, that it is writable and not sticky,
+// that it is no directory, or that the path holds more than videoTempLinks
+// links (an os.Lstat that fails names its path too).
 func videoTempRefused(tmp string) error {
 	if err := videoTempPathRefused(tmp); err != nil {
 		return fmt.Errorf("the temp directory %s: %w", tmp, err)

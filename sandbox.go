@@ -49,7 +49,7 @@ func (p botPaths) all() []string {
 
 // inputDirRefusal says why dir, which resolves to in, cannot be a run's
 // input directory, given the bot's places p, each resolved by real (links
-// followed), or returns nil; its entries are inputDirSafe's to count
+// followed), or returns nil; its entries are inputDirSafe's to check
 // (Ruling 16 item 4, Ruling 17). It must not be any of them, nor hold one
 // (a config file's target among them); it never lies beneath config/; and
 // beneath the working directory or data/ only as a video's own directory
@@ -112,7 +112,8 @@ func inputDirRefusal(dir, in string, p botPaths, real func(string) string) error
 // directory the sandbox lets a tool read: for where it lies among the bot's
 // own places (inputDirRefusal), and on Linux also for being / (a spec's
 // validate, on both sides of the re-exec), for holding anything but the
-// input, or for a failure to read it or to find the bot's places
+// input, for an input that is no regular file of the bot's user's (D1
+// round 2's R2-3), or for a failure to read it or to find the bot's places
 // (inputDirSafe, inputDirPlaced). A lookup whose video's directory is
 // refused says the video is no longer available (lookupFailure). Its text
 // begins each refusal's message, which reads "the input directory ...",
