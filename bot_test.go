@@ -549,7 +549,7 @@ func TestNewBot_VideoGate(t *testing.T) { //NOSONAR go:S100 -- underscore separa
 		b = videoGateBot(t, db, &VideoConfig{AllowUnsandboxed: true})
 		assert.False(t, b.videoOn())
 		assert.Nil(t, b.video)
-		assert.Contains(t, logged.String(), "[video_gate_bot] video: making the video jobs' directory: ")
+		assert.Contains(t, logged.String(), "[video_gate_bot] video: "+notADirectoryCause(notADir))
 		assert.Contains(t, logged.String(), "; video watching is off\n")
 		assert.Equal(t, 1, strings.Count(logged.String(), "video watching is off"), "one line")
 		assert.Empty(t, warned.String())

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -30,18 +32,108 @@ func ownedVideoJobsDir(info fs.FileInfo) error {
 	return nil
 }
 
+// videoTempLinks is how many links the walk of the temp directory's path
+// follows before it refuses it (videoTempRefused): Linux's own bound on a
+// path's lookup (MAXSYMLINKS), past which a link loop is refused too.
+const videoTempLinks = 40
+
 // videoTempRefused says why tmp, the temp directory the video jobs'
-// directories lie in (videoJobsTemp), is refused, or returns nil: one any
-// user may write that is not sticky (HC2-26), where anyone could rename or
-// replace what the bot makes in it. A link is followed, as macOS's /tmp
-// is one (os.Stat). One its group alone may write is not refused.
+// directories lie in (videoJobsTemp), is refused, or returns nil (HC2-26,
+// D1 round 2's R2-2): every component of its path, from / to tmp itself,
+// must be owned by root or the bot's user, and one that is a directory its
+// group or others may write must be sticky. A link is a component too,
+// owned by root or the bot's user, and every component of its target is
+// checked the same way, as the path's lookup resolves it (a relative
+// target from the link's directory, ".." from the directory resolved): so
+// macOS's /var/folders/…, through the root-owned link /var, is accepted,
+// as /tmp of root's (1777), Docker's tmpfs /tmp, systemd's PrivateTmp and a
+// 0700 directory of the bot's own are. More than videoTempLinks links, a
+// loop among them, is refused. On any other path a user other than root
+// and the bot's could rename or replace a directory on it, or what the bot
+// makes there, between the bot's check of a file and the tools' opening of
+// it by path (blind review hc2d1's ZZ1, ZZ2, ZZ3); on one accepted, only
+// root or the bot's user can change what the path names. The refusal names
+// the component and why: its owner, or that it is writable and not sticky.
 func videoTempRefused(tmp string) error {
-	info, err := os.Stat(tmp)
-	if err != nil {
-		return fmt.Errorf("the temp directory: %w", err)
+	if err := videoTempPathRefused(tmp); err != nil {
+		return fmt.Errorf("the temp directory %s: %w", tmp, err)
 	}
-	if mode := info.Mode(); mode&0o002 != 0 && mode&fs.ModeSticky == 0 {
-		return fmt.Errorf("the temp directory %s is writable by every user and not sticky", tmp)
+	return nil
+}
+
+// videoTempPathRefused walks tmp, an absolute path, from /, one component
+// at a time, each looked at by os.Lstat (videoTempComponentRefused); a
+// link's target's components are walked in its place.
+func videoTempPathRefused(tmp string) error {
+	if !filepath.IsAbs(tmp) {
+		return errors.New("not an absolute path")
+	}
+	cur := "/"
+	info, err := os.Lstat(cur)
+	if err != nil {
+		return err
+	}
+	if err := videoTempComponentRefused(cur, info); err != nil {
+		return err
+	}
+	rest := strings.Split(tmp, "/")
+	links := 0
+	for len(rest) > 0 {
+		name := rest[0]
+		rest = rest[1:]
+		switch name {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur) // cur holds no link: its parent is checked already
+			continue
+		}
+		next := filepath.Join(cur, name)
+		info, err := os.Lstat(next)
+		if err != nil {
+			return err
+		}
+		if err := videoTempComponentRefused(next, info); err != nil {
+			return err
+		}
+		if info.Mode()&fs.ModeSymlink == 0 {
+			cur = next
+			continue
+		}
+		if links++; links > videoTempLinks {
+			return fmt.Errorf("%s: more than %d links", next, videoTempLinks)
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return err
+		}
+		if filepath.IsAbs(target) {
+			cur = "/"
+		}
+		rest = append(strings.Split(target, "/"), rest...)
+	}
+	return nil
+}
+
+// videoTempComponentRefused says why path, a component of the temp
+// directory's path whose os.Lstat is info, is refused, or returns nil: it
+// must be owned by root or the bot's user, be a link or a directory, and,
+// a directory its group or others may write, be sticky.
+func videoTempComponentRefused(path string, info fs.FileInfo) error {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fmt.Errorf("%s: its owner cannot be read", path)
+	}
+	if uid := int64(st.Uid); uid != 0 && uid != int64(os.Getuid()) {
+		return fmt.Errorf("%s is owned by uid %d, neither root nor the bot's (%d)", path, uid, os.Getuid())
+	}
+	switch mode := info.Mode(); {
+	case mode&fs.ModeSymlink != 0:
+		return nil
+	case !mode.IsDir():
+		return fmt.Errorf("%s is not a directory", path)
+	case mode&0o022 != 0 && mode&fs.ModeSticky == 0:
+		return fmt.Errorf("%s is writable by its group or others and not sticky", path)
 	}
 	return nil
 }

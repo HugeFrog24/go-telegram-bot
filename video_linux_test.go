@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-telegram/bot/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -132,11 +133,142 @@ func TestNewBot_VideoOffWhenItsTempDirectoryAnyUserMayWriteIsNotSticky(t *testin
 	b := videoGateBot(t, setupTestDB(t), &VideoConfig{AllowUnsandboxed: true})
 
 	assert.False(t, b.videoOn())
-	assert.Contains(t, logged.String(), "[video_gate_bot] video: the temp directory "+tmp+" is writable by every user and not sticky; video watching is off")
+	assert.Contains(t, logged.String(), "[video_gate_bot] video: the temp directory "+tmp+": "+tmp+" is writable by its group or others and not sticky; video watching is off")
 	assert.Equal(t, 1, strings.Count(logged.String(), "video watching is off"), "one line")
 	entries, err := os.ReadDir(tmp)
 	require.NoError(t, err)
 	assert.Empty(t, entries, "nothing is made there")
+}
+
+// requireRootForOwners skips a test that needs another user to own a
+// directory or a link, where the test does not run as root (Docker's
+// ROOT=1 runs it).
+func requireRootForOwners(t *testing.T) {
+	t.Helper()
+	if os.Getuid() != 0 {
+		t.Skip("needs root, so another user can own a directory or a link: Docker's ROOT=1 runs it")
+	}
+}
+
+// chownedTo gives path, a directory or a link (not followed), to uid:gid,
+// and returns it.
+func chownedTo(t *testing.T, path string, uid, gid int) string {
+	t.Helper()
+	require.NoError(t, os.Lchown(path, uid, gid))
+	return path
+}
+
+// D1 round 2's R2-2, the owners' cases, as root (the bot's user, here):
+// every component of the temp directory's path, links and their targets'
+// components among them, must be owned by root or the bot's user. Another
+// user's sticky directory (blind review hc2d1's ZZ2), a directory of
+// another user's above, a link of another user's, and a root-owned link to
+// a directory of another user's are refused, naming the component and its
+// owner; a sticky directory of root's its group may write (1770), and a
+// path through a link of root's, are not.
+func TestVideoTempRefused_OwnersOtherThanRootAndTheBotsAreRefused(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	requireRootForOwners(t)
+	const other, group = 1001, 2000
+	owned := " is owned by uid 1001, neither root nor the bot's (0)"
+	for _, c := range []struct {
+		name string
+		make func(t *testing.T, base string) (tmp, component, why string)
+	}{
+		{"1777 of another user's (ZZ2)", func(t *testing.T, base string) (string, string, string) {
+			tmp := chownedTo(t, tempDirOf(t, base, "tmp", 0o777|fs.ModeSticky), other, other)
+			return tmp, tmp, owned
+		}},
+		{"1770 of root's, its group may write, sticky", func(t *testing.T, base string) (string, string, string) {
+			tmp := tempDirOf(t, base, "tmp", 0o770|fs.ModeSticky)
+			chownedTo(t, tmp, 0, group)
+			return tmp, "", ""
+		}},
+		{"0700 of root's beneath a directory of another user's", func(t *testing.T, base string) (string, string, string) {
+			theirs := chownedTo(t, tempDirOf(t, base, "theirs", 0o755), other, other)
+			return tempDirOf(t, theirs, "tmp", 0o700), theirs, owned
+		}},
+		{"through a link of root's", func(t *testing.T, base string) (string, string, string) {
+			tmp := tempDirOf(t, tempDirOf(t, base, "real", 0o755), "tmp", 0o700)
+			return linkOf(t, tmp, filepath.Join(base, "tmp-link")), "", ""
+		}},
+		{"through a link of another user's", func(t *testing.T, base string) (string, string, string) {
+			tmp := tempDirOf(t, tempDirOf(t, base, "real", 0o755), "tmp", 0o700)
+			link := chownedTo(t, linkOf(t, tmp, filepath.Join(base, "tmp-link")), other, other)
+			return link, link, owned
+		}},
+		{"through a link of root's to a directory of another user's", func(t *testing.T, base string) (string, string, string) {
+			theirs := chownedTo(t, tempDirOf(t, base, "theirs", 0o755), other, other)
+			tempDirOf(t, theirs, "tmp", 0o700)
+			return linkOf(t, filepath.Join(theirs, "tmp"), filepath.Join(base, "tmp-link")), theirs, owned
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			base := t.TempDir()
+			tmp, component, why := c.make(t, base)
+			err := videoTempRefused(tmp)
+			if component == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.EqualError(t, err, "the temp directory "+tmp+": "+component+why)
+		})
+	}
+}
+
+// D1 round 2's R2-2, as root: blind review hc2d1's three temp directories
+// whose path a local user could change (ZZ1: one of root's its group may
+// write, not sticky; ZZ2: a sticky one of another user's; ZZ3: a sticky one
+// of root's beneath a parent every user may write) are each refused, at
+// the startup check (videoJobsReady) and at the job: before its download,
+// "could not be processed", no sheet uploaded, the cause logged naming the
+// component and why, nothing made there.
+func TestVideoJob_TheBlindReviewsTempDirectoriesAreRefused(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	requireRootForOwners(t)
+	const other, group = 1001, 2000
+	for _, c := range []struct {
+		name string
+		make func(t *testing.T, base string) (tmp, component, why string)
+	}{
+		{"ZZ1: 0770 of root's, its group may write", func(t *testing.T, base string) (string, string, string) {
+			tmp := chownedTo(t, tempDirOf(t, base, "tmp", 0o770), 0, group)
+			return tmp, tmp, " is writable by its group or others and not sticky"
+		}},
+		{"ZZ2: 1777 of another user's", func(t *testing.T, base string) (string, string, string) {
+			tmp := chownedTo(t, tempDirOf(t, base, "tmp", 0o777|fs.ModeSticky), other, other)
+			return tmp, tmp, " is owned by uid 1001, neither root nor the bot's (0)"
+		}},
+		{"ZZ3: 1777 of root's beneath a parent every user may write", func(t *testing.T, base string) (string, string, string) {
+			parent := tempDirOf(t, base, "shared", 0o777)
+			return tempDirOf(t, parent, "tmp", 0o777|fs.ModeSticky), parent, " is writable by its group or others and not sticky"
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b, stub, _, files := videoTurnBot(t)
+			logged := captureInfo(t)
+			tools := standInVideoTools(t)
+			base := t.TempDir()
+			require.NoError(t, os.Chmod(base, 0o755))
+			tmp, component, why := c.make(t, base)
+			videoTempRoot = tmp // videoTurnBot's cleanup puts it back
+			asIfANewProcess(t)
+			want := "the temp directory " + tmp + ": " + component + why
+			assert.EqualError(t, videoJobsReady(b.install), want, "the startup check refuses it")
+
+			files.put("v54", standInClip)
+			b.handleUpdate(context.Background(), nil, privateVideo(54, "", models.Video{Duration: 5}))
+			waitAllIdle(t, b)
+
+			assert.Equal(t, []MediaNote{{TelegramMessageID: 54, Note: "[Video 0:05: not watched — could not be processed]"}},
+				rowOf(t, b, chatKey(ownerChat), 54).MediaNotes)
+			assert.Zero(t, files.gotten("v54"), "refused before its download")
+			assert.Zero(t, tools.probes.Load(), "no tool runs")
+			assert.Empty(t, stub.uploadedBodies(), "no sheet")
+			assert.Contains(t, logged.String(), "not watched: its temp directory: "+want)
+			entries, err := os.ReadDir(tmp)
+			require.NoError(t, err)
+			assert.Empty(t, entries, "nothing is made there")
+		})
+	}
 }
 
 // openFDs is how many files the process holds open (/proc/self/fd).

@@ -39,61 +39,164 @@ func TestOwnVideoJobsDir_OnUnix(t *testing.T) { //NOSONAR go:S100 -- underscore 
 	assert.NoError(t, ownVideoJobsDir(info), "a real directory of the bot's own")
 }
 
-// HC2-26 (blind Task 5 r2 M5's option): on Unix, a temp directory any user
-// may write that is not sticky is refused, as one where anyone could
-// rename or replace what the bot makes in it: the jobs' directory is not
-// made there (videoJobsDir), and the startup check refuses it too
-// (videoJobsReady). A link is followed, and what it leads to judged: a
-// link to one is refused, a link to a sticky one is not. A sticky one
-// (1777, as /tmp), the user's own (0700) and one its group may write
-// (0770) are not refused.
-func TestVideoJobsDir_RefusesATempDirectoryAnyUserMayWriteUnlessSticky(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+// HC2-26, D1 round 2's R2-2: on Unix, a temp directory on whose path a
+// user other than root and the bot's could change what the path names is
+// refused: every component, from / to the temp directory itself, owned by
+// root or the bot's user, and one its group or others may write, sticky.
+// The jobs' directory is not made there (videoJobsDir), the startup check
+// refuses it too (videoJobsReady), and the refusal names the component and
+// why. A link is followed, its target's every component judged: a link to
+// one refused is refused, a link to a sticky one, or a relative one through
+// "..", is not. A sticky one (1777, as /tmp) and the user's own (0700)
+// are not refused; one its group may write (0770, blind review hc2d1's ZZ1)
+// and one beneath a parent its group or others may write (ZZ3) are. The
+// owners' cases (another user's sticky one, ZZ2; a link of another
+// user's) need root: video_linux_test.go.
+func TestVideoJobsDir_RefusesATempPathItsGroupOrOthersCouldChange(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const writable = " is writable by its group or others and not sticky"
 	for _, c := range []struct {
-		name    string
-		mode    fs.FileMode
-		link    bool
-		refused bool
+		name string
+		// make makes the case's directories in base and returns the temp
+		// directory's path, and the component refused ("" for none) and why.
+		make func(t *testing.T, base string) (tmp, component, why string)
 	}{
-		{"0777", 0o777, false, true},
-		{"a link to one of 0777", 0o777, true, true},
-		{"1777", 0o777 | fs.ModeSticky, false, false},
-		{"a link to one of 1777 (as macOS's /tmp)", 0o777 | fs.ModeSticky, true, false},
-		{"0700", 0o700, false, false},
-		{"0770", 0o770, false, false},
+		{"0700", func(t *testing.T, base string) (string, string, string) {
+			return tempDirOf(t, base, "tmp", 0o700), "", ""
+		}},
+		{"1777", func(t *testing.T, base string) (string, string, string) {
+			return tempDirOf(t, base, "tmp", 0o777|fs.ModeSticky), "", ""
+		}},
+		{"1770, its group may write, sticky", func(t *testing.T, base string) (string, string, string) {
+			return tempDirOf(t, base, "tmp", 0o770|fs.ModeSticky), "", ""
+		}},
+		{"0777", func(t *testing.T, base string) (string, string, string) {
+			tmp := tempDirOf(t, base, "tmp", 0o777)
+			return tmp, tmp, writable
+		}},
+		{"0770, its group may write, not sticky (ZZ1)", func(t *testing.T, base string) (string, string, string) {
+			tmp := tempDirOf(t, base, "tmp", 0o770)
+			return tmp, tmp, writable
+		}},
+		{"0707, others may write, not sticky", func(t *testing.T, base string) (string, string, string) {
+			tmp := tempDirOf(t, base, "tmp", 0o707)
+			return tmp, tmp, writable
+		}},
+		{"0700 beneath a parent its group may write", func(t *testing.T, base string) (string, string, string) {
+			parent := tempDirOf(t, base, "shared", 0o770)
+			return tempDirOf(t, parent, "tmp", 0o700), parent, writable
+		}},
+		{"1777 beneath a parent every user may write (ZZ3)", func(t *testing.T, base string) (string, string, string) {
+			parent := tempDirOf(t, base, "shared", 0o777)
+			return tempDirOf(t, parent, "tmp", 0o777|fs.ModeSticky), parent, writable
+		}},
+		{"a link to one of 1777 (as macOS's /tmp)", func(t *testing.T, base string) (string, string, string) {
+			return linkOf(t, tempDirOf(t, base, "tmp", 0o777|fs.ModeSticky), filepath.Join(base, "tmp-link")), "", ""
+		}},
+		{"a link to one of 0777", func(t *testing.T, base string) (string, string, string) {
+			tmp := tempDirOf(t, base, "tmp", 0o777)
+			return linkOf(t, tmp, filepath.Join(base, "tmp-link")), tmp, writable
+		}},
+		{"a link to one of 0700 beneath a parent every user may write", func(t *testing.T, base string) (string, string, string) {
+			parent := tempDirOf(t, base, "shared", 0o777)
+			return linkOf(t, tempDirOf(t, parent, "tmp", 0o700), filepath.Join(base, "tmp-link")), parent, writable
+		}},
+		{"a relative link through \"..\"", func(t *testing.T, base string) (string, string, string) {
+			tempDirOf(t, tempDirOf(t, base, "real", 0o755), "tmp", 0o700)
+			links := tempDirOf(t, base, "links", 0o755)
+			return linkOf(t, "../real/tmp", filepath.Join(links, "tmp-link")), "", ""
+		}},
+		{"a relative link through \"..\" to one of 0770", func(t *testing.T, base string) (string, string, string) {
+			tmp := tempDirOf(t, tempDirOf(t, base, "real", 0o755), "tmp", 0o770)
+			links := tempDirOf(t, base, "links", 0o755)
+			return linkOf(t, "../real/tmp", filepath.Join(links, "tmp-link")), tmp, writable
+		}},
+		{"a file", func(t *testing.T, base string) (string, string, string) {
+			tmp := filepath.Join(base, "tmp")
+			require.NoError(t, os.WriteFile(tmp, nil, 0o600))
+			return tmp, tmp, " is not a directory"
+		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			tmp := filepath.Join(t.TempDir(), "tmp")
-			require.NoError(t, os.Mkdir(tmp, 0o700))
-			require.NoError(t, os.Chmod(tmp, c.mode)) // past the umask
-			root := tmp
-			if c.link {
-				root = filepath.Join(t.TempDir(), "tmp-link")
-				require.NoError(t, os.Symlink(tmp, root))
-			}
+			base := t.TempDir()
+			tmp, component, why := c.make(t, base)
 			prev := videoTempRoot
-			videoTempRoot = root
+			videoTempRoot = tmp
 			t.Cleanup(func() { videoTempRoot = prev })
 			asIfANewProcess(t)
 
+			refusal := videoTempRefused(tmp)
 			_, _, err := videoJobsDir("0123456789abcdef")
 			readyErr := videoJobsReady("0123456789abcdef")
-			if !c.refused {
+			if component == "" {
+				assert.NoError(t, refusal)
 				assert.NoError(t, err)
 				assert.NoError(t, readyErr)
 				return
 			}
-			assert.ErrorContains(t, err, "the temp directory "+root+" is writable by every user and not sticky")
-			assert.ErrorContains(t, readyErr, "is writable by every user and not sticky")
-			entries, err := os.ReadDir(tmp)
-			require.NoError(t, err)
-			assert.Empty(t, entries, "nothing is made in it")
+			want := "the temp directory " + tmp + ": " + component + why
+			assert.EqualError(t, refusal, want)
+			assert.EqualError(t, err, want)
+			assert.EqualError(t, readyErr, want)
+			if info, err := os.Stat(tmp); err == nil && info.IsDir() {
+				entries, err := os.ReadDir(tmp)
+				require.NoError(t, err)
+				assert.Empty(t, entries, "nothing is made in it")
+			}
 		})
 	}
 }
 
+// tempDirOf makes the directory name in parent, of mode mode (past the
+// umask), and returns its path.
+func tempDirOf(t *testing.T, parent, name string, mode fs.FileMode) string {
+	t.Helper()
+	dir := filepath.Join(parent, name)
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	require.NoError(t, os.Chmod(dir, mode))
+	return dir
+}
+
+// linkOf makes a symbolic link at link to target, and returns link.
+func linkOf(t *testing.T, target, link string) string {
+	t.Helper()
+	require.NoError(t, os.Symlink(target, link))
+	return link
+}
+
+// HC2-26, D1 round 2's R2-2: a temp directory's path reached through a
+// chain of links is walked through each of them up to 40 (videoTempLinks,
+// Linux's own bound): 40 are followed, the 41st refused, as a loop is
+// (TestVideoTempRefused_ALinkLoopIsRefused).
+func TestVideoTempRefused_FollowsLinksUpTo40(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	base := t.TempDir()
+	tempDirOf(t, base, "tmp", 0o700)
+	prev := "tmp"
+	for i := 1; i <= videoTempLinks+1; i++ {
+		name := fmt.Sprintf("link%02d", i)
+		linkOf(t, prev, filepath.Join(base, name)) // each relative, to the one before
+		prev = name
+	}
+	assert.NoError(t, videoTempRefused(filepath.Join(base, "link40")), "40 links followed")
+	link41 := filepath.Join(base, "link41")
+	assert.EqualError(t, videoTempRefused(link41),
+		"the temp directory "+link41+": "+filepath.Join(base, "link01")+": more than 40 links")
+}
+
+// HC2-26, D1 round 2's R2-2: a temp directory's path through a loop of
+// links is refused once it followed 40 of them, not walked forever.
+func TestVideoTempRefused_ALinkLoopIsRefused(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	base := t.TempDir()
+	linkOf(t, filepath.Join(base, "b"), filepath.Join(base, "a"))
+	linkOf(t, "a", filepath.Join(base, "b"))
+	tmp := filepath.Join(base, "a", "tmp")
+	err := videoTempRefused(tmp)
+	assert.ErrorContains(t, err, "the temp directory "+tmp+": ")
+	assert.ErrorContains(t, err, ": more than 40 links")
+}
+
 // HC2-26: a video job whose temp directory any user may write, not sticky,
 // is refused before its download, "could not be processed", the cause
-// logged, and nothing is made there.
+// logged, naming the component and why (R2-2), and nothing is made there.
 func TestVideoJob_ARefusedTempDirectoryIsCouldNotBeProcessed(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, stub, _, files := videoTurnBot(t)
 	logged := captureInfo(t)
@@ -106,7 +209,7 @@ func TestVideoJob_ARefusedTempDirectoryIsCouldNotBeProcessed(t *testing.T) { //N
 	assert.Equal(t, []MediaNote{{TelegramMessageID: 53, Note: "[Video 0:05: not watched — could not be processed]"}},
 		rowOf(t, b, chatKey(ownerChat), 53).MediaNotes)
 	assert.Zero(t, files.gotten("v53"), "refused before its download")
-	assert.Contains(t, logged.String(), "not watched: its temp directory: the temp directory "+videoTempRoot+" is writable by every user and not sticky")
+	assert.Contains(t, logged.String(), "not watched: its temp directory: the temp directory "+videoTempRoot+": "+videoTempRoot+" is writable by its group or others and not sticky")
 	entries, err := os.ReadDir(videoTempRoot)
 	require.NoError(t, err)
 	assert.Empty(t, entries)

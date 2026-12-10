@@ -154,6 +154,17 @@ func TestNewVideoJobDir_RefusesAJobsDirectoryThatChangedAsItWasOpened(t *testing
 	requireJobsFree(t, b)
 }
 
+// notADirectoryCause is the cause logged for a temp directory that is a
+// file, path: on Unix the walk of its path refuses it (videoTempRefused,
+// D1 round 2's R2-2); on Windows, which checks no temp path, the making
+// of the jobs' directory in it fails.
+func notADirectoryCause(path string) string {
+	if onWindows() {
+		return "making the video jobs' directory: "
+	}
+	return "the temp directory " + path + ": " + path + " is not a directory"
+}
+
 // HC2-26: a temp directory where no video jobs' directory can be made
 // (here a file) fails each video job before its download, "could not be
 // processed", the cause logged; nothing falls back elsewhere.
@@ -172,7 +183,7 @@ func TestVideoJob_ATempDirectoryNoneCanBeMadeInIsCouldNotBeProcessed(t *testing.
 	assert.Equal(t, []MediaNote{{TelegramMessageID: 54, Note: "[Video 0:05: not watched — could not be processed]"}},
 		rowOf(t, b, chatKey(ownerChat), 54).MediaNotes)
 	assert.Zero(t, files.gotten("v54"), "refused before its download")
-	assert.Contains(t, logged.String(), "not watched: its temp directory: making the video jobs' directory: ")
+	assert.Contains(t, logged.String(), "not watched: its temp directory: "+notADirectoryCause(notADir))
 	assert.NotContains(t, logged.String(), "SECRET")
 	assert.Empty(t, videoJobsParent(b.install), "none was made")
 	assert.Len(t, stub.requestBetas(), 1, "the note is answered")

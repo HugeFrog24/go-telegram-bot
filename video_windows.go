@@ -18,7 +18,7 @@ func ownedVideoJobsDir(info fs.FileInfo) error {
 	return nil
 }
 
-// videoTempRefused refuses no temp directory on Windows (on Unix, one any
-// user may write that is not sticky): the one os.TempDir names is the
-// user's own.
+// videoTempRefused refuses no temp directory on Windows (on Unix, one whose
+// path a user other than root and the bot's could change): the one
+// os.TempDir names is the user's own.
 func videoTempRefused(string) error { return nil }

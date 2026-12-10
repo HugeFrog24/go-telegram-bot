@@ -653,10 +653,10 @@ func videoJobsParent(install string) string {
 // bot's own, is made again under a new random name, the way the first was,
 // never by reusing the name it had, which anyone who saw it in a shared
 // temp directory could take first. Before anything, the temp directory
-// itself must not be refused (videoTempRefused: on Unix, one every user may
-// write that is not sticky). It returns why the jobs cannot have one
-// otherwise: they then refuse every video ("could not be processed"), and
-// never fall back to the shared temp directory.
+// itself must not be refused (videoTempRefused: on Unix, one whose path a
+// user other than root and the bot's could change). It returns why the
+// jobs cannot have one otherwise: they then refuse every video ("could not
+// be processed"), and never fall back to the shared temp directory.
 func videoJobsDir(install string) (string, fs.FileInfo, error) {
 	tmp := videoJobsTemp()
 	if err := videoTempRefused(tmp); err != nil {
@@ -785,8 +785,12 @@ func newVideoJobDir(install string) (*videoJobDir, error) {
 // into the directory made, wherever it was moved meanwhile. It returns the
 // path the tools are given, once it checked that path names the file
 // written (os.Lstat, os.SameFile): one that does not, as when the job's
-// directory was swapped for another, is an error, so the job fails as a
-// failed download does, and no tool reads what the bot did not write.
+// directory was swapped for another before the check, is an error, so the
+// job fails as a failed download does. The tools then open that path
+// themselves (passing them the open file is batch I's): what it names
+// could change after the check, but on Unix only by root or the bot's own
+// user, as the temp directory's path lets no one else change it
+// (videoTempRefused, D1 round 2's R2-2).
 func (d *videoJobDir) write(data []byte) (string, error) {
 	if err := writeVideoFile(d.root, videoDownloadName, data); err != nil {
 		return "", err
@@ -824,12 +828,13 @@ func (d *videoJobDir) close() {
 // videoJobsReady says why install's video jobs could not make their
 // directories, or returns nil: the startup check of a bot with video on
 // (resolveVideo). It makes their parent (videoJobsDir; on Unix, a temp
-// directory every user may write that is not sticky is refused there:
-// videoTempRefused) and a job's directory in it, which must lie where the
-// sandbox's input-directory guard lets the tools read it, as each job's
-// directory is checked (inputDirPlaced: a TMPDIR beneath the bot's own
-// directories is refused there), then removes that directory again.
-// Without it, every video would be "could not be processed".
+// directory whose path a user other than root and the bot's could change
+// is refused there: videoTempRefused) and a job's directory in it, which
+// must lie where the sandbox's input-directory guard lets the tools read
+// it, as each job's directory is checked (inputDirPlaced: a TMPDIR beneath
+// the bot's own directories is refused there), then removes that
+// directory again. Without it, every video would be "could not be
+// processed".
 func videoJobsReady(install string) error {
 	dir, err := newVideoJobDir(install)
 	if err != nil {
