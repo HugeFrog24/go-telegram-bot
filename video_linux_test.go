@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -269,6 +270,60 @@ func TestVideoJob_TheBlindReviewsTempDirectoriesAreRefused(t *testing.T) { //NOS
 			assert.Empty(t, entries, "nothing is made there")
 		})
 	}
+}
+
+// D1 round 2's R2-3 (blind review hc2d1's ZZ7): the job's directory
+// swapped after the probe, by the bot's own user here (what is shown is
+// what the guard does with what the tools would be given, not who may
+// swap: R2-2 lets no one else), for a directory of the same name whose
+// media is a link to a video outside it, as another chat's in the store
+// would be. The guard (inputDirSafe) refuses the swapped-in directory
+// before the later runs (the keyframe scan, the render) begin, whether or
+// not Landlock runs: its refusal is what is logged, no sheet is uploaded,
+// and the video "could not be processed".
+func TestVideoJob_ASwappedInLinkedMediaIsRefusedBeforeTheToolsRun(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	requireFFmpeg(t)
+	b, stub, _, files := videoTurnBot(t)
+	logged := captureInfo(t)
+	_ = captureErrors(t)
+	user, err := os.ReadFile(ffmpegFixture(t, mp4Args...))
+	require.NoError(t, err)
+	secret := filepath.Join(t.TempDir(), "video.mp4")
+	require.NoError(t, os.WriteFile(secret, user, 0o600))
+	evil := t.TempDir()
+	var once sync.Once
+	var guard, swapErr error
+	var swapped string
+	probe := videoProbe
+	t.Cleanup(func() { videoProbe = probe })
+	videoProbe = func(ctx context.Context, path, kind string) (mediaProbe, error) {
+		p, err := probe(ctx, path, kind) // the real probe, of the download
+		once.Do(func() {
+			jobDir := filepath.Dir(path)
+			jobs := filepath.Dir(jobDir)
+			swapped = path
+			swapErr = errors.Join(os.Mkdir(filepath.Join(evil, filepath.Base(jobDir)), 0o700),
+				os.Symlink(secret, filepath.Join(evil, filepath.Base(jobDir), videoDownloadName)),
+				os.Rename(jobs, jobs+".moved"), os.Symlink(evil, jobs))
+			guard = inputDirSafe(jobDir)
+		})
+		return p, err
+	}
+	files.put("v93", user)
+	b.getOrCreateChatMemory(chatKey(ownerChat))
+
+	b.handleUpdate(context.Background(), nil, privateVideo(93, "what is this?", models.Video{Duration: 3}))
+	waitAllIdle(t, b)
+
+	require.NoError(t, swapErr)
+	refusal := "the input directory " + filepath.Dir(swapped) + " holds " + swapped + ", a link, not a regular file"
+	require.ErrorIs(t, guard, errInputDirRefused)
+	assert.EqualError(t, guard, refusal, "the guard refuses the swapped-in directory")
+	assert.Empty(t, stub.uploadedBodies(), "no sheet")
+	assert.Equal(t, []MediaNote{{TelegramMessageID: 93, Note: "[Video 0:03, " + videoSizeMB(int64(len(user))) + " MB: not watched — could not be processed]"}},
+		rowOf(t, b, chatKey(ownerChat), 93).MediaNotes)
+	assert.Contains(t, logged.String(), "its sheet failed: ")
+	assert.Contains(t, logged.String(), refusal, "the render refused by the guard, before it ran")
 }
 
 // openFDs is how many files the process holds open (/proc/self/fd).

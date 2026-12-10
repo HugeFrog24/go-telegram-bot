@@ -1754,6 +1754,63 @@ func TestInputDirSafe_EveryRefusalIsTheSentinel(t *testing.T) { //NOSONAR go:S10
 	assert.ErrorIs(t, inputDirSafe(gone), fs.ErrNotExist, "a directory gone is still that too")
 }
 
+// D1 round 2's R2-3 (blind review hc2d1's ZZ7): the input directory's one
+// entry, looked at by os.Lstat, must be a regular file of the bot's user's.
+// A link (here to a regular file of the bot's outside the directory, which
+// os.Stat would pass), a directory and a named pipe are refused, each
+// wrapping errInputDirRefused and naming the entry and what it is; a
+// regular file of the bot's is not. Where the test runs as root (Docker's
+// ROOT=1), a regular file of another user's and a device are refused too.
+func TestInputDirSafe_RefusesAnEntryNotARegularFileOfTheBots(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	root := t.TempDir()
+	prev := botPathsOf
+	t.Cleanup(func() { botPathsOf = prev })
+	botPathsOf = func() (botPaths, error) {
+		return botPaths{wd: root, config: filepath.Join(root, "config"), data: filepath.Join(root, "data"),
+			videos: filepath.Join(root, "data", "videos")}, nil
+	}
+	outside := writeFake(t, t.TempDir(), "video.mp4", "another chat's video")
+	type entry struct {
+		name string
+		make func(media string) error
+		says string // what the entry is, or "" for none refused
+	}
+	cases := []entry{
+		{"a regular file of the bot's", func(media string) error { return os.WriteFile(media, []byte("the input"), 0o600) }, ""},
+		{"a link to a regular file of the bot's outside", func(media string) error { return os.Symlink(outside, media) }, ", a link, not a regular file"},
+		{"a directory", func(media string) error { return os.Mkdir(media, 0o700) }, ", a directory, not a regular file"},
+		{"a named pipe", func(media string) error { return syscall.Mkfifo(media, 0o600) }, ", a named pipe, not a regular file"},
+	}
+	if os.Getuid() == 0 {
+		cases = append(cases,
+			entry{"a regular file of another user's", func(media string) error {
+				return errors.Join(os.WriteFile(media, []byte("theirs"), 0o644), os.Lchown(media, 1001, 1001))
+			}, ", owned by uid 1001, not the bot's 0"},
+			entry{"a device", func(media string) error { return unix.Mknod(media, unix.S_IFCHR|0o600, int(unix.Mkdev(1, 3))) }, ", a device, not a regular file"})
+	} else {
+		t.Log("not root: no file of another user's, nor a device, can be made here; those cases run as root")
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			media := filepath.Join(dir, "media")
+			if err := c.make(media); err != nil {
+				if c.name == "a device" {
+					t.Skipf("no device can be made here: %v", err)
+				}
+				require.NoError(t, err)
+			}
+			err := inputDirSafe(dir)
+			if c.says == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorIs(t, err, errInputDirRefused)
+			assert.EqualError(t, err, "the input directory "+dir+" holds "+media+c.says)
+		})
+	}
+}
+
 // R2-5 (scoped hc2b1 finding 5): a spec's refusal of / as its input
 // directory (validate, which both sides of the re-exec run) wraps
 // errInputDirRefused too, its message as it was, so every refusal of a

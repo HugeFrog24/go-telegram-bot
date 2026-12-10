@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -181,8 +182,15 @@ func newSandboxSpec(dir, font, tool string, cpu, nice int, memory uint64) (sandb
 
 // inputDirSafe says why dir cannot be a run's input directory, which the
 // sandbox lets the tool read, or returns nil (Ruling 16 item 4, Ruling 17):
-// where it lies (inputDirPlaced); and it must hold exactly one entry, the
-// input. Every refusal wraps errInputDirRefused.
+// where it lies (inputDirPlaced); it must hold exactly one entry, the
+// input; and that entry, looked at by os.Lstat, must be a regular file
+// owned by the bot's user (D1 round 2's R2-3): no link, which would lead
+// the tool to a file outside, nor a directory, a named pipe, a device or a
+// socket. Every input the bot gives a tool is a file it wrote itself: a
+// video job's download (writeVideoFile, through the job's os.Root), a
+// stored video (writeVideoFile), the self-test's clip and the version
+// check's empty file (os.WriteFile). Every refusal wraps
+// errInputDirRefused.
 func inputDirSafe(dir string) error {
 	if err := inputDirPlaced(dir); err != nil {
 		return err
@@ -194,7 +202,41 @@ func inputDirSafe(dir string) error {
 	if len(entries) != 1 {
 		return fmt.Errorf("%w %s holds %d entries, not only the input", errInputDirRefused, dir, len(entries))
 	}
+	path := filepath.Join(dir, entries[0].Name())
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("%w %s: %w", errInputDirRefused, dir, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w %s holds %s, %s, not a regular file", errInputDirRefused, dir, path, inputEntryKind(info.Mode()))
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int64(st.Uid) != int64(os.Getuid()) {
+		owner := "an owner that cannot be read"
+		if ok {
+			owner = fmt.Sprintf("uid %d", st.Uid)
+		}
+		return fmt.Errorf("%w %s holds %s, owned by %s, not the bot's %d", errInputDirRefused, dir, path, owner, os.Getuid())
+	}
 	return nil
+}
+
+// inputEntryKind names what an input directory's entry of mode mode is,
+// one that is no regular file (inputDirSafe).
+func inputEntryKind(mode fs.FileMode) string {
+	switch {
+	case mode&fs.ModeSymlink != 0:
+		return "a link"
+	case mode.IsDir():
+		return "a directory"
+	case mode&fs.ModeNamedPipe != 0:
+		return "a named pipe"
+	case mode&fs.ModeDevice != 0:
+		return "a device"
+	case mode&fs.ModeSocket != 0:
+		return "a socket"
+	}
+	return "an entry of another kind"
 }
 
 // inputDirPlaced says why dir cannot be a run's input directory where it
