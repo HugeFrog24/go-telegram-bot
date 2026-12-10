@@ -234,6 +234,38 @@ func TestSheetUploads_AFailedUploadGivesItsTokenBack(t *testing.T) { //NOSONAR g
 	requireJobsFree(t, b)
 }
 
+// An upload that panics while it holds its token, after a wait for it
+// (here in its message's check, asked again once the wait ended with a
+// token), gives the token back as it unwinds, as every other way out does,
+// and uploads nothing (batch C3's scoped review, S2 and survivor M1).
+func TestSheetUploads_APanicAfterTheWaitGivesItsTokenBack(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, stub, _, _ := videoTurnBot(t)
+	logged := captureInfoLocked(t)
+	release := holdSlots(t, sheetUploadTokens)
+	checks := 0
+	done := make(chan any, 1)
+	go func() {
+		defer func() { done <- recover() }()
+		_, _ = b.uploadLimited(context.Background(), Message{ID: 8}, 903, []byte{0xFF, 0xD8, 0xFF, 0xD9}, func() error {
+			checks++
+			if checks == 2 { // the check asked again after the wait
+				panic("simulated: the check after the wait")
+			}
+			return nil
+		})
+	}()
+	awaitUploadWait(t, logged, 903)
+	<-sheetUploadTokens // one of the uploads in flight ends: the waiter takes its token
+	r := await(t, (<-chan any)(done), "the waiter's panic")
+
+	require.NotNil(t, r, "it panicked")
+	assert.Equal(t, 2, checks, "in the check asked again after the wait")
+	assert.Zero(t, stub.uploadCount(), "nothing uploaded")
+	assert.Equal(t, maxSheetUploads-1, len(sheetUploadTokens), "its token went back: only the 3 still held here are")
+	release()
+	requireJobsFree(t, b)
+}
+
 // An album video's not-watched picture waits for the same tokens, and
 // uploads once one is given back.
 func TestSheetUploads_ANotWatchedPictureTakesTheSameLimit(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
