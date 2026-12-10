@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -369,4 +370,153 @@ func TestSweepStaleVideoJobs_TakesTheEarlierJobsDirectoriesOfTheInstall(t *testi
 	}
 	b.sweepStaleVideoJobs()
 	assert.Empty(t, logged.String()+errs.String(), "nothing left to sweep: nothing logged")
+}
+
+// D1 round 2, R2-1 (the scoped review's SP1, ruling 2): an earlier
+// process's jobs' directory, empty, is judged by videoJobYoung as the job
+// entries are: stamped 10 days ahead of the clock it goes, 10 minutes ahead
+// it stays.
+func TestSweepStaleVideoJobs_JudgesAnEarlierJobsDirectoryStampedAheadAsItsJobs(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _, _, _ := videoTurnBot(t)
+	root := videoTempRoot
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	asIfANewProcess(t)
+	name := jobsDirName(b.install)
+	now := time.Now()
+	far := filepath.Join(root, name+"-far")
+	soon := filepath.Join(root, name+"-soon")
+	for p, at := range map[string]time.Time{far: now.Add(240 * time.Hour), soon: now.Add(10 * time.Minute)} {
+		require.NoError(t, os.Mkdir(p, 0o700))
+		require.NoError(t, os.Chmod(p, 0o700))
+		require.NoError(t, os.Chtimes(p, at, at))
+	}
+
+	b.sweepStaleVideoJobs()
+
+	assert.True(t, gone(far), "an empty earlier jobs' directory stamped 10 days ahead goes")
+	assert.DirExists(t, soon, "one stamped 10 minutes ahead stays")
+}
+
+// D1 round 2, R2-1 (the scoped review's SP2, ruling 3): the record's mutex
+// is held across the check and the making again, so jobs of one process
+// that find the parent gone at once make one new parent, not one each.
+func TestVideoJobsDir_JobsOfOneProcessMakeOneParentAgain(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	root := useVideoTempRoot(t)
+	asIfANewProcess(t)
+	const install = "0123456789abcdef"
+	for round := range 5 {
+		first, _, err := videoJobsDir(install)
+		require.NoError(t, err)
+		require.NoError(t, os.Remove(first))
+		const n = 32
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		got := make([]string, n)
+		errs := make([]error, n)
+		for i := range n {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				got[i], _, errs[i] = videoJobsDir(install)
+			}()
+		}
+		close(start)
+		wg.Wait()
+		for i := range n {
+			require.NoError(t, errs[i])
+			assert.Equal(t, got[0], got[i], "round %d: every job of the process the same parent", round)
+		}
+		entries, err := os.ReadDir(root)
+		require.NoError(t, err)
+		require.Len(t, entries, 1, "round %d: one parent made again, not one a job", round)
+	}
+}
+
+// D1 round 2, R2-1 (the scoped review's SP3, ruling 5): the jobs' directory
+// swapped for a plain directory after the job opened it and before it
+// makes its own in it (the name's seam runs there). The job's directory is
+// made and opened through the parent's Root, in the directory opened;
+// nothing is made at the path; the write lands there too, and the
+// post-write check refuses the path. On Windows a directory held open as a
+// Root cannot be renamed (os.OpenRoot shares no delete), so the swap itself
+// is refused there and the test skips, saying so: that refusal is no test
+// of the Root (the scoped review's F5).
+func TestNewVideoJobDir_AParentSwappedAfterItsOpenGetsNothingByPath(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	useVideoTempRoot(t)
+	asIfANewProcess(t)
+	const install = "0123456789abcdef"
+	parent, _, err := videoJobsDir(install)
+	require.NoError(t, err)
+	moved := parent + "-moved"
+	prev := newVideoJobDirName
+	t.Cleanup(func() { newVideoJobDirName = prev })
+	var swapErr error
+	newVideoJobDirName = func() string {
+		newVideoJobDirName = prev // once
+		if swapErr = os.Rename(parent, moved); swapErr == nil {
+			swapErr = os.Mkdir(parent, 0o700) // a plain directory in its place
+		}
+		return prev()
+	}
+
+	dir, err := newVideoJobDir(install)
+	if swapErr != nil && onWindows() {
+		t.Logf("Windows: the jobs' directory held open as a Root could not be renamed: %v", swapErr)
+		if dir != nil {
+			_ = dir.remove()
+			dir.close()
+		}
+		t.Skip("the swap itself is refused on Windows (os.OpenRoot shares no delete): no test of the Root here")
+	}
+	require.NoError(t, swapErr)
+	require.NoError(t, err, "the job's directory is made and opened through the parent's Root")
+	t.Cleanup(func() { _ = dir.remove(); dir.close() })
+	madeIn, err := os.ReadDir(moved)
+	require.NoError(t, err)
+	assert.Len(t, madeIn, 1, "made in the directory opened")
+	atPath, err := os.ReadDir(parent)
+	require.NoError(t, err)
+	assert.Empty(t, atPath, "nothing made at the path")
+
+	_, err = dir.write([]byte("the sender's bytes"))
+	assert.ErrorContains(t, err, "its path no longer names the file written")
+	data, err := os.ReadFile(filepath.Join(moved, dir.name, videoDownloadName))
+	require.NoError(t, err)
+	assert.Equal(t, "the sender's bytes", string(data), "the write lands in the directory opened")
+	atPath, err = os.ReadDir(parent)
+	require.NoError(t, err)
+	assert.Empty(t, atPath, "nothing written at the path")
+}
+
+// D1 round 2, R2-1 (the scoped review's SP6): names planted in the temp
+// directory cost the sweep no line each and hide no stale parent of the
+// install's: 3000 files of the install's prefix, then an earlier
+// process's stale parent named to sort last. One line; the real one goes.
+func TestSweepStaleVideoJobs_PlantedNamesHideNoStaleParent(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _, _, _ := videoTurnBot(t)
+	root := videoTempRoot
+	logged := captureInfo(t)
+	errs := captureErrors(t)
+	asIfANewProcess(t)
+	name := jobsDirName(b.install)
+	const planted = 3000
+	for i := range planted {
+		require.NoError(t, os.WriteFile(filepath.Join(root, fmt.Sprintf("%s-%04d", name, i)), nil, 0o600))
+	}
+	earlier := filepath.Join(root, name+"-zzzz")
+	job := staleDir(t, filepath.Join(earlier, "video-job-z"))
+	old := time.Now().Add(-2 * staleVideoJobAge)
+	require.NoError(t, os.Chmod(earlier, 0o700))
+	require.NoError(t, os.Chtimes(earlier, old, old))
+
+	b.sweepStaleVideoJobs()
+
+	assert.True(t, gone(job), "the stale job goes")
+	assert.True(t, gone(earlier), "and its emptied, stale parent")
+	all := logged.String() + errs.String()
+	assert.Equal(t, 1, strings.Count(all, "video sweep:"), "one line")
+	assert.Contains(t, errs.String(), fmt.Sprintf("video sweep: 1 stale video job directories removed, 0 could not be; 1 earlier video jobs' directories removed, 0 could not be; %d not the bot's own", planted))
+	assert.NotContains(t, all, "tgbot-")
 }
