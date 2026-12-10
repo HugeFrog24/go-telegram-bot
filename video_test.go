@@ -50,7 +50,7 @@ func TestWatchableMedia(t *testing.T) {
 		"a round video": {models.Message{VideoNote: &models.VideoNote{FileID: "n", FileSize: 9, Duration: 3}},
 			watchable{Kind: "video_note", FileID: "n", FileSize: 9, Duration: 3}, true},
 		"a video file":            {models.Message{Document: &models.Document{FileID: "d", MimeType: "video/mp4", FileSize: 4}}, watchable{Kind: "document", FileID: "d", FileSize: 4}, true},
-		"a GIF file":              {models.Message{Document: &models.Document{FileID: "g", MimeType: "image/gif"}}, watchable{Kind: "document", FileID: "g"}, true},
+		"a GIF file":              {models.Message{Document: &models.Document{FileID: "g", MimeType: "image/gif"}}, watchable{Kind: "document", FileID: "g", GIF: true}, true},
 		"a video file, its case":  {models.Message{Document: &models.Document{FileID: "d", MimeType: " Video/WebM; codecs=vp9"}}, watchable{Kind: "document", FileID: "d"}, true},
 		"a PDF":                   {models.Message{Document: &models.Document{FileID: "p", MimeType: "application/pdf"}}, watchable{}, false},
 		"a document of no type":   {models.Message{Document: &models.Document{FileID: "p"}}, watchable{}, false},

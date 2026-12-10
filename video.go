@@ -1249,6 +1249,9 @@ type watchable struct {
 	// every note on it gives it (noteSize, R2-2); everything else goes by
 	// the quality's file and size.
 	Original int64
+	// GIF: a video file (a document) whose MIME type is image/gif
+	// (gifMIME), which a note on it names a "GIF file" (noteKind, HC2-29).
+	GIF bool
 }
 
 // watchableMedia is msg's media the bot can watch: a video, an animation (a
@@ -1279,7 +1282,7 @@ func watchableMedia(msg *models.Message) (watchable, bool) {
 		return watchable{Kind: "sticker", FileID: s.FileID, FileSize: int64(s.FileSize)}, s.IsVideo
 	case msg.Document != nil && videoMIME(msg.Document.MimeType):
 		d := msg.Document
-		return watchable{Kind: "document", FileID: d.FileID, FileSize: d.FileSize}, true
+		return watchable{Kind: "document", FileID: d.FileID, FileSize: d.FileSize, GIF: gifMIME(d.MimeType)}, true
 	}
 	return watchable{}, false
 }
@@ -1331,6 +1334,24 @@ func videoMIME(mimeType string) bool {
 	return strings.HasPrefix(t, "video/") || t == "image/gif"
 }
 
+// gifMIME reports whether a document's MIME type (as the sender's client
+// gave it) is a GIF's, image/gif, its parameters aside.
+func gifMIME(mimeType string) bool {
+	t, _, _ := strings.Cut(mimeType, ";")
+	return strings.EqualFold(strings.TrimSpace(t), "image/gif")
+}
+
+// noteKind is the kind a note on w names (videoNote): a video file (a
+// document) whose MIME type is image/gif (GIF) is a "GIF file"
+// (gifFileKind, HC2-29), as a note, made with no probe, has nothing else
+// to tell a GIF by; w's own kind otherwise.
+func (w watchable) noteKind() string {
+	if w.Kind == "document" && w.GIF {
+		return gifFileKind
+	}
+	return w.Kind
+}
+
 // watched is msg's media the bot can watch (watchableMedia) while its
 // video feature is on, with whether a sender chat posted it
 // (watchable.SenderChat); nothing with video off.
@@ -1359,9 +1380,16 @@ func (b *Bot) watchesSticker(msg *models.Message) (watchable, bool) {
 	return w, ok && w.Kind == "sticker"
 }
 
+// gifFileKind names a video file (a document) that is a GIF in the
+// model-facing labels and notes alone (probedVideoLabel, noteKind;
+// HC2-29): no record is ever of it, as the store keeps such a video's kind
+// "document".
+const gifFileKind = "gif_file"
+
 // videoKindNames are the kinds' names in the model-facing labels and notes.
 var videoKindNames = map[string]string{
 	"video": "Video", "animation": "GIF", "video_note": "Round video", "document": "Video file", "sticker": "Video sticker",
+	gifFileKind: "GIF file",
 }
 
 // The reasons a not-watched note gives (the plan's Global Constraints).
@@ -1454,6 +1482,18 @@ func videoLabel(v Video, frames int, lookups bool) string {
 		label += "; lookups until " + v.ExpiresAt.UTC().Format("2006-01-02 15:04") + " UTC"
 	}
 	return label + ")"
+}
+
+// probedVideoLabel is the label of v's sheet (videoLabel), its kind's
+// name from what the probe found: a video file (a document) whose bytes
+// pinned the gif demuxer (containerFor's, of probe.Format) is a "GIF file"
+// (gifFileKind, HC2-29), whatever MIME type its sender's client gave it. v
+// itself, and its record, keep the kind "document".
+func probedVideoLabel(v Video, probe mediaProbe, frames int, lookups bool) string {
+	if demuxer, _, _ := containerFor(probe.Format); v.Kind == "document" && demuxer == "gif" {
+		v.Kind = gifFileKind
+	}
+	return videoLabel(v, frames, lookups)
 }
 
 // stickerLabel is the label of a video sticker's sheet of
@@ -1838,7 +1878,7 @@ func (b *Bot) prepareVideo(ctx context.Context, row Message, w watchable, to rep
 	switch {
 	case errors.Is(err, errVideoPlaceTaken), errors.Is(err, errVideoBusy):
 		b.notWatched(row, err.Error()) // what it waited for, or whose place was taken
-		return videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.noteSize(w.FileSize), videoBusy)}, job, true
+		return videoPrep{note: videoNote(w.noteKind(), float64(w.Duration), w.noteSize(w.FileSize), videoBusy)}, job, true
 	case err != nil:
 		InfoLogger.Printf("[%s] video message %d in chat %v not watched: its update ended while it waited for its job", b.config.ID, row.ID, row.conv())
 		return videoPrep{stopped: err}, nil, false
@@ -1870,13 +1910,13 @@ func (b *Bot) notAskedFor(row Message, w watchable) (videoPrep, bool) {
 	switch {
 	case w.Kind == "sticker" && w.FileSize > maxStickerDownloadBytes:
 		b.notWatched(row, "Telegram's size is over the sticker download limit")
-		return videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.noteSize(w.FileSize), stickerTooLarge)}, true
+		return videoPrep{note: videoNote(w.noteKind(), float64(w.Duration), w.noteSize(w.FileSize), stickerTooLarge)}, true
 	case w.FileSize > maxVideoDownloadBytes:
 		b.notWatched(row, "Telegram's size is over the download limit")
-		return videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.noteSize(w.FileSize), videoTooLarge)}, true
+		return videoPrep{note: videoNote(w.noteKind(), float64(w.Duration), w.noteSize(w.FileSize), videoTooLarge)}, true
 	case w.Duration > limit:
 		b.notWatched(row, "Telegram's duration is over the limit")
-		return videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.noteSize(w.FileSize), videoTooLong(limit))}, true
+		return videoPrep{note: videoNote(w.noteKind(), float64(w.Duration), w.noteSize(w.FileSize), videoTooLong(limit))}, true
 	}
 	return videoPrep{}, false
 }
@@ -1929,7 +1969,7 @@ func (b *Bot) videoStopped(row Message, item int, at string) error {
 func (b *Bot) watchVideo(ctx context.Context, job *videoJob, row Message, item int, w watchable) (videoPrep, bool) {
 	noted := func(duration float64, size int64, reason, cause string) (videoPrep, bool) {
 		b.notWatched(row, cause)
-		return videoPrep{note: videoNote(w.Kind, duration, size, reason)}, true
+		return videoPrep{note: videoNote(w.noteKind(), duration, size, reason)}, true
 	}
 	ended := func(during string) (videoPrep, bool) {
 		InfoLogger.Printf("[%s] video message %d in chat %v not watched: its update ended during its %s", b.config.ID, row.ID, row.conv(), during)
@@ -2034,7 +2074,7 @@ func (b *Bot) keepVideo(ctx context.Context, job *videoJob, row Message, item in
 		return videoPrep{stopped: errItemDeleted}, false
 	case err != nil:
 		b.notWatched(row, "its save failed: "+err.Error())
-		return videoPrep{note: videoNote(w.Kind, probe.Duration, w.noteSize(size), videoFailed)}, true
+		return videoPrep{note: videoNote(w.noteKind(), probe.Duration, w.noteSize(size), videoFailed)}, true
 	}
 	drop := func(why string) { b.dropVideos([]Video{v}, why) }
 	if err := b.linkVideoToMessage(v.ID, row.ID); err != nil {
@@ -2046,7 +2086,7 @@ func (b *Bot) keepVideo(ctx context.Context, job *videoJob, row Message, item in
 			return videoPrep{stopped: stopped}, false
 		}
 		b.notWatched(row, "its link failed: "+err.Error())
-		return videoPrep{note: videoNote(w.Kind, probe.Duration, w.noteSize(size), videoFailed)}, true
+		return videoPrep{note: videoNote(w.noteKind(), probe.Duration, w.noteSize(size), videoFailed)}, true
 	}
 	if err := b.videoStopped(row, item, "as it was saved"); err != nil {
 		drop("its message was deleted or cleared as it was saved")
@@ -2054,7 +2094,7 @@ func (b *Bot) keepVideo(ctx context.Context, job *videoJob, row Message, item in
 	}
 	sheet, err := b.sheetOf(ctx, job, row, item, path, probe, sheetSize{frames: b.video.SheetFrames, maxEdge: maxImageEdge, timeout: sheetTimeout})
 	if err == nil {
-		return videoPrep{sheet: sheet, label: videoLabel(v, b.video.SheetFrames, b.offersVideoLookups()), video: v}, true
+		return videoPrep{sheet: sheet, label: probedVideoLabel(v, probe, b.video.SheetFrames, b.offersVideoLookups()), video: v}, true
 	}
 	drop("its sheet was not sent")
 	return b.sheetFailed(ctx, row, w, probe.Duration, size, err)
@@ -2073,10 +2113,10 @@ func (b *Bot) sheetFailed(ctx context.Context, row Message, w watchable, duratio
 		return videoPrep{stopped: ctx.Err()}, false
 	case errors.Is(err, errUnsupportedMedia):
 		b.notWatched(row, "its render found nothing to show: "+err.Error())
-		return videoPrep{note: videoNote(w.Kind, duration, w.noteSize(size), videoUndecodable)}, true
+		return videoPrep{note: videoNote(w.noteKind(), duration, w.noteSize(size), videoUndecodable)}, true
 	}
 	b.notWatched(row, "its sheet failed: "+err.Error())
-	return videoPrep{note: videoNote(w.Kind, duration, w.noteSize(size), videoFailed)}, true
+	return videoPrep{note: videoNote(w.noteKind(), duration, w.noteSize(size), videoFailed)}, true
 }
 
 // sheetSize is how a job's sheet is rendered (sheetOf): its frames, its
@@ -2306,13 +2346,13 @@ func (b *Bot) prepareAlbumVideo(ctx context.Context, row Message, item *models.M
 		if prep, refused = b.notAskedFor(row, w); !refused {
 			InfoLogger.Printf("[%s] video item %d of album row %d in chat %v not watched: an earlier item of its album was not watched, as the bot was busy",
 				b.config.ID, item.ID, row.ID, row.conv())
-			prep, refused = videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.noteSize(w.FileSize), videoBusy)}, true
+			prep, refused = videoPrep{note: videoNote(w.noteKind(), float64(w.Duration), w.noteSize(w.FileSize), videoBusy)}, true
 		}
 	case !paid:
 		if !b.albumItemToken(key) {
 			InfoLogger.Printf("[%s] video item %d of album row %d in chat %v not watched: over its sender's rate limit",
 				b.config.ID, item.ID, row.ID, row.conv())
-			prep, refused = videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.noteSize(w.FileSize), videoRateLimited)}, true
+			prep, refused = videoPrep{note: videoNote(w.noteKind(), float64(w.Duration), w.noteSize(w.FileSize), videoRateLimited)}, true
 		}
 	}
 	if !refused {
@@ -2325,7 +2365,7 @@ func (b *Bot) prepareAlbumVideo(ctx context.Context, row Message, item *models.M
 			// err says what it waited for, or whose place was taken
 			InfoLogger.Printf("[%s] video item %d of album row %d in chat %v not watched: %v",
 				b.config.ID, item.ID, row.ID, row.conv(), err)
-			prep = videoPrep{note: videoNote(w.Kind, float64(w.Duration), w.noteSize(w.FileSize), videoBusy)}
+			prep = videoPrep{note: videoNote(w.noteKind(), float64(w.Duration), w.noteSize(w.FileSize), videoBusy)}
 			av.busy = true // the album's next items are busy at once
 		case err != nil:
 			InfoLogger.Printf("[%s] video item %d of album row %d in chat %v not watched: its update ended while it waited for its place in line or a slot",

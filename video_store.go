@@ -1149,13 +1149,18 @@ func (b *Bot) videosOfRows(ids []uint) *gorm.DB {
 // on, then their directories (removeVideoDirs), each step whatever became
 // of the other. Its error joins both steps': a record left is deleted by
 // the sweep once its row is gone, a directory left once it has no live
-// record (A4).
+// record (A4). It logs how many records it made tombstones, and no line
+// for none: a video an earlier drop deleted already, as the N-b path's
+// second drop finds it (recordWatched), is not counted again (HC2-29).
 func (b *Bot) deleteVideos(videos []Video) error {
 	if len(videos) == 0 {
 		return nil
 	}
-	err := errors.Join(b.tombstoneVideos(videos), b.removeVideoDirs(videos))
-	InfoLogger.Printf("[%s] %d video(s) deleted for good", b.config.ID, len(videos))
+	deleted, err := b.tombstoneVideos(videos)
+	err = errors.Join(err, b.removeVideoDirs(videos))
+	if deleted > 0 {
+		InfoLogger.Printf("[%s] %d video(s) deleted for good", b.config.ID, deleted)
+	}
 	return err
 }
 
@@ -1238,8 +1243,10 @@ func videoTombstone() map[string]any {
 // tombstoneVideos makes the records of videos tombstones, deletionChunk a
 // statement, then deletes for good the tombstones of their conversations
 // below the highest ref each was given: at most one stays a conversation,
-// and only while no newer record holds its highest ref.
-func (b *Bot) tombstoneVideos(videos []Video) error {
+// and only while no newer record holds its highest ref. It returns how
+// many records it made tombstones: a record that is one already is not
+// changed (the soft-delete scope), nor counted.
+func (b *Bot) tombstoneVideos(videos []Video) (int64, error) {
 	ids := make([]uint, 0, len(videos))
 	convs := make(map[convKey]bool)
 	for _, v := range videos {
@@ -1247,9 +1254,12 @@ func (b *Bot) tombstoneVideos(videos []Video) error {
 		convs[v.conv()] = true
 	}
 	var errs []error
+	var deleted int64
 	for chunk := range slices.Chunk(ids, deletionChunk) {
-		if err := b.db.Model(&Video{}).Where("id IN ?", chunk).UpdateColumns(videoTombstone()).Error; err != nil {
-			errs = append(errs, fmt.Errorf("deleting %d video record(s): %w", len(chunk), err))
+		made := b.db.Model(&Video{}).Where("id IN ?", chunk).UpdateColumns(videoTombstone())
+		deleted += made.RowsAffected
+		if made.Error != nil {
+			errs = append(errs, fmt.Errorf("deleting %d video record(s): %w", len(chunk), made.Error))
 		}
 	}
 	for k := range convs {
@@ -1260,7 +1270,7 @@ func (b *Bot) tombstoneVideos(videos []Video) error {
 		}
 	}
 	b.markErased()
-	return errors.Join(errs...)
+	return deleted, errors.Join(errs...)
 }
 
 // removeVideoDirs removes the directories of videos beneath the store's
