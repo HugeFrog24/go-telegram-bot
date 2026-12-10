@@ -696,6 +696,11 @@ var errVideoJobsDirChanged = errors.New("it changed as it was opened")
 // and the open, for a link to another among others, is refused
 // (errVideoJobsDirChanged). From then on what is made, written and removed
 // in it goes through the Root: the directory opened, wherever it is moved.
+// On Windows os.SameFile reads info's file ID by its path as it compares
+// (an os.Lstat's is read lazily), so it compares what is at the path then,
+// not what was checked: that is safe there, as the temp directory
+// (%TEMP%) is the user's own, and a directory a job holds open as a Root
+// cannot be renamed (os.OpenRoot shares no delete).
 func openVideoJobsDir(parent string, info fs.FileInfo) (*os.Root, error) {
 	dir, err := openVideoJobsRoot(parent)
 	if err != nil {
@@ -790,7 +795,11 @@ func newVideoJobDir(install string) (*videoJobDir, error) {
 // themselves (passing them the open file is batch I's): what it names
 // could change after the check, but on Unix only by root or the bot's own
 // user, as the temp directory's path lets no one else change it
-// (videoTempRefused, D1 round 2's R2-2).
+// (videoTempRefused, D1 round 2's R2-2). On Windows os.SameFile reads the
+// path's file ID as it compares (an os.Lstat's is read lazily, by path):
+// it compares what is at the path then, which is safe there, as the temp
+// directory (%TEMP%) is the user's own, and the job's directory, held open
+// as a Root, cannot be renamed (os.OpenRoot shares no delete).
 func (d *videoJobDir) write(data []byte) (string, error) {
 	if err := writeVideoFile(d.root, videoDownloadName, data); err != nil {
 		return "", err
@@ -1036,6 +1045,9 @@ func (s *videoJobsSweep) sweep(path string, info fs.FileInfo, own bool) {
 	if own || !empty || videoJobYoung(info.ModTime()) {
 		return
 	}
+	// By its path, which is safe: os.Remove never follows a link (one put
+	// there is removed as a link) and removes a directory only if it is
+	// empty, and whoever could put an entry at that path could remove it.
 	switch err := os.Remove(path); {
 	case err == nil:
 		s.parents++
@@ -1387,8 +1399,11 @@ func gifMIME(mimeType string) bool {
 
 // noteKind is the kind a note on w names (videoNote): a video file (a
 // document) whose MIME type is image/gif (GIF) is a "GIF file"
-// (gifFileKind, HC2-29), as a note, made with no probe, has nothing else
-// to tell a GIF by; w's own kind otherwise.
+// (gifFileKind, HC2-29); w's own kind otherwise. Most notes are made with
+// no probe, and have nothing else to tell a GIF by. Some are made after
+// one (sheetFailed's, keepVideo's on a failed save or link, and a probed
+// duration over the limit's), and their kind still follows the MIME type
+// (ruling 7), not the probe's format.
 func (w watchable) noteKind() string {
 	if w.Kind == "document" && w.GIF {
 		return gifFileKind
