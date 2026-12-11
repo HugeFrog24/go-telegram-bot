@@ -579,9 +579,12 @@ func TestAlbum_TheNextVideoGoesOnWhileTheAlbumsTurnRuns(t *testing.T) { //NOSONA
 }
 
 // A3, the not-watched picture's checks (the photo path's: before its
-// download and before its upload): an item deleted while its preview frame
-// downloads is not uploaded; one deleted before its turn among the album's
-// video items comes is never fetched. Either leaves the album.
+// download and before its upload, then its update's end): an item deleted
+// while its preview frame downloads is not uploaded; one deleted before its
+// turn among the album's video items comes is never fetched. Either leaves
+// the album. Nor is the picture uploaded once its update ended during that
+// download, or once its album's row is gone from the database then, which
+// only the check before the upload reads (beforeUpload; scoped D2's F5).
 func TestAlbum_ANotWatchedItemDeletedLeavesBeforeItsPicture(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	big := func(id int) models.Message {
 		return videoMedia(id, "", models.Video{Duration: 133, FileSize: 25 << 20, Thumbnail: &models.PhotoSize{FileID: fmt.Sprintf("t%d", id)}})
@@ -618,6 +621,39 @@ func TestAlbum_ANotWatchedItemDeletedLeavesBeforeItsPicture(t *testing.T) { //NO
 
 		assert.Zero(t, files.gotten("t32"), "never fetched")
 		assert.Equal(t, []int{30, 31}, albumRowOf(t, b, shopChat, 30).TelegramMessageIDs)
+		requireJobsFree(t, b)
+	})
+	t.Run("its update ends during its preview frame's download", func(t *testing.T) {
+		b, stub, _, files, _ := albumBot(t)
+		files.put("t31", previewJPEG(t, color.Gray{Y: 0x30}))
+		release := files.holdFile(t, "t31")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		b.handleUpdate(ctx, nil, albumOf(true, 31, big(31)))
+		await(t, files.entered, "the preview frame's download")
+		cancel() // its update's context ends: the bot is shutting down
+		release()
+		waitAlbumsDone(t, b)
+
+		assert.Equal(t, 1, files.gotten("t31"))
+		assert.Zero(t, stub.uploadCount(), "no picture is uploaded: its upload, which nothing else cancels, is not begun")
+		assert.Empty(t, stub.requestBetas(), "nor does a turn run")
+		requireJobsFree(t, b)
+	})
+	t.Run("its row is gone from the database during the download", func(t *testing.T) {
+		b, stub, tg, files, _ := albumBot(t)
+		files.put("t31", previewJPEG(t, color.Gray{Y: 0x30}))
+		release := files.holdFile(t, "t31")
+		b.handleUpdate(context.Background(), nil, albumOf(true, 31, big(31)))
+		await(t, files.entered, "the preview frame's download")
+		require.NoError(t, b.db.Delete(&Message{}, albumRowOf(t, b, shopChat, 31).ID).Error) // by no clear the bot's memory holds
+		release()
+		waitAlbumsDone(t, b)
+
+		assert.Equal(t, 1, files.gotten("t31"))
+		assert.Zero(t, stub.uploadCount(), "the preview frame is not uploaded: errPhotoCleared, the album's whole")
+		assert.Empty(t, stub.requestBetas(), "no turn runs")
+		assert.Empty(t, sentTexts(tg.sent), "and nothing is said, as for a clear")
 		requireJobsFree(t, b)
 	})
 }

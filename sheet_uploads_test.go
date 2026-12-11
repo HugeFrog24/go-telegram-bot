@@ -529,24 +529,40 @@ func failedNote() string {
 // video item's sheet waits for one until sheetUploadWait runs out, and is
 // "could not be processed"; its second item still takes its slot and is
 // rendered, but its sheet only tries for a token, finds none, and is
-// "could not be processed" at once, with no wait. So the album's waits for
-// the pool come to one sheetUploadWait in all, not one for each item. Each
-// item gets its not-watched picture, and the album is answered.
+// "could not be processed" at once, with no wait, logged or not: from the
+// end of its render to its picture's upload takes a small part of a wait
+// (scoped D2's F4: a try that waited unlogged for most of a wait passed
+// the bound on the whole album alone). The wait is several seconds long,
+// so that part leaves a wide margin under -race and load. So the album's
+// waits for the pool come to one sheetUploadWait in all, not one for each
+// item. Each item gets its not-watched picture, and the album is answered.
 func TestSheetUploads_AnAlbumWaitsOutOneUploadDeadlineNotOneForEachItem(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, stub, _, files, tools := albumBot(t)
 	logged := captureInfoLocked(t)
 	release := holdSlots(t, b.sheetUploadPool())
-	const wait = 1500 * time.Millisecond
+	const wait = 4 * time.Second
 	shortenUploadWait(t, wait)
+	rendered := make(chan time.Time, 1)
+	tools.mu.Lock()
+	tools.inRender = func() {
+		if tools.renders.Load() == 2 {
+			rendered <- time.Now() // the second item's render ends: its sheet's try for a token follows
+		}
+	}
+	tools.mu.Unlock()
 	videoAlbum(b, files, 921, 922)
 	awaitUploadWait(t, logged, 921)
 	waited := time.Now()
+	renderEnd := await(t, rendered, "the second item's render")
+	require.Eventually(t, func() bool { return stub.uploadCount() == 2 }, 10*time.Second, time.Millisecond, "the second item's picture is uploaded")
+	tried := time.Since(renderEnd)
 	require.Eventually(t, func() bool { return len(stub.requestBetas()) == 1 }, 15*time.Second, 5*time.Millisecond, "the album is answered")
 	took := time.Since(waited)
 	waitAlbumsDone(t, b)
 
 	assert.Equal(t, 1, uploadWaits(logged.String(), 921), "the first item's sheet waits")
 	assert.Zero(t, uploadWaits(logged.String(), 922), "the second's never does")
+	assert.Less(t, tried, wait/4, "from the second item's render to its picture's upload: its sheet's try for a token waits for none")
 	assert.Less(t, took, 2*wait, "from the first item's wait to the album's answer: one sheetUploadWait, not one for each item")
 	assert.Equal(t, int32(2), tools.renders.Load(), "both items are rendered")
 	row := albumRowOf(t, b, chatKey(ownerChat), 921)
@@ -635,6 +651,54 @@ func TestSheetUploads_AnAlbumItemsFailedUploadLeavesTheNextItemToWait(t *testing
 	assert.Equal(t, []string{failedNote(), failedNote()}, row.ImageLabels, "both \"could not be processed\"")
 	assert.Equal(t, 2, stub.uploadCount(), "their pictures alone: the failed upload is not counted")
 	assert.Equal(t, maxSheetUploads, len(pool), "the first's token went back")
+	release()
+	requireJobsFree(t, b)
+}
+
+// Nor does a deletion spend the album's deadline (batch D2's ruling 4;
+// scoped D2's F6): an album item deleted while its sheet waits for a token
+// leaves the album once its wait ends with one (errItemDeleted), and the
+// album's next item's sheet still waits for a token. Here every token is
+// held; the first item's sheet waits, its message is deleted, and one
+// upload in flight ends, so its wait ends with that token, which goes back
+// at once; the token is held again as the second item is rendered, its
+// sheet waits too, and one more upload in flight ends for it: it is sent.
+func TestSheetUploads_AnAlbumItemDeletedDuringItsSheetsWaitLeavesTheNextItemToWait(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, stub, _, files, tools := albumBot(t)
+	logged := captureInfoLocked(t)
+	pool := b.sheetUploadPool()
+	release := holdSlots(t, pool)
+	shortenUploadWait(t, 5*time.Second) // a bound alone: each wait here ends with a token
+	tools.mu.Lock()
+	tools.inRender = func() {
+		if tools.renders.Load() == 2 {
+			pool <- struct{}{} // the token the first item's sheet gave back is held again
+		}
+	}
+	tools.mu.Unlock()
+	for _, id := range []int{941, 942} {
+		files.put(fmt.Sprintf("v%d", id), standInClip)
+	}
+	for _, id := range []int{941, 942} {
+		b.handleUpdate(context.Background(), nil, albumOf(true, id, videoMedia(id, "", models.Video{Duration: 5})))
+	}
+	awaitUploadWait(t, logged, 941)
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 941))
+	<-pool // an upload in flight ends: the first item's sheet takes its token, finds its item deleted and gives it back
+	awaitUploadWait(t, logged, 942)
+	<-pool // another one ends: the second item's sheet takes its token
+	require.Eventually(t, func() bool { return len(stub.requestBetas()) == 1 }, 15*time.Second, 5*time.Millisecond, "the album is answered")
+	waitAlbumsDone(t, b)
+
+	assert.Equal(t, 1, uploadWaits(logged.String(), 941), "the first item's sheet waits")
+	assert.Equal(t, 1, uploadWaits(logged.String(), 942), "the second's still waits: the first's deletion did not spend the album's deadline")
+	row := albumRowOf(t, b, shopChat, 942)
+	assert.Equal(t, []int{942}, row.TelegramMessageIDs, "the first item left the album")
+	require.Len(t, row.ImageLabels, 1)
+	assert.NotContains(t, row.ImageLabels[0], "not watched", "the second item's sheet is sent, with its label")
+	assert.Equal(t, 1, stub.uploadCount(), "the second item's sheet alone")
+	assert.Len(t, liveVideos(t, b, shopChat), 1, "the second item's video is kept")
+	assert.Equal(t, maxSheetUploads-1, len(pool), "each sheet's token went back: two were freed, one held again")
 	release()
 	requireJobsFree(t, b)
 }
