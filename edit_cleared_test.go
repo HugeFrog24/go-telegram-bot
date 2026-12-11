@@ -34,6 +34,29 @@ func afterEditWrite(t *testing.T, b *Bot, text string, also func()) *atomic.Bool
 	return &fired
 }
 
+// Batch E1's fresh pass over editHeldRow (r5_held_unscoped_write): a soft
+// /clear that deletes the row of a message memory holds just before an
+// edit's write of it leaves the row as the clear left it: the write, in the
+// default scope, finds no live row, so the edit's text never reaches a
+// cleared row.
+func TestEditCleared_ARowClearedJustBeforeAnEditsWriteIsLeftAsTheClearLeftIt(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	m := storeTgIn(t, b, shopChat, 30, "SINGLE")
+	writes := atEditWrite(t, b, "EDITED single", func() {
+		require.NoError(t, b.db.Session(&gorm.Session{NewDB: true}).Delete(&Message{}, m.ID).Error) // the soft clear's delete
+	})
+
+	b.handleUpdate(context.Background(), nil, textEdited(customer, 30, "EDITED single"))
+	waitAllIdle(t, b)
+
+	require.EqualValues(t, 1, writes.Load(), "the clear came just before the edit's write")
+	left := albumRow(t, b, m.ID)
+	assert.True(t, left.DeletedAt.Valid, "soft-deleted by the clear")
+	assert.Equal(t, "SINGLE", left.Text, "as the clear left it")
+}
+
 // The album's captioned item is edited; just after the edit's write, a
 // deletion of that item lays its tombstone and a soft /clear deletes the
 // row. The row, held in memory (the edit's write by row, editHeldRow) or

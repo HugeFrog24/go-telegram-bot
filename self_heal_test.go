@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
 	"github.com/anthropics/anthropic-sdk-go/v2/option"
@@ -583,6 +584,54 @@ func TestSelfHeal_AFailedReadOfTheRowsToStripIsLoggedOnce(t *testing.T) { //NOSO
 	assert.Equal(t, 1, strings.Count(logged.String(), "scan rows for cleanup"), "logged once")
 	assert.Contains(t, logged.String(), "[test_bot] mark files pending cleanup: scan rows for cleanup: disk I/O error")
 	assert.Equal(t, []string{"file_dead"}, albumRow(t, b, photo.ID).ImageFileIDs, "the row, unread, keeps its dead upload")
+}
+
+// Batch E1's fresh pass over markFilesPendingCleanup (r5_mark_no_empty_guard):
+// a strip of no dead upload reads nothing, so a read that would fail fails
+// nothing: no error, no log, no row written.
+func TestSelfHeal_AStripOfNoDeadUploadReadsNothing(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	logged := captureErrors(t)
+	k := chatKey(9300)
+	row := b.createMessage(k, 555, "tester", "user", "a", true)
+	row.ImageFileIDs = []string{"f_ok"}
+	require.NoError(t, b.storeMessage(&row))
+	require.NoError(t, b.db.Callback().Query().Before("gorm:query").Register("test:fail_reads", func(db *gorm.DB) {
+		_ = db.AddError(errors.New("disk I/O error"))
+	}))
+	t.Cleanup(func() { _ = b.db.Callback().Query().Remove("test:fail_reads") })
+	writes := countStatements(t, b, "update", "messages")
+
+	for _, none := range [][]string{nil, {}} {
+		updated, err := b.markFilesPendingCleanup(context.Background(), k, none)
+		require.NoError(t, err)
+		assert.Zero(t, updated)
+	}
+
+	assert.Empty(t, logged.String())
+	assert.Zero(t, writes.Load())
+}
+
+// Batch E1's fresh pass over markFilesPendingCleanup
+// (r5_mark_cleaned_at_zero): a self-heal's strip that takes a row's last
+// upload records when it went (FilesCleanedAt): the time of the strip.
+func TestSelfHeal_AStripOfARowsLastUploadRecordsWhenItWent(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureErrors(t)
+	k := chatKey(9301)
+	row := b.createMessage(k, 555, "tester", "user", "a", true)
+	row.ImageFileIDs = []string{"f_dead"}
+	require.NoError(t, b.storeMessage(&row))
+	before := time.Now()
+
+	updated, err := b.markFilesPendingCleanup(context.Background(), k, []string{"f_dead"})
+
+	require.NoError(t, err)
+	assert.Equal(t, 1, updated)
+	left := albumRow(t, b, row.ID)
+	assert.Nil(t, left.ImageFileIDs, "its last upload went")
+	require.NotNil(t, left.FilesCleanedAt)
+	assert.WithinRange(t, *left.FilesCleanedAt, before.Add(-time.Second), time.Now().Add(time.Second), "when it went")
 }
 
 // Blind r4 Minor 1 (P1b inverted; scoped r4 finding 4): the request-time

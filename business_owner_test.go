@@ -149,6 +149,31 @@ func TestOwner_AnEditDoesNotReArmTheCustomersWindow(t *testing.T) { //NOSONAR go
 	assert.Contains(t, memoryIn(b, shopChat), "OWNER: one moment")
 }
 
+// B9, batch E1's fresh pass over editInMemory (r5_mem_owner_waits): an
+// owner's message that stands no one down (an away message, sent while
+// offline) leaves the customer's question waiting in its quiet window, and
+// no reply covers either; its edit only corrects the record all the same,
+// as an owner's message answers nothing and waits for nothing.
+func TestOwner_AnEditOfAnAwayMessageDoesNotReArmTheCustomersWindow(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	stub := newAnthropicStub(t, candleFarmStream())
+	b, _ := historyTestBot(t, stub)
+	logged := captureInfo(t)
+	b.config.DebounceMs = int(bufferOnly / time.Millisecond)
+	b.handleUpdate(context.Background(), nil, businessText("bc1", 80, customer, "CUSTOMER: price?"))
+	away := ownerText(81, "OWNER: away")
+	away.BusinessMessage.IsFromOffline = true
+	b.handleUpdate(context.Background(), nil, away)
+	require.True(t, b.editWouldAct(shopChat, 2), "the customer's question still waits")
+
+	b.handleUpdate(context.Background(), nil, &models.Update{EditedBusinessMessage: &models.Message{
+		ID: 81, Chat: models.Chat{ID: customer.ID, Type: models.ChatTypePrivate}, From: shop,
+		BusinessConnectionID: "bc1", Text: "OWNER: away until nine"}})
+
+	assert.NotContains(t, logged.String(), "re-armed the quiet window")
+	assert.Contains(t, memoryIn(b, shopChat), "OWNER: away until nine")
+	assert.Empty(t, stub.requestBetas(), "nothing is answered yet")
+}
+
 // B2/B9: /stats counts what it counted before owner messages were kept as the
 // business side: the owner's messages are messages the owner sent, not
 // messages the customer received from the bot.
