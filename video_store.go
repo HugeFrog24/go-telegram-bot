@@ -759,10 +759,20 @@ const rowListsItem = `(NOT EXISTS (SELECT 1 FROM json_each(` + rowItemsJSON + `)
 			OR EXISTS (SELECT 1 FROM json_each(` + rowItemsJSON + `) WHERE json_each.value = ?))`
 
 // rowItemsJSON is a message row's telegram_message_ids as a JSON array: an
-// empty one for NULL, JSON null (a nil list) or anything but an array, of
-// which json_each would make a row of its own.
+// empty one for NULL, JSON null (a nil list), the empty text (not JSON, on
+// which json_each and json_insert fail) or anything but an array, of which
+// json_each would make a row of its own. Every read that takes the list
+// apart, and the write that appends to it (recordAlbumItem), goes through
+// it or its twin (rowUploadsJSON; HC2-31's ruling 2). It is no lenient
+// serializer: a value gorm's json serializer cannot parse still fails the
+// read of its row, as it always has (the empty text it reads as none); no
+// writer here makes one (ruling 3).
 const rowItemsJSON = `CASE WHEN json_valid(messages.telegram_message_ids) AND json_type(messages.telegram_message_ids) = 'array'
 		THEN messages.telegram_message_ids ELSE '[]' END`
+
+// rowUploadsJSON is rowItemsJSON for a message row's image_file_ids.
+const rowUploadsJSON = `CASE WHEN json_valid(messages.image_file_ids) AND json_type(messages.image_file_ids) = 'array'
+		THEN messages.image_file_ids ELSE '[]' END`
 
 // sweepGoneVideos deletes for good b's videos whose row is deleted for good
 // (goneVideoRow): the backstop of every path that deletes a row for good

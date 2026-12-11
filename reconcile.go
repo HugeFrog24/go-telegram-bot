@@ -252,8 +252,9 @@ func labelChat(label string) (chat int64, ok bool) {
 // deleted or not, aside or kept. It reads the partial index of the uploads
 // of the rows that hold any, by chat (idx_messages_uploads), alone: a
 // page's lookup reads those chats' uploads, never every row (scoped H-B1
-// M3, blind #6).
-const heldUploadsQuery = `SELECT DISTINCT held.value FROM messages, json_each(messages.image_file_ids) AS held
+// M3, blind #6). A row's uploads that are not a JSON array are read as none
+// (rowUploadsJSON), so such a row fails no page.
+const heldUploadsQuery = `SELECT DISTINCT held.value FROM messages, json_each(` + rowUploadsJSON + `) AS held
 	WHERE messages.chat_id IN ? AND messages.image_file_ids IS NOT NULL AND held.value IN ?`
 
 // unrecordedUploads is those of uploads that no row holds and no pending

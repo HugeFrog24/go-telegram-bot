@@ -3,6 +3,7 @@ package main
 import (
 	"container/heap"
 	"context"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/go-telegram/bot/models"
+	"gorm.io/gorm"
 )
 
 // handleDeletedBusinessMessages applies deleted_business_messages: messages
@@ -80,7 +82,7 @@ func (b *Bot) handleDeletedBusinessMessages(ctx context.Context, deleted *models
 	for _, id := range ids {
 		gone[id] = true
 	}
-	rows, err := b.rowsOfMessages(k, ids)
+	rows, stored, err := b.rowsOfMessages(k, ids)
 	if err != nil {
 		// Never dropped (P1): out of memory now, owed by Telegram id, with
 		// the replies any of them may be (ruling R-f, which lets it take a
@@ -115,7 +117,7 @@ func (b *Bot) handleDeletedBusinessMessages(ctx context.Context, deleted *models
 		b.deleteFromMemory(k, gone, nil)
 		return
 	}
-	b.applyDeletion(ctx, k, gone, rows)
+	b.applyDeletion(ctx, k, gone, rows, stored)
 	b.handRepliesDeleted(ctx, k, handRepliesOf(rows), served) // what they answered is unanswered again (D5)
 }
 
@@ -221,7 +223,7 @@ func (b *Bot) discardIfUnplaced(turn *chatTurn, row Message) {
 		return
 	}
 	InfoLogger.Printf("[%s] reply row %d in chat %v may have gone out as message %d, deleted before it was stored", b.config.ID, row.ID, row.conv(), newest)
-	b.applyDeletion(context.Background(), row.conv(), map[int]bool{}, []Message{row})
+	b.applyDeletion(context.Background(), row.conv(), map[int]bool{}, []Message{row}, nil)
 }
 
 // deletionChunk is how many ids one query of a deletion binds, well within
@@ -281,28 +283,27 @@ func (b *Bot) servesNow(ctx context.Context, k convKey) (bool, error) {
 
 // rowsOfMessages is every row of conversation k, soft-deleted ones
 // included, that stands for one of the Telegram messages ids (its
-// TelegramMessageID, or one of its TelegramMessageIDs), each once, looked up
-// deletionChunk ids at a time.
-func (b *Bot) rowsOfMessages(k convKey, ids []int) ([]Message, error) {
+// TelegramMessageID, or one of its TelegramMessageIDs: a list that is not a
+// JSON array names none, rowItemsJSON), each once, with its JSON columns
+// as read (readStored), looked up deletionChunk ids at a time.
+func (b *Bot) rowsOfMessages(k convKey, ids []int) ([]Message, map[uint]storedJSON, error) {
 	scope, args := b.convScope(k)
 	var rows []Message
-	seen := make(map[uint]bool)
+	stored := make(map[uint]storedJSON)
 	for chunk := range slices.Chunk(ids, deletionChunk) {
-		var found []Message
-		err := b.db.Unscoped().Where(scope, args...).
-			Where("telegram_message_id IN ? OR EXISTS (SELECT 1 FROM json_each(messages.telegram_message_ids) WHERE json_each.value IN ?)", chunk, chunk).
-			Find(&found).Error
+		found, read, err := readStored(b.db.Unscoped().Where(scope, args...).
+			Where("telegram_message_id IN ? OR EXISTS (SELECT 1 FROM json_each("+rowItemsJSON+") WHERE json_each.value IN ?)", chunk, chunk))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, row := range found {
-			if !seen[row.ID] {
-				seen[row.ID] = true
+			if _, seen := stored[row.ID]; !seen {
+				stored[row.ID] = read[row.ID]
 				rows = append(rows, row)
 			}
 		}
 	}
-	return rows, nil
+	return rows, stored, nil
 }
 
 // deleteRowsByID runs del on the rows with ids, deletionChunk at a time,
@@ -435,9 +436,11 @@ func keepNotes(m *Message, row Message, gone map[int]bool) (stray bool) {
 // it once more afterwards (reapplyTombstones). A deletion that trims an
 // album can wait two paced batches of Files API deletes in its handler
 // (inlineFilesWait each, up to 10 s): the photos the trim took out, then
-// the rows it deletes whole.
-func (b *Bot) applyDeletion(ctx context.Context, k convKey, gone map[int]bool, rows []Message) {
-	failed, _ := b.applyDeletionOnce(ctx, k, gone, rows) // what else failed is owed in its turn, as before
+// the rows it deletes whole. stored is the rows' JSON columns as read, by
+// id, for the trims' first compare (storedOrWritten): nil, or a row it
+// lacks, as the bot writes them.
+func (b *Bot) applyDeletion(ctx context.Context, k convKey, gone map[int]bool, rows []Message, stored map[uint]storedJSON) {
+	failed, _ := b.applyDeletionOnce(ctx, k, gone, rows, stored) // what else failed is owed in its turn, as before
 	for _, row := range failed {
 		b.reapplyTombstones(ctx, k, row)
 	}
@@ -448,8 +451,8 @@ func (b *Bot) applyDeletion(ctx context.Context, k convKey, gone map[int]bool, r
 // discardIfDeleted applies them to a row stored late: the deleted photos do
 // not stay because one trim gave up. A second failure is logged by ids.
 func (b *Bot) reapplyTombstones(ctx context.Context, k convKey, row Message) {
-	var now []Message
-	if err := b.db.Unscoped().Where("id = ?", row.ID).Limit(1).Find(&now).Error; err != nil {
+	now, stored, err := readStored(b.db.Unscoped().Where("id = ?", row.ID).Limit(1))
+	if err != nil {
 		ErrorLogger.Printf("[%s] reading album row %d in chat %v again: %v", b.config.ID, row.ID, k, err)
 		return
 	}
@@ -460,7 +463,7 @@ func (b *Bot) reapplyTombstones(ctx context.Context, k convKey, row Message) {
 	if len(gone) == 0 {
 		return
 	}
-	if failed, _ := b.applyDeletionOnce(ctx, k, gone, now); len(failed) > 0 {
+	if failed, _ := b.applyDeletionOnce(ctx, k, gone, now, stored); len(failed) > 0 {
 		ErrorLogger.Printf("[%s] album row %d in chat %v still holds deleted messages %v", b.config.ID, row.ID, k, slices.Sorted(maps.Keys(gone)))
 	}
 }
@@ -469,14 +472,14 @@ func (b *Bot) reapplyTombstones(ctx context.Context, k convKey, row Message) {
 // whose trim failed, having applied the rest, and what of its writes failed
 // (broken). A write that fails is owed (M2): the conversation's debt keeps
 // what it would have taken out of every load until the tidy tick writes it.
-func (b *Bot) applyDeletionOnce(ctx context.Context, k convKey, gone map[int]bool, rows []Message) (failed []Message, broken brokenWrites) {
+func (b *Bot) applyDeletionOnce(ctx context.Context, k convKey, gone map[int]bool, rows []Message, stored map[uint]storedJSON) (failed []Message, broken brokenWrites) {
 	var wholeIDs []uint
 	var whole []Message
 	var lost []string
 	trimmed := 0
 	for _, row := range rows {
 		if _, _, all := cutRow(row, gone); !all {
-			cut, dropped, kept, err := b.trimAlbumRow(row, gone)
+			cut, dropped, kept, err := b.trimAlbumRowAsRead(row, storedOrWritten(stored, row), gone)
 			if err != nil {
 				ErrorLogger.Printf("[%s] taking deleted messages %v out of album row %d in chat %v: %v",
 					b.config.ID, slices.Sorted(maps.Keys(gone)), row.ID, k, err)
@@ -576,18 +579,28 @@ const trimAttempts = 64
 // recorded or a strip, is never undone (scoped r4 N2); otherwise it reads
 // the row again and trims that. kept reports that the row was trimmed (cut,
 // losing the uploads dropped); otherwise what is left of it, as last read,
-// is cut for the caller to delete whole, or zero if the row is gone.
+// is cut for the caller to delete whole, or zero if the row is gone. Its
+// first compare holds the row's JSON columns as the bot writes them
+// (writtenJSON): trimAlbumRowAsRead, for a row read with them.
 func (b *Bot) trimAlbumRow(row Message, gone map[int]bool) (cut Message, dropped []string, kept bool, err error) {
+	return b.trimAlbumRowAsRead(row, writtenJSON(row), gone)
+}
+
+// trimAlbumRowAsRead is trimAlbumRow onto row as read, its JSON columns
+// stored: each compare holds them byte for byte (col IS ?), and a row read
+// again is read with them (readStored), so a value no writer here makes
+// matches as it is (HC2-31, HC2-32).
+func (b *Bot) trimAlbumRowAsRead(row Message, stored storedJSON, gone map[int]bool) (cut Message, dropped []string, kept bool, err error) {
 	for range trimAttempts {
 		trimmed, lost, all, stray := cutRowStray(row, gone)
 		if all {
 			return row, nil, false, nil
 		}
 		result := b.db.Unscoped().Model(&Message{}).
-			Where("id = ? AND text IS ? AND telegram_message_id IS ? AND json(telegram_message_ids) IS json(?) AND json(image_file_ids) IS json(?) "+
-				"AND json(image_labels) IS json(?) AND json(media_notes) IS json(?)",
-				row.ID, row.Text, row.TelegramMessageID, jsonColumn(row.TelegramMessageIDs), jsonColumn(row.ImageFileIDs), jsonColumn(row.ImageLabels),
-				jsonColumn(row.MediaNotes)).
+			Where("id = ? AND text IS ? AND telegram_message_id IS ? AND telegram_message_ids IS ? AND image_file_ids IS ? "+
+				"AND image_labels IS ? AND media_notes IS ?",
+				row.ID, row.Text, row.TelegramMessageID, stored.telegramMessageIDs, stored.imageFileIDs, stored.imageLabels,
+				stored.mediaNotes).
 			Select("ImageFileIDs", "TelegramMessageIDs", "Text", "TelegramMessageID", "ImageLabels", "MediaNotes").
 			Updates(&Message{ImageFileIDs: trimmed.ImageFileIDs, TelegramMessageIDs: trimmed.TelegramMessageIDs, Text: trimmed.Text,
 				TelegramMessageID: trimmed.TelegramMessageID, ImageLabels: trimmed.ImageLabels, MediaNotes: trimmed.MediaNotes})
@@ -599,14 +612,14 @@ func (b *Bot) trimAlbumRow(row Message, gone map[int]bool) (cut Message, dropped
 			b.logStray(row.ID, stray)
 			return trimmed, lost, true, nil
 		}
-		var now []Message
-		if err := b.db.Unscoped().Where("id = ?", row.ID).Limit(1).Find(&now).Error; err != nil {
+		now, read, err := readStored(b.db.Unscoped().Where("id = ?", row.ID).Limit(1))
+		if err != nil {
 			return Message{}, nil, false, err
 		}
 		if len(now) == 0 {
 			return Message{}, nil, false, nil
 		}
-		row = now[0]
+		row, stored = now[0], read[now[0].ID]
 	}
 	return Message{}, nil, false, errAlbumRowContended
 }
@@ -626,6 +639,89 @@ func jsonColumn[T any](s []T) any {
 		return nil
 	}
 	return string(data)
+}
+
+// storedJSON is a message row's four JSON columns as read, each as the
+// driver gave it: nil for NULL, its text (or bytes) otherwise. The
+// compare-and-sets (stripRow, trimAlbumRow, blankDeletedArrival,
+// writeRecord) compare them byte for byte (col IS ?), never through json(),
+// so a value no writer here makes (the JSON text null, the empty text, keys
+// in another order, a field more) matches as it is, and is written over on
+// the first try that read it (HC2-31, HC2-32). The write is as ever: gorm's
+// json serializer, NULL for none.
+type storedJSON struct {
+	imageFileIDs, telegramMessageIDs, imageLabels, mediaNotes any
+}
+
+// writtenJSON is row's JSON columns as the bot writes them (jsonColumn):
+// what a row it stored holds, and a row it read back without them (a
+// compare against it misses on any other value, and the writer reads the
+// row again, with them).
+func writtenJSON(row Message) storedJSON {
+	return storedJSON{jsonColumn(row.ImageFileIDs), jsonColumn(row.TelegramMessageIDs), jsonColumn(row.ImageLabels), jsonColumn(row.MediaNotes)}
+}
+
+// storedOrWritten is row's JSON columns as stored holds them, read, or else
+// as the bot writes them (writtenJSON).
+func storedOrWritten(stored map[uint]storedJSON, row Message) storedJSON {
+	if s, ok := stored[row.ID]; ok {
+		return s
+	}
+	return writtenJSON(row)
+}
+
+// storedValue is a column scanned as the driver gives it (readStored).
+type storedValue struct{ v any }
+
+// Scan keeps src, a copy of its bytes for a BLOB.
+func (s *storedValue) Scan(src any) error {
+	if raw, ok := src.([]byte); ok {
+		src = slices.Clone(raw)
+	}
+	s.v = src
+	return nil
+}
+
+// Value is the column as scanned, bound back as it was read.
+func (s storedValue) Value() (driver.Value, error) { return s.v, nil }
+
+// GormDataType gives gorm's parse of rowAsRead a column type, as it would
+// otherwise take the field for a relation; rowAsRead is never migrated, and
+// the value is bound back as it was read, whatever it holds.
+func (storedValue) GormDataType() string { return "text" }
+
+// rowAsRead is a message row read with its JSON columns as read
+// (readStored).
+type rowAsRead struct {
+	Message
+	StoredImageFileIDs       storedValue `gorm:"column:stored_image_file_ids"`
+	StoredTelegramMessageIDs storedValue `gorm:"column:stored_telegram_message_ids"`
+	StoredImageLabels        storedValue `gorm:"column:stored_image_labels"`
+	StoredMediaNotes         storedValue `gorm:"column:stored_media_notes"`
+}
+
+// storedColumns is a message row with its JSON columns again, as read, under
+// rowAsRead's names.
+const storedColumns = "messages.*, messages.image_file_ids AS stored_image_file_ids, " +
+	"messages.telegram_message_ids AS stored_telegram_message_ids, messages.image_labels AS stored_image_labels, " +
+	"messages.media_notes AS stored_media_notes"
+
+// readStored is the message rows q finds, in one read, with each one's JSON
+// columns as read (storedJSON), by row id. A value gorm's json serializer
+// cannot parse fails the read, as any read of its row does: there is no
+// lenient serializer, and no writer here makes one (HC2-31's ruling 3).
+func readStored(q *gorm.DB) ([]Message, map[uint]storedJSON, error) {
+	var found []rowAsRead
+	if err := q.Model(&Message{}).Select(storedColumns).Find(&found).Error; err != nil {
+		return nil, nil, err
+	}
+	rows := make([]Message, 0, len(found))
+	stored := make(map[uint]storedJSON, len(found))
+	for _, r := range found {
+		rows = append(rows, r.Message)
+		stored[r.ID] = storedJSON{r.StoredImageFileIDs.v, r.StoredTelegramMessageIDs.v, r.StoredImageLabels.v, r.StoredMediaNotes.v}
+	}
+	return rows, stored, nil
 }
 
 // deleteFromMemory takes the rows wholeIDs out of conversation k's memory,
@@ -1197,13 +1293,19 @@ func (b *Bot) buriedOf(row Message) map[int]bool {
 // deleted, go as if the deletion had found them (D4). It reports whether
 // the whole row went, and returns what is left of it otherwise.
 func (b *Bot) discardIfDeleted(row Message) (Message, bool) {
+	return b.discardIfDeletedAsRead(row, nil)
+}
+
+// discardIfDeletedAsRead is discardIfDeleted onto row as read, stored its
+// JSON columns as read (readStored), for its trim's first compare.
+func (b *Bot) discardIfDeletedAsRead(row Message, stored map[uint]storedJSON) (Message, bool) {
 	gone := b.buriedOf(row)
 	if len(gone) == 0 {
 		return row, false
 	}
 	InfoLogger.Printf("[%s] message row %d in chat %v was deleted before it was stored", b.config.ID, row.ID, row.conv())
 	cut, _, whole := cutRow(row, gone)
-	b.applyDeletion(context.Background(), row.conv(), gone, []Message{row})
+	b.applyDeletion(context.Background(), row.conv(), gone, []Message{row}, stored)
 	return cut, whole
 }
 

@@ -192,16 +192,17 @@ func (b *Bot) fileGone(c FileCleanup) error {
 // messages they came in while those are kept aligned, their labels and
 // those messages' notes (withoutImages), and returns how many uploads the
 // row holds then (0 once it is gone for good): stripRow, on the row whatever
-// its state.
+// its state, read with its JSON columns as read (readStored).
 func (b *Bot) stripUploads(row uint, gone map[string]bool) (left int, err error) {
-	var now []Message
-	if err := b.db.Unscoped().Where("id = ?", row).Limit(1).Find(&now).Error; err != nil {
+	now, stored, err := readStored(b.db.Unscoped().Where("id = ?", row).Limit(1))
+	if err != nil {
 		return 0, err
 	}
 	if len(now) == 0 {
 		return 0, nil
 	}
-	left, _, stray, err := stripRow(b.db.Unscoped, now[0], func(fid string) bool { return gone[fid] }, func() time.Time { return wallUTC(b.clock.Now()) })
+	left, _, stray, err := stripRow(b.db.Unscoped, now[0], stored[now[0].ID], func(fid string) bool { return gone[fid] },
+		func() time.Time { return wallUTC(b.clock.Now()) })
 	b.logStray(row, stray)
 	return left, err
 }
@@ -214,10 +215,12 @@ func (b *Bot) stripUploads(row uint, gone map[string]bool) (left int, err error)
 // a deletion's trim, another strip, an item recorded, or labels or notes
 // written meanwhile are never undone, and the notes it keeps are judged
 // against the own message the row has as written (noteCounts falls back to
-// it once the list is empty; scoped Task 4 r2 #1). On a miss it reads the
-// row again and strips that: trimAttempts tries at most, each miss another
-// write that went through, and then it gives up (errAlbumRowContended),
-// having written no copy it read. db is where it reads and writes:
+// it once the list is empty; scoped Task 4 r2 #1). stored is the lists as
+// read (readStored), which it compares byte for byte (col IS ?; HC2-31). On
+// a miss it reads the row again, with them, and strips that: trimAttempts
+// tries at most, each miss another write that went through, and then it
+// gives up (errAlbumRowContended), having written no copy it read. db is
+// where it reads and writes:
 // unscoped, any row; in the default scope, a live row only, so a row a
 // /clear deleted meanwhile is neither read again nor written. cleaned is
 // when the row's last upload went, if it does. It returns how many uploads
@@ -225,17 +228,18 @@ func (b *Bot) stripUploads(row uint, gone map[string]bool) (left int, err error)
 // writer's bug the write dropped (stray), for the caller to log once. A strip of
 // an album video item's sheet takes the item, and so its video, with it
 // (withoutImages; m-1, accepted: video Task 6's decision 2).
-func stripRow(db func() *gorm.DB, row Message, drop func(fileID string) bool, cleaned func() time.Time) (left int, stripped bool, stray strayMedia, err error) {
+func stripRow(db func() *gorm.DB, row Message, stored storedJSON, drop func(fileID string) bool,
+	cleaned func() time.Time) (left int, stripped bool, stray strayMedia, err error) {
 	for try := range trimAttempts {
 		if try > 0 {
-			var now []Message
-			if err := db().Where("id = ?", row.ID).Limit(1).Find(&now).Error; err != nil {
+			now, read, err := readStored(db().Where("id = ?", row.ID).Limit(1))
+			if err != nil {
 				return 0, false, strayMedia{}, err
 			}
 			if len(now) == 0 {
 				return 0, false, strayMedia{}, nil
 			}
-			row = now[0]
+			row, stored = now[0], read[now[0].ID]
 		}
 		cut := row
 		stripped, stray = withoutImages(&cut, func(fid string, _ int) bool { return drop(fid) })
@@ -249,9 +253,9 @@ func stripRow(db func() *gorm.DB, row Message, drop func(fileID string) bool, cl
 			columns = append(columns, "FilesCleanedAt")
 		}
 		result := db().Model(&Message{}).
-			Where("id = ? AND json(image_file_ids) IS json(?) AND json(telegram_message_ids) IS json(?) AND json(image_labels) IS json(?) "+
-				"AND json(media_notes) IS json(?) AND telegram_message_id IS ?",
-				row.ID, jsonColumn(row.ImageFileIDs), jsonColumn(row.TelegramMessageIDs), jsonColumn(row.ImageLabels), jsonColumn(row.MediaNotes),
+			Where("id = ? AND image_file_ids IS ? AND telegram_message_ids IS ? AND image_labels IS ? "+
+				"AND media_notes IS ? AND telegram_message_id IS ?",
+				row.ID, stored.imageFileIDs, stored.telegramMessageIDs, stored.imageLabels, stored.mediaNotes,
 				row.TelegramMessageID).
 			Select(columns).
 			Updates(&Message{ImageFileIDs: cut.ImageFileIDs, TelegramMessageIDs: cut.TelegramMessageIDs, ImageLabels: cut.ImageLabels,

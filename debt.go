@@ -312,9 +312,10 @@ func (b *Bot) oweUnread(k convKey, gone map[int]bool, maybeBefore int) {
 func (b *Bot) payUnread(ctx context.Context, k convKey, key owedKey, w *owedWrite) bool {
 	ids := slices.Sorted(maps.Keys(w.gone))
 	var rows []Message
+	var stored map[uint]storedJSON
 	if len(ids) > 0 {
 		var err error
-		if rows, err = b.rowsOfMessages(k, ids); err != nil {
+		if rows, stored, err = b.rowsOfMessages(k, ids); err != nil {
 			return false
 		}
 	}
@@ -328,7 +329,7 @@ func (b *Bot) payUnread(ctx context.Context, k convKey, key owedKey, w *owedWrit
 	if len(rows) == 0 {
 		return true
 	}
-	_, broken := b.applyDeletionOnce(queuedFiles(ctx), k, w.gone, rows) // a trim that failed is owed in its turn
+	_, broken := b.applyDeletionOnce(queuedFiles(ctx), k, w.gone, rows, stored) // a trim that failed is owed in its turn
 	b.handRepliesDeletedLater(ctx, k, handRepliesOf(rows))
 	if !broken.any {
 		return true
@@ -661,8 +662,8 @@ func (b *Bot) payOwed(ctx context.Context, k convKey, key owedKey, w *owedWrite)
 	case owedDelete, owedPurge:
 		return b.payUnit(ctx, debtUnit{pos: debtPos{k: k, op: key.op, id: key.id}, ids: []uint{key.id}, ws: []*owedWrite{w}})
 	case owedTrim:
-		var rows []Message
-		if err := b.db.WithContext(ctx).Unscoped().Where("id = ?", key.id).Limit(1).Find(&rows).Error; err != nil {
+		rows, stored, err := readStored(b.db.WithContext(ctx).Unscoped().Where("id = ?", key.id).Limit(1))
+		if err != nil {
 			return false
 		}
 		// The trim owes itself again if it fails (applyDeletionOnce).
@@ -678,7 +679,7 @@ func (b *Bot) payOwed(ctx context.Context, k convKey, key owedKey, w *owedWrite)
 		if len(gone) == 0 {
 			return true
 		}
-		failed, _ := b.applyDeletionOnce(queuedFiles(ctx), k, gone, rows)
+		failed, _ := b.applyDeletionOnce(queuedFiles(ctx), k, gone, rows, stored)
 		return len(failed) == 0
 	case owedSettle:
 		return b.settleRow(ctx, k, key.id, b.settleNow(k, key.id, *w)) == nil

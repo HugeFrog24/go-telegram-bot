@@ -85,16 +85,19 @@ type Message struct {
 	//
 	// Written only through gorm's json serializer (a Create, or an Updates
 	// that selects the field), never through SQLite's JSON functions
-	// (json_insert, json_set, json_object and the like): the compare-and-sets
-	// (stripRow, trimAlbumRow, blankDeletedArrival) hold the column as read
-	// against jsonColumn's marshalling of it, json(image_labels) IS json(?),
-	// and SQLite's json() canonicalises neither string escapes nor key
-	// order. Go's encoder writes "<" as \u003c, SQLite's functions as "<",
-	// so a value written another way never compares equal, and every strip
-	// and trim of its row would miss until it gave up (Task 4 blind #2). Its
-	// elements stay plain JSON strings, as Go's encoder writes them: the
-	// field's type is never changed, so a stored value re-marshals to its
-	// own bytes (MediaNote, Task 4 blind r2 #1).
+	// (json_insert, json_set, json_object and the like). The compare-and-sets
+	// (stripRow, trimAlbumRow, blankDeletedArrival, writeRecord) compare the
+	// column byte for byte, image_labels IS ?: against its text as read when
+	// they read the row with it (storedJSON, readStored), and otherwise, for
+	// a row they stored or read without it, against jsonColumn's marshalling
+	// of the row (writtenJSON). Go's encoder writes "<" as \u003c, SQLite's
+	// functions as "<", so a value written another way matches only as
+	// read: a compare against the marshalling misses, and the writer reads
+	// the row again, with its text, and writes on its next try (HC2-31; Task
+	// 4 blind #2). Its elements stay plain JSON strings, as Go's encoder
+	// writes them: the field's type is never changed, so a stored value
+	// re-marshals to its own bytes, and a compare against the marshalling
+	// holds on its first try (MediaNote, Task 4 blind r2 #1).
 	ImageLabels []string `gorm:"type:text;serializer:json"`
 	// MediaNotes are factual notes on media of the row's that the bot did not
 	// watch, each naming the item it describes, which must be one the row
@@ -121,7 +124,8 @@ type Message struct {
 	//
 	// Written only through gorm's json serializer, never through SQLite's
 	// JSON functions, as ImageLabels is, for the same reason: a note is free
-	// text, and a compare of one written another way never holds.
+	// text, and a compare of one written another way holds only against its
+	// text as read.
 	MediaNotes     []MediaNote `gorm:"type:text;serializer:json"`
 	FilesCleanedAt *time.Time  `gorm:"index"`
 	// UploadsExpireAt is when the Files API drops the row's uploads
@@ -203,13 +207,17 @@ type Message struct {
 // row stands for (Message.MediaNotes): the row's own, or a listed item's.
 //
 // Its JSON is part of the compare-and-sets (stripRow, trimAlbumRow,
-// blankDeletedArrival, the record write): each holds media_notes as read
-// against jsonColumn's marshalling of the row as read, and SQLite's json()
-// only minifies, so a stored value that does not re-marshal to the same
-// bytes never compares equal (Task 4 blind r2 #1). Fields are therefore only
-// ever appended, each with omitempty, and its tags are never renamed or
-// reordered; TestJSONColumns_AStoredValueReMarshalsToItsBytes pins the
-// encoding of today's rows.
+// blankDeletedArrival, the record write): each compares media_notes byte for
+// byte, against its text as read when it read the row with it (storedJSON),
+// or else against jsonColumn's marshalling of the row (writtenJSON). A stored
+// value that does not re-marshal to the same bytes (keys in another order,
+// a field more) matches only as read: a compare against the marshalling
+// misses, and the writer reads the row again and writes on its next try
+// (HC2-31, HC2-32; Task 4 blind r2 #1). Fields are therefore only ever
+// appended, each with omitempty, and its tags are never renamed or
+// reordered, so a compare against the marshalling holds on its first try;
+// TestJSONColumns_AStoredValueReMarshalsToItsBytes pins the encoding of
+// today's rows.
 type MediaNote struct {
 	TelegramMessageID int    `json:"id"`
 	Note              string `json:"note"`

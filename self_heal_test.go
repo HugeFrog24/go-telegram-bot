@@ -636,40 +636,44 @@ func TestSelfHeal_AStripOfARowsLastUploadRecordsWhenItWent(t *testing.T) { //NOS
 
 // Blind r4 Minor 1 (P1b inverted; scoped r4 finding 4): the request-time
 // strip goes on past a row it cannot strip. Two rows hold the dead upload;
-// the first one's message list is the JSON text null, which no writer here
-// makes and the compare-and-set never matches, so its strip gives up: the
-// second is stripped all the same, the first keeps its dead upload (a
-// later request that reads it heals it again), and the error names the
-// first, as the log does.
+// another write changes the first before each of its strip's tries
+// (contendStrips), so its strip gives up: the second is stripped all the
+// same, the first keeps its dead upload (a later request that reads it
+// heals it again), and the error names the first, as the log does. (Until
+// HC2-31 the first one's list held the JSON text null, which the
+// compare-and-set never matched; it now matches as read.)
 func TestSelfHeal_AStripGoesOnPastARowItCannotStrip(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _ := historyTestBot(t, nil)
 	logged := captureErrors(t)
 	_ = captureInfo(t)
 	k := chatKey(9200)
 	first := b.createMessage(k, 555, "tester", "user", "a", true)
+	first.ImageFileIDs = []string{"f_dead"}
 	require.NoError(t, b.storeMessage(&first))
 	second := b.createMessage(k, 555, "tester", "user", "b", true)
 	second.ImageFileIDs = []string{"f_dead", "f_ok"}
 	require.NoError(t, b.storeMessage(&second))
-	require.NoError(t, b.db.Exec(`UPDATE messages SET image_file_ids = '["f_dead"]', telegram_message_ids = 'null' WHERE id = ?`, first.ID).Error)
+	contendStrips(t, b, first.ID, trimAttempts)
 
 	updated, err := b.markFilesPendingCleanup(context.Background(), k, []string{"f_dead"})
 
 	assert.Equal(t, 1, updated, "the second row is written")
 	assert.Equal(t, []string{"f_ok"}, albumRow(t, b, second.ID).ImageFileIDs, "and stripped, though the first one's strip failed")
-	assert.Equal(t, []string{"f_dead"}, albumRow(t, b, first.ID).ImageFileIDs, "the first keeps its dead upload")
+	assert.Equal(t, "f_dead", albumRow(t, b, first.ID).ImageFileIDs[0], "the first keeps its dead upload")
 	require.ErrorIs(t, err, errAlbumRowContended)
 	assert.Contains(t, err.Error(), fmt.Sprintf("update row %d: ", first.ID))
 	assert.Contains(t, logged.String(), fmt.Sprintf("message row %d: %v", first.ID, errAlbumRowContended), "logged by its row")
 }
 
-// L2: a row whose message list is the JSON text null or the empty text,
-// among other rows holding the same dead upload: that row keeps it (the
-// compare-and-set misses on null, and SQLite's json() refuses the empty
-// text), every other row of the pass is stripped, and the pass returns how
-// many it wrote with the errors joined.
+// L2, flipped by HC2-31 (option B): a row whose message list is the JSON
+// text null or the empty text, among other rows holding the same dead
+// upload. The strip compares the columns as read, byte for byte (col IS ?),
+// so that row is stripped with the others, each on its first try: until
+// HC2-31 its compare missed on null every time (errAlbumRowContended), and
+// SQLite's json() refused the empty text ("malformed JSON"). The odd list,
+// which gorm reads as none, is written as none: NULL.
 func TestSelfHeal_AStripOfAnOddListLeavesTheOtherRowsStripped(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	for shape, want := range map[string]string{"null": errAlbumRowContended.Error(), "": "malformed JSON"} {
+	for _, shape := range []string{"null", ""} {
 		t.Run(fmt.Sprintf("telegram_message_ids %q", shape), func(t *testing.T) {
 			b, _ := historyTestBot(t, nil)
 			logged := captureErrors(t)
@@ -685,21 +689,25 @@ func TestSelfHeal_AStripOfAnOddListLeavesTheOtherRowsStripped(t *testing.T) { //
 			odd := rows[1]
 			require.NoError(t, b.db.Exec("UPDATE messages SET telegram_message_ids = ? WHERE id = ?", shape, odd.ID).Error)
 
+			writes := countStatements(t, b, "update", "messages")
+
 			updated, err := b.markFilesPendingCleanup(context.Background(), k, []string{"f_dead"})
 
-			assert.Equal(t, 2, updated, "the other rows are written")
+			require.NoError(t, err)
+			assert.Equal(t, 3, updated, "every row is written")
+			assert.EqualValues(t, 3, writes.Load(), "each on its first try")
 			for _, i := range []int{0, 2} {
 				left := albumRow(t, b, rows[i].ID)
 				assert.Equal(t, []string{fmt.Sprintf("f_%d", i)}, left.ImageFileIDs, "row %d is stripped", i)
 				assert.Equal(t, []int{200 + i}, left.TelegramMessageIDs, "with its photo's message")
 			}
-			var raw struct{ Files, Items string }
+			var raw struct{ Files, Items *string }
 			require.NoError(t, b.db.Raw("SELECT image_file_ids AS files, telegram_message_ids AS items FROM messages WHERE id = ?", odd.ID).Scan(&raw).Error)
-			assert.Equal(t, `["f_dead","f_1"]`, raw.Files, "the odd row keeps its dead upload")
-			assert.Equal(t, shape, raw.Items, "and its list as it was")
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), fmt.Sprintf("update row %d: %s", odd.ID, want))
-			assert.Contains(t, logged.String(), fmt.Sprintf("message row %d: %s", odd.ID, want), "logged by its row")
+			require.NotNil(t, raw.Files)
+			assert.Equal(t, `["f_1"]`, *raw.Files, "the odd row is stripped of its dead upload")
+			assert.Nil(t, raw.Items, "its list, none as gorm reads it, written as none")
+			assert.NotContains(t, logged.String(), errAlbumRowContended.Error())
+			assert.NotContains(t, logged.String(), "malformed JSON")
 		})
 	}
 }

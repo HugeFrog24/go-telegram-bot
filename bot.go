@@ -960,23 +960,26 @@ func (b *Bot) storeAlbumArrival(message *models.Message, to replyTarget) (Messag
 // blankDeletedArrival takes the message, caption and media notes of an
 // album's first item, deleted while its row was stored, out of that row, as
 // stored (storeAlbumArrival), only while it is still as stored, its labels
-// and notes too, a compare-and-set. It returns the row as the album keeps
-// it: without them. A miss (another write since the store: a deletion that
-// found the row, any write of its columns) reads the row again and applies
-// to it the deletions handled by then (discardIfDeleted), logged by the
-// row's id alone, so the deleted item's message, caption and note never
-// stay on it (scoped Task 4 r2 #6), and returns what is left of it; a read
-// again that fails owes them (oweUnread), as no write then follows that
-// would apply them.
+// and notes too, a compare-and-set: the JSON columns byte for byte as the
+// store wrote them (writtenJSON; HC2-31). It returns the row as the album
+// keeps it: without them. A miss (another write since the store: a deletion that
+// found the row, any write of its columns) reads the row again, its JSON
+// columns as read (readStored), and applies to it the deletions handled by
+// then (discardIfDeletedAsRead, whose trim compares them as read), logged
+// by the row's id alone, so the deleted item's message, caption and note
+// never stay on it (scoped Task 4 r2 #6), and returns what is left of it; a
+// read again that fails owes them (oweUnread), as no write then follows
+// that would apply them.
 func (b *Bot) blankDeletedArrival(row Message) Message {
 	items := map[int]bool{row.TelegramMessageID: true}
 	for _, id := range row.TelegramMessageIDs {
 		items[id] = true
 	}
 	notes := notesWithout(row.MediaNotes, items)
+	stored := writtenJSON(row) // the row as it stored it
 	result := b.db.Unscoped().Model(&Message{}).
-		Where("id = ? AND text IS ? AND telegram_message_id IS ? AND json(telegram_message_ids) IS json(?) AND json(image_labels) IS json(?) AND json(media_notes) IS json(?)",
-			row.ID, row.Text, row.TelegramMessageID, jsonColumn(row.TelegramMessageIDs), jsonColumn(row.ImageLabels), jsonColumn(row.MediaNotes)).
+		Where("id = ? AND text IS ? AND telegram_message_id IS ? AND telegram_message_ids IS ? AND image_labels IS ? AND media_notes IS ?",
+			row.ID, row.Text, row.TelegramMessageID, stored.telegramMessageIDs, stored.imageLabels, stored.mediaNotes).
 		Select("Text", "TelegramMessageID", "TelegramMessageIDs", "MediaNotes").
 		Updates(&Message{MediaNotes: notes})
 	if result.Error != nil {
@@ -991,14 +994,14 @@ func (b *Bot) blankDeletedArrival(row Message) Message {
 	}
 	InfoLogger.Printf("[%s] album row %d in chat %v changed before its deleted first item was taken out of it: the deletions are applied to it as it is now",
 		b.config.ID, row.ID, row.conv())
-	var now []Message
-	if err := b.db.Unscoped().Where("id = ?", row.ID).Limit(1).Find(&now).Error; err != nil {
+	now, read, err := readStored(b.db.Unscoped().Where("id = ?", row.ID).Limit(1))
+	if err != nil {
 		ErrorLogger.Printf("[%s] reading album row %d in chat %v again, its deletions owed: %v", b.config.ID, row.ID, row.conv(), err)
 		b.oweUnread(row.conv(), b.buriedOf(row), 0)
 		return blanked
 	}
 	if len(now) == 1 {
-		if cut, whole := b.discardIfDeleted(now[0]); !whole {
+		if cut, whole := b.discardIfDeletedAsRead(now[0], read); !whole {
 			return cut
 		}
 	}
@@ -1009,11 +1012,13 @@ func (b *Bot) blankDeletedArrival(row Message) Message {
 // arrived after its first to the album's row (storeAlbumArrival) in the
 // database, after the caller added it to the album's copy under
 // albumBuffersMu and released that (blind r4 #5): the database appends to
-// the list as it is there, which a deletion may have trimmed meanwhile, and
-// only while the row holds no uploads, which name every photo once recorded.
+// the list as it is there, which a deletion may have trimmed meanwhile (a
+// list that is not a JSON array, which no writer here makes, as none:
+// rowItemsJSON, so the item is neither lost nor the write failed), and only
+// while the row holds no uploads, which name every photo once recorded.
 func (b *Bot) recordAlbumItem(row uint, k convKey, id int) {
 	err := b.db.Unscoped().Model(&Message{}).Where("id = ? AND image_file_ids IS NULL", row).
-		Update("telegram_message_ids", gorm.Expr("json_insert(COALESCE(telegram_message_ids, '[]'), '$[#]', ?)", id)).Error
+		Update("telegram_message_ids", gorm.Expr("json_insert("+rowItemsJSON+", '$[#]', ?)", id)).Error
 	if err != nil {
 		ErrorLogger.Printf("[%s] recording item %d of album row %d in chat %v: %v", b.config.ID, id, row, k, err)
 	}
@@ -1234,24 +1239,26 @@ func albumOnto(cur Message, rec mediaRecord) Message {
 // arrival, it writes columns of what onto makes of the row as read, only
 // while the row is still as read: its text above all, so a caption edited
 // during the preparation survives (SPA9), its own message, and its item
-// list, uploads, labels and notes. The first try holds the row as stored at
-// arrival; on a miss it reads the row again, live (one a clear or a
-// deletion took is not written: false), and writes what onto makes of
-// that, trimAttempts tries at most (errAlbumRowContended): never a copy
-// read before the miss. A read again that fails gives up, owing the
-// deletions of the row's messages handled by then (oweUnread), as no write
-// then follows that would apply them (Task 3 r5's lesson). onto refuses a
-// row (its error), or finds nothing to write (false). A note that would not
-// count on the row as written is refused (errNoteWouldNotCount), logged by
-// the row's id alone. Written only through gorm's json serializer
-// (Message.ImageLabels, Message.MediaNotes). Once written, the uploads'
-// journal entries close. It returns the row as written.
+// list, uploads, labels and notes, the JSON columns byte for byte (col IS
+// ?; HC2-31, HC2-32). The first try holds the row as stored at arrival
+// (writtenJSON); on a miss it reads the row again, live (one a clear or a
+// deletion took is not written: false), its JSON columns as read
+// (readStored), and writes what onto makes of that, trimAttempts tries at
+// most (errAlbumRowContended): never a copy read before the miss. A read
+// again that fails gives up, owing the deletions of the row's messages
+// handled by then (oweUnread), as no write then follows that would apply
+// them (Task 3 r5's lesson). onto refuses a row (its error), or finds
+// nothing to write (false). A note that would not count on the row as
+// written is refused (errNoteWouldNotCount), logged by the row's id alone.
+// Written only through gorm's json serializer (Message.ImageLabels,
+// Message.MediaNotes). Once written, the uploads' journal entries close. It
+// returns the row as written.
 func (b *Bot) writeRecord(row Message, onto func(cur Message) (Message, bool, error), columns ...string) (Message, bool, error) {
-	cur := row
+	cur, stored := row, writtenJSON(row) // the row as it stored it
 	for try := range trimAttempts {
 		if try > 0 {
-			var now []Message
-			if err := b.db.Where("id = ?", row.ID).Limit(1).Find(&now).Error; err != nil {
+			now, read, err := readStored(b.db.Where("id = ?", row.ID).Limit(1))
+			if err != nil {
 				if gone := b.buriedOf(cur); len(gone) > 0 {
 					b.oweUnread(cur.conv(), gone, 0)
 				}
@@ -1260,7 +1267,7 @@ func (b *Bot) writeRecord(row Message, onto func(cur Message) (Message, bool, er
 			if len(now) == 0 {
 				return Message{}, false, nil // a clear or a deletion took it meanwhile
 			}
-			cur = now[0]
+			cur, stored = now[0], read[now[0].ID]
 		}
 		written, ok, err := onto(cur)
 		if err != nil || !ok {
@@ -1273,10 +1280,10 @@ func (b *Bot) writeRecord(row Message, onto func(cur Message) (Message, bool, er
 			}
 		}
 		result := b.db.Model(&Message{}).
-			Where("id = ? AND text IS ? AND telegram_message_id IS ? AND json(telegram_message_ids) IS json(?) "+
-				"AND json(image_file_ids) IS json(?) AND json(image_labels) IS json(?) AND json(media_notes) IS json(?)",
-				cur.ID, cur.Text, cur.TelegramMessageID, jsonColumn(cur.TelegramMessageIDs),
-				jsonColumn(cur.ImageFileIDs), jsonColumn(cur.ImageLabels), jsonColumn(cur.MediaNotes)).
+			Where("id = ? AND text IS ? AND telegram_message_id IS ? AND telegram_message_ids IS ? "+
+				"AND image_file_ids IS ? AND image_labels IS ? AND media_notes IS ?",
+				cur.ID, cur.Text, cur.TelegramMessageID, stored.telegramMessageIDs,
+				stored.imageFileIDs, stored.imageLabels, stored.mediaNotes).
 			Select(columns).
 			Updates(&Message{ImageFileIDs: written.ImageFileIDs, TelegramMessageIDs: written.TelegramMessageIDs,
 				ImageLabels: written.ImageLabels, MediaNotes: written.MediaNotes, Text: written.Text,
@@ -1854,7 +1861,7 @@ func (c clearReach) rows(db *gorm.DB) *gorm.DB {
 		return db
 	}
 	return db.Where(`NOT (CASE
-		WHEN is_user = ? THEN COALESCE(telegram_message_id, 0) > ? OR EXISTS (SELECT 1 FROM json_each(messages.telegram_message_ids) WHERE json_each.value > ?)
+		WHEN is_user = ? THEN COALESCE(telegram_message_id, 0) > ? OR EXISTS (SELECT 1 FROM json_each(`+rowItemsJSON+`) WHERE json_each.value > ?)
 		WHEN COALESCE(answers_telegram_id, 0) > 0 THEN answers_telegram_id >= ?
 		ELSE `+lowestSentSQL+` >= ? END)`,
 		true, c.msgID, c.msgID, c.msgID, c.msgID)
@@ -1869,7 +1876,7 @@ const ownSentSQL = `CASE WHEN telegram_message_id > 0 THEN telegram_message_id E
 
 // itemsSentSQL is the lowest of a row's other Telegram message ids
 // (telegram_message_ids), NULL for none.
-const itemsSentSQL = `(SELECT MIN(json_each.value) FROM json_each(messages.telegram_message_ids) WHERE json_each.value > 0)`
+const itemsSentSQL = `(SELECT MIN(json_each.value) FROM json_each(` + rowItemsJSON + `) WHERE json_each.value > 0)`
 
 // leavesNoneOf reports whether the clear deletes every user message of
 // batch p that mem holds: a batch only of messages it deletes goes, one

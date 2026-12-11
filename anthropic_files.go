@@ -739,11 +739,10 @@ func (b *Bot) markFilesPendingCleanup(ctx context.Context, k convKey, deadFileID
 	for _, id := range deadFileIDs {
 		deadSet[id] = struct{}{}
 	}
-	var rows []Message
 	scope, args := b.convScope(k)
-	if err := b.db.WithContext(ctx).Where(scope, args...).
-		Where("image_file_ids IS NOT NULL").
-		Find(&rows).Error; err != nil {
+	rows, stored, err := readStored(b.db.WithContext(ctx).Where(scope, args...).
+		Where("image_file_ids IS NOT NULL"))
+	if err != nil {
 		err = fmt.Errorf("scan rows for cleanup: %w", err)
 		ErrorLogger.Printf("[%s] mark files pending cleanup: %v", b.config.ID, err)
 		return 0, err
@@ -753,7 +752,7 @@ func (b *Bot) markFilesPendingCleanup(ctx context.Context, k convKey, deadFileID
 	updated := 0
 	var errs []error
 	for _, row := range rows {
-		_, stripped, stray, err := stripRow(live, row, func(fid string) bool { _, dead := deadSet[fid]; return dead }, func() time.Time { return now })
+		_, stripped, stray, err := stripRow(live, row, stored[row.ID], func(fid string) bool { _, dead := deadSet[fid]; return dead }, func() time.Time { return now })
 		b.logStray(row.ID, stray)
 		if err != nil {
 			ErrorLogger.Printf("[%s] stripping dead uploads from message row %d: %v", b.config.ID, row.ID, err)
