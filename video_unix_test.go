@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -192,6 +193,150 @@ func TestVideoTempRefused_ALinkLoopIsRefused(t *testing.T) { //NOSONAR go:S100 -
 	err := videoTempRefused(tmp)
 	assert.ErrorContains(t, err, "the temp directory "+tmp+": ")
 	assert.ErrorContains(t, err, ": more than 40 links")
+}
+
+// walkWritable ends the walk's refusal of a directory its group or others
+// may write that is not sticky (videoTempComponentRefused).
+const walkWritable = " is writable by its group or others and not sticky"
+
+// D1 round 3's R3-1 (the scoped re-check's SR1): a 0700 directory of the
+// bot's beneath a sticky directory every user may write is accepted (as a
+// TMPDIR beneath /tmp is); t.TempDir() itself lies beneath os.TempDir().
+func TestVideoTempRefused_ADirectoryBeneathAStickyOneOthersMayWriteIsAccepted(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	base := t.TempDir()
+	if info, err := os.Lstat(os.TempDir()); err == nil {
+		t.Logf("os.TempDir() %s: mode %v", os.TempDir(), info.Mode())
+	}
+	assert.NoError(t, videoTempRefused(base), "t.TempDir(), 0700, beneath os.TempDir()")
+	shared := tempDirOf(t, base, "shared", 0o777|fs.ModeSticky)
+	tmp := tempDirOf(t, shared, "tmp", 0o700)
+	assert.NoError(t, videoTempRefused(tmp), "0700 beneath 1777: accepted")
+}
+
+// D1 round 3's R3-1 (SR2): a link in the middle of the path (macOS's /var
+// -> private/var shape): the rest of the path, after the link's target, is
+// checked too, the link relative or absolute; the kernel resolves the path
+// to the directory checked.
+func TestVideoTempRefused_ALinkMidPathHasTheRestOfThePathChecked(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, c := range []struct {
+		name           string
+		folders, leaf  fs.FileMode
+		absolute       bool
+		refusedFolders bool
+		refusedLeaf    bool
+	}{
+		{"relative link, all fine", 0o755, 0o700, false, false, false},
+		{"relative link, a 0777 directory after the link", 0o777, 0o700, false, true, false},
+		{"relative link, a 0770 leaf after the link", 0o755, 0o770, false, false, true},
+		{"absolute link, a 0777 directory after the link", 0o777, 0o700, true, true, false},
+		{"absolute link, all fine", 0o755, 0o700, true, false, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			base := t.TempDir()
+			pv := tempDirOf(t, tempDirOf(t, base, "private", 0o755), "var", 0o755)
+			folders := tempDirOf(t, pv, "folders", c.folders)
+			leaf := tempDirOf(t, tempDirOf(t, folders, "xx", 0o755), "T", c.leaf)
+			target := "private/var"
+			if c.absolute {
+				target = pv
+			}
+			linkOf(t, target, filepath.Join(base, "var"))
+			tmp := filepath.Join(base, "var", "folders", "xx", "T")
+			a, err := os.Stat(tmp)
+			require.NoError(t, err)
+			b, err := os.Stat(leaf)
+			require.NoError(t, err)
+			require.True(t, os.SameFile(a, b), "the kernel resolves the path to the leaf")
+			err = videoTempRefused(tmp)
+			switch {
+			case c.refusedFolders:
+				assert.EqualError(t, err, "the temp directory "+tmp+": "+folders+walkWritable)
+			case c.refusedLeaf:
+				assert.EqualError(t, err, "the temp directory "+tmp+": "+leaf+walkWritable)
+			default:
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+// D1 round 3's R3-1 (SR3): ".." after a link inside a link's target goes
+// to the parent of the directory the link resolved to, as the kernel does,
+// not the lexical one. base/l2 -> "l1/../x", base/l1 -> "real/sub": the
+// kernel's base/l2 is base/real/x, not base/x.
+func TestVideoTempRefused_DotDotAfterALinkInATargetIsPhysical(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, c := range []struct {
+		name          string
+		physical, lex fs.FileMode
+		refused       bool
+	}{
+		{"the physical directory 0770, the lexical one 0700: refused", 0o770, 0o700, true},
+		{"the physical directory 0700, the lexical one 0770: accepted", 0o700, 0o770, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			base := t.TempDir()
+			real := tempDirOf(t, base, "real", 0o755)
+			tempDirOf(t, real, "sub", 0o755)
+			physical := tempDirOf(t, real, "x", c.physical)
+			tempDirOf(t, base, "x", c.lex)
+			linkOf(t, "real/sub", filepath.Join(base, "l1"))
+			tmp := linkOf(t, "l1/../x", filepath.Join(base, "l2"))
+			a, err := os.Stat(tmp)
+			require.NoError(t, err)
+			b, err := os.Stat(physical)
+			require.NoError(t, err)
+			require.True(t, os.SameFile(a, b), "the kernel resolves base/l2 to base/real/x")
+			err = videoTempRefused(tmp)
+			if c.refused {
+				assert.EqualError(t, err, "the temp directory "+tmp+": "+physical+walkWritable)
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
+}
+
+// D1 round 3's R3-1 (SR4): ".." at / stays at /, as the kernel's does: a
+// relative link that climbs past / and comes down again to the real
+// directory.
+func TestVideoTempRefused_DotDotPastTheRootStaysThere(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, mode := range []fs.FileMode{0o700, 0o770} {
+		base := t.TempDir()
+		real := tempDirOf(t, base, "real-"+mode.String(), mode)
+		target := strings.Repeat("../", 64) + strings.TrimPrefix(real, "/")
+		tmp := linkOf(t, target, filepath.Join(base, "up"))
+		a, err := os.Stat(tmp)
+		require.NoError(t, err)
+		b, err := os.Stat(real)
+		require.NoError(t, err)
+		require.True(t, os.SameFile(a, b))
+		err = videoTempRefused(tmp)
+		if mode == 0o700 {
+			assert.NoError(t, err)
+		} else {
+			assert.EqualError(t, err, "the temp directory "+tmp+": "+real+walkWritable)
+		}
+	}
+}
+
+// D1 round 3's R3-1 (SR5): a relative path is refused (videoJobsTemp makes
+// the path absolute first, so this guard is defensive only).
+func TestVideoTempRefused_ARelativePathIsRefused(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	assert.EqualError(t, videoTempRefused("relative/tmp"), "the temp directory relative/tmp: not an absolute path")
+}
+
+// D1 round 3's R3-1 (SR6): a link to a file, and a missing temp directory,
+// are refused, naming the path (the second's message is the os.Lstat's).
+func TestVideoTempRefused_ALinkToAFileAndAMissingDirectoryAreRefused(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	base := t.TempDir()
+	file := filepath.Join(base, "file")
+	require.NoError(t, os.WriteFile(file, nil, 0o600))
+	link := linkOf(t, file, filepath.Join(base, "link"))
+	assert.EqualError(t, videoTempRefused(link), "the temp directory "+link+": "+file+" is not a directory")
+	missing := filepath.Join(base, "missing")
+	err := videoTempRefused(missing)
+	assert.ErrorIs(t, err, fs.ErrNotExist)
+	t.Logf("a missing temp directory: %v", err)
 }
 
 // HC2-26: a video job whose temp directory any user may write, not sticky,
