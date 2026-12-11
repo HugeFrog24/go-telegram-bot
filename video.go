@@ -1021,23 +1021,28 @@ func (s *videoJobsSweep) candidate(found []videoJobsCandidate, path string) []vi
 // (sweepStaleVideoJobs), for its one line.
 type videoJobsSweep struct {
 	removed, failed        int // stale video jobs' directories removed, and those that could not be
-	parents, parentsFailed int // earlier jobs' directories removed, emptied, and those that could not be
+	parents, parentsFailed int // earlier jobs' directories removed, emptied, and those that could not be: removed, opened or looked at
 	planted                int // names a jobs' directory may have that are not the bot's own: another user's, of another mode, a link, a file
-	changed                int // jobs' directories of the bot's own that changed as they were opened: not swept
+	changed                int // jobs' directories of the bot's own that changed as they were opened (errVideoJobsDirChanged): not swept
 }
 
 // sweep sweeps the video jobs' directory at path, a candidate whose
 // os.Lstat as found is info (candidates), unless, as it is opened, it is
-// not the directory found (openVideoJobsDir): changed meanwhile, a race
-// with whoever changed it; own: it is this process's, which stays however
-// empty.
+// not the directory found (openVideoJobsDir's errVideoJobsDirChanged):
+// changed meanwhile, a race with whoever changed it, counted as changed;
+// or it cannot be opened at all (a permission error, too many files open,
+// among others), counted as one that could not be (D1 round 3's R3-2).
+// own: it is this process's, which stays however empty.
 func (s *videoJobsSweep) sweep(path string, info fs.FileInfo, own bool) {
 	dir, err := openVideoJobsDir(path, info)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return // gone meanwhile
-	case err != nil:
+	case errors.Is(err, errVideoJobsDirChanged):
 		s.changed++
+		return
+	case err != nil:
+		s.parentsFailed++
 		return
 	}
 	empty := s.sweepJobs(dir)
@@ -1097,10 +1102,10 @@ func (s *videoJobsSweep) sweepJobs(dir *os.Root) bool {
 }
 
 // log logs what the sweep did, in one line, counts only, if it did or
-// found anything: as an error if anything could not be removed, or a
-// directory of the bot's own changed as it was opened (a race); as
-// information otherwise, names not the bot's own among it, which anyone
-// may plant in a shared temp directory (D1 round 2's R2-5).
+// found anything: as an error if anything could not be removed, opened
+// or looked at, or a directory of the bot's own changed as it was opened
+// (a race); as information otherwise, names not the bot's own among it,
+// which anyone may plant in a shared temp directory (D1 round 2's R2-5).
 func (s videoJobsSweep) log(bot string) {
 	if s == (videoJobsSweep{}) {
 		return

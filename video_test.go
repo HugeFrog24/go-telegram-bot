@@ -1268,6 +1268,40 @@ func TestSweepStaleVideoJobs_SweepsNothingWhenTheDirectoryOpenedIsNotTheOneCheck
 	assert.NotContains(t, counted.String(), "removed", "nothing is swept")
 }
 
+// D1 round 3's R3-2 (the scoped re-check's N4): a jobs' directory of the
+// bot's own whose open fails for another reason than a change (here the
+// open itself refused with a permission error, as EACCES is; too many
+// files open, EMFILE, is another) is counted as one that could not be,
+// not as one that changed as it was opened; the line is an error either
+// way, and nothing in it is swept.
+func TestSweepStaleVideoJobs_AJobsDirectoryThatCannotBeOpenedIsCountedAsCouldNotBe(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _, _, _ := videoTurnBot(t)
+	logged := captureErrors(t)
+	_ = captureInfo(t)
+	asIfANewProcess(t)
+	earlier := filepath.Join(videoTempRoot, jobsDirName(b.install)+"-earlier")
+	job := staleDir(t, filepath.Join(earlier, "video-job-kept"))
+	old := time.Now().Add(-2 * staleVideoJobAge)
+	require.NoError(t, os.Chmod(earlier, 0o700))
+	require.NoError(t, os.Chtimes(earlier, old, old))
+	opened := 0
+	prev := openVideoJobsRoot
+	t.Cleanup(func() { openVideoJobsRoot = prev })
+	openVideoJobsRoot = func(name string) (*os.Root, error) {
+		opened++
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
+	}
+
+	b.sweepStaleVideoJobs()
+
+	require.Positive(t, opened, "the earlier jobs' directory was opened")
+	assert.FileExists(t, job, "nothing in it is swept")
+	assert.DirExists(t, earlier, "and it stays")
+	assert.Contains(t, logged.String(), fmt.Sprintf("video sweep: 0 stale video job directories removed, 0 could not be; "+
+		"0 earlier video jobs' directories removed, %d could not be; 0 names not the bot's own, not swept; 0 of the bot's own changed as they were opened, not swept", opened),
+		"could not be, not changed: an error")
+}
+
 // E2: the sweep of stale video jobs' directories runs as the bot starts and
 // with each run of the video sweep after (hourly; here every 10 ms): a
 // directory a crashed process left goes at startup, one left later at the
