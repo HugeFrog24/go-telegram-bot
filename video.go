@@ -699,8 +699,11 @@ var errVideoJobsDirChanged = errors.New("it changed as it was opened")
 // On Windows os.SameFile reads info's file ID by its path as it compares
 // (an os.Lstat's is read lazily), so it compares what is at the path then,
 // not what was checked: that is safe there, as the temp directory
-// (%TEMP%) is the user's own, and a directory a job holds open as a Root
-// cannot be renamed (os.OpenRoot shares no delete).
+// (%TEMP%) is the user's own. There a jobs' directory held by os.OpenRoot,
+// as here, cannot be renamed; a job's own directory in it, held by
+// Root.OpenRoot, can be (it shares delete), and a directory put in its
+// place before the post-write check is caught by it (videoJobDir.write;
+// D1 round 2's re-checks, their Windows probes SW1 and ZZR2W).
 func openVideoJobsDir(parent string, info fs.FileInfo) (*os.Root, error) {
 	dir, err := openVideoJobsRoot(parent)
 	if err != nil {
@@ -797,9 +800,12 @@ func newVideoJobDir(install string) (*videoJobDir, error) {
 // user, as the temp directory's path lets no one else change it
 // (videoTempRefused, D1 round 2's R2-2). On Windows os.SameFile reads the
 // path's file ID as it compares (an os.Lstat's is read lazily, by path):
-// it compares what is at the path then, which is safe there, as the temp
-// directory (%TEMP%) is the user's own, and the job's directory, held open
-// as a Root, cannot be renamed (os.OpenRoot shares no delete).
+// it compares what is at the path then. There the job's directory, held by
+// Root.OpenRoot, can be renamed while it is held (it shares delete; the
+// jobs' directory, held by os.OpenRoot, cannot), and a directory put in
+// its place before the check is caught by it; that is safe, as the temp
+// directory (%TEMP%) is the user's own (D1 round 2's re-checks, their
+// Windows probes SW1 and ZZR2W).
 func (d *videoJobDir) write(data []byte) (string, error) {
 	if err := writeVideoFile(d.root, videoDownloadName, data); err != nil {
 		return "", err

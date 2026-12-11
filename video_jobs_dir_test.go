@@ -452,10 +452,10 @@ func TestVideoJobsDir_JobsOfOneProcessMakeOneParentAgain(t *testing.T) { //NOSON
 // makes its own in it (the name's seam runs there). The job's directory is
 // made and opened through the parent's Root, in the directory opened;
 // nothing is made at the path; the write lands there too, and the
-// post-write check refuses the path. On Windows a directory held open as a
-// Root cannot be renamed (os.OpenRoot shares no delete), so the swap itself
-// is refused there and the test skips, saying so: that refusal is no test
-// of the Root (the scoped review's F5).
+// post-write check refuses the path. On Windows the jobs' directory, held
+// by os.OpenRoot, cannot be renamed (os.OpenRoot shares no delete), so the
+// swap itself is refused there and the test skips, saying so: that refusal
+// is no test of the Root (the scoped review's F5).
 func TestNewVideoJobDir_AParentSwappedAfterItsOpenGetsNothingByPath(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	useVideoTempRoot(t)
 	asIfANewProcess(t)
