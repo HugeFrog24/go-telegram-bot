@@ -110,6 +110,9 @@ func (b *Bot) handleDeletedBusinessMessages(ctx context.Context, deleted *models
 		rows = withRows(rows, maybe)
 	}
 	if len(rows) == 0 {
+		// No row stands for them: memory still loses them, by their
+		// Telegram ids, so no later request holds a deleted message.
+		b.deleteFromMemory(k, gone, nil)
 		return
 	}
 	b.applyDeletion(ctx, k, gone, rows)

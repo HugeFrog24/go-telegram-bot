@@ -54,6 +54,26 @@ func storedAnywhere(t *testing.T, b *Bot, text string) bool {
 	return n > 0
 }
 
+// HC2-37: a deletion of a message no row stands for any more (its row
+// deleted by a path that left memory as it was): memory still loses it, by
+// its Telegram id, and its tombstone is laid as before.
+func TestDeleted_AMessageWithNoRowStillLeavesMemory(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	m := storeTgIn(t, b, shopChat, 21, "NO-ROW: delete me")
+	storeTgIn(t, b, shopChat, 22, "KEPT")
+	require.NoError(t, b.db.Exec("DELETE FROM messages WHERE id = ?", m.ID).Error)
+
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 21))
+	waitAllIdle(t, b)
+
+	held := strings.Join(memoryOf(b, shopChat), "\n")
+	assert.NotContains(t, held, "NO-ROW", "out of memory")
+	assert.Contains(t, held, "KEPT", "the message not deleted stays")
+	assert.True(t, b.buried(shopChat, 21), "its tombstone is laid")
+}
+
 // Blind #2 inverted (P2): the customer deletes their message and the bot's
 // reply to it: both leave memory and are deleted for good.
 func TestDeleted_TheBotsReplyLeavesWithTheMessage(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
