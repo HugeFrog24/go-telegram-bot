@@ -2068,6 +2068,52 @@ func TestOrphans_AnUnreadableConfigStillSweepsTheVideosOfBotsNoProcessRuns(t *te
 	assert.Contains(t, logs.String(), "a config file could not be read")
 }
 
+// HC2-45: while the host clock is ahead of Telegram's time by more than
+// clockAheadBound, the steward sweeps no row of a bot this process does not
+// run, but still runs that bot's video sweep, by the earlier clock: of a
+// removed bot's two videos, the one expired by both clocks goes, and the
+// one expired by the host clock alone stays (nothing goes early); its row
+// past retention stays; and a bot never seen is not recorded as first
+// seen, as the gate holds back first sights with the rows (the rows alone
+// would not show the gate: the stand-in's own sweep is gated by its clock
+// too).
+func TestOrphans_AHostClockAheadStillSweepsTheVideosOfBotsNoProcessRuns(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	steward, _ := businessVideoBot(t)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	clock := steward.clock.(*MockClock)
+	dir := t.TempDir()
+	writeBotConfig(t, dir, "running.json", steward.config.ID, "tok-running", true, "")
+	stewardOf(t, steward, dir)
+	orphanBotRecord(t, steward, 60, "removed_bot")
+	o := standIn(steward, 60, "removed_bot")
+	row := rowOfBot(t, steward, 60, "a video message of a bot not run here", time.Hour)
+	steward.noteServerTime(clock.Now()) // Telegram's time is the host's
+	expired := saveTestVideo(t, o, row.conv(), 10, 32)
+	clock.Advance(5 * time.Minute)
+	early := saveTestVideo(t, o, row.conv(), 11, 32)
+	for _, v := range []*Video{&expired, &early} {
+		require.NoError(t, o.linkVideoToMessage(v.ID, row.ID))
+		v.MessageID = row.ID
+	}
+	old := rowOfBot(t, steward, 60, "a row 100 days old", 100*day)
+	unseen := rowOfBot(t, steward, 61, "a row of a bot never seen", time.Hour)
+	clock.Advance(time.Duration(steward.video.RetentionHours)*time.Hour - 3*time.Minute)
+	steward.noteServerTime(clock.Now()) // the first expired 2 minutes ago, the second expires in 3
+	seenAgo(t, steward, 60, absentBeforeSwept+10*day)
+	clock.Jump(10 * time.Minute) // the host clock jumps ahead: past both expiries by its reading
+	ahead, known := steward.clockAhead()
+	require.True(t, known)
+	require.Greater(t, ahead, clockAheadBound)
+
+	steward.sweepOrphanBots(context.Background())
+
+	requireEvicted(t, o, expired, "expired by both clocks")
+	requireVideoKept(t, o, early, "expired by the host clock alone")
+	requireKept(t, steward, row, old, unseen)
+	assert.Nil(t, lastSeenOf(t, steward, 61), "no first sight is recorded")
+}
+
 // Scoped r3 SJ3c (mutant SR3M12; J3, E1): while a config file cannot be
 // read, a bot only the store names (no record, no row: a database reset)
 // still loses its directory, once no live video holds it, and a bot with

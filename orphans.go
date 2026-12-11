@@ -50,8 +50,10 @@ import (
 // The absence test goes by the earlier of the steward's clock and
 // Telegram's time (earlierNow), and the stamps it reads and writes, a
 // running bot's (heartbeat) and its own first sight of one (seeFirst), by
-// the later (laterNow); it sweeps only once Telegram's time is known and
-// while its clock is not ahead of it (clockAhead). So neither a host clock
+// the later (laterNow); it sweeps only once Telegram's time is known, and
+// sweeps no bot's rows, nor records a first sight, while its clock is more
+// than clockAheadBound ahead of it (clockAhead), though the video sweeps
+// still run, by the earlier clock (sweepOrphanBots). So neither a host clock
 // jumped either way nor a Telegram time forged ahead makes a bot look
 // absent: either only keeps a bot longer.
 type orphanSweep struct {
@@ -253,8 +255,12 @@ func (o *orphanSweep) retentionFor(bot orphanBot, now time.Time) orphanVerdict {
 // sweep when no process runs it (sweepOrphanVideos). While a config file
 // cannot be read, no row goes and no first sight is recorded (it may be
 // that file's bot), but the video sweeps still run: they need no config,
-// a video going at its own expiry (R1; scoped r2 I-2, blind r2 #4a). It
-// reports whether one stopped at its bound with more to sweep.
+// a video going at its own expiry (R1; scoped r2 I-2, blind r2 #4a). So
+// too while the host clock is ahead of Telegram's time by more than
+// clockAheadBound: no row goes and no first sight is recorded, but the
+// video sweeps run, by the earlier clock, so no video goes early (HC2-45).
+// Nothing runs before Telegram's time is known. It reports whether one
+// stopped at its bound with more to sweep.
 func (b *Bot) sweepOrphanBots(ctx context.Context) (more bool) {
 	o := b.orphans
 	if o.unreadable && !o.unreadableLogged {
@@ -262,9 +268,11 @@ func (b *Bot) sweepOrphanBots(ctx context.Context) (more bool) {
 		InfoLogger.Printf("[%s] retention: a config file could not be read, so no bot this process does not run has its rows swept; "+
 			"their videos still go at their own expiry", b.config.ID)
 	}
-	if ahead, known := b.clockAhead(); !known || ahead > clockAheadBound {
+	ahead, known := b.clockAhead()
+	if !known {
 		return false // the steward's own sweep logged why
 	}
+	rows := !o.unreadable && ahead <= clockAheadBound // the host clock ahead: the steward's own sweep logged it
 	bots, err := b.botsWithRows()
 	if err != nil {
 		ErrorLogger.Printf("[%s] retention: reading which bots the database holds: %v", b.config.ID, err)
@@ -277,7 +285,7 @@ func (b *Bot) sweepOrphanBots(ctx context.Context) (more bool) {
 		if ctx.Err() != nil {
 			return true
 		}
-		if !o.unreadable && b.sweepOrphanRows(ctx, bot, now, seen) {
+		if rows && b.sweepOrphanRows(ctx, bot, now, seen) {
 			more = true
 		}
 		if o.videosUnrun(bot, now) {
@@ -370,7 +378,13 @@ func (b *Bot) sweepOrphanVideos(bot orphanBot) {
 // seeFirst records that the steward first saw bot, which no process it
 // knows of runs and no config here names, at now: its absence is counted
 // from then (absentBeforeSwept). A bot with no record left is given one, by
-// its ID, with no identifier, to hold it.
+// its ID, with no identifier, to hold it. The stamp is a sight like any
+// other: for seenElsewhere after it the bot looks seen (seenWithin), and its
+// video sweep is skipped (videosUnrun), though the run that records it
+// still sweeps its videos (by the bot as read, with no stamp). So a bot
+// first seen has its expired videos swept up to three hours late, once (and
+// later by as far as the later clock, which stamps it, is ahead of the
+// earlier, which reads it: HC2-45, the stamp left as it is).
 func (b *Bot) seeFirst(bot orphanBot, now time.Time) {
 	err := b.db.Exec(`INSERT INTO bot_models (id, created_at, updated_at, last_seen_at) VALUES (?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at WHERE bot_models.last_seen_at IS NULL`,
