@@ -762,7 +762,12 @@ const rowListsItem = `(NOT EXISTS (SELECT 1 FROM json_each(` + rowItemsJSON + `)
 // empty one for NULL, JSON null (a nil list), the empty text (not JSON, on
 // which json_each and json_insert fail) or anything but an array, of which
 // json_each would make rows of its own (the value, or an object's members).
-// Every read that takes the list apart, and the write that appends to it
+// json_valid with one argument takes RFC 8259 text alone, so a list SQLite's
+// JSON functions read as an array, stored as JSONB, as JSON5, or with a raw
+// control character in a string, which no writer here makes, counts as none
+// too: a read that takes it apart finds none of its items, and
+// recordAlbumItem's append keeps none of them, so they are lost. Every read
+// that takes the list apart, and the write that appends to it
 // (recordAlbumItem), goes through it or its twin (rowUploadsJSON; HC2-31's
 // ruling 2). It is no lenient serializer: a value gorm's json serializer
 // cannot parse still fails the read of its row, as it always has (the empty

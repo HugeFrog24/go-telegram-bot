@@ -115,11 +115,15 @@ type Message struct {
 	// left out goes with that strip.
 	//
 	// A note that does not count is a writer's bug. It is never shown and
-	// keeps nothing, and the next cut or strip of its row drops it, logged by
-	// the row's id. But a deletion of its item alone never finds its row: the
-	// deletion lookups go by the row's own message and its list
-	// (rowsOfMessages, buriedOf), never inside its notes. So on a row no cut
-	// or strip reaches, such a note stays in the database until the row goes.
+	// keeps nothing. The next cut or strip that writes its row drops it,
+	// logged once by the row's id (logStray); a cut that takes the row whole
+	// drops it with the row, unlogged, and memory's cuts (of a copy it
+	// holds, or of a row it loads while a deletion on it is owed: owedView)
+	// drop it from the copy unlogged, by design. But a deletion of its item
+	// alone never finds its row: the deletion lookups go by the row's own
+	// message and its list (rowsOfMessages, buriedOf), never inside its
+	// notes. So on a row no cut or strip reaches, such a note stays in the
+	// database until the row goes.
 	// NULL for none.
 	//
 	// Written only through gorm's json serializer, never through SQLite's

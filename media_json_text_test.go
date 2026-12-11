@@ -8,7 +8,9 @@ package main
 // HC2-32 (option B) each compare holds the columns byte for byte, as read
 // when the writer read the row with them (readStored), so a value no writer
 // here makes (the JSON text null, the empty text, keys in another order, a
-// field more) is written over on the first try that read it.
+// field more) matches as it is on the first try that read it, and is
+// written over only where that writer writes the column (a blanking writes
+// no image_labels, an album's record no media_notes).
 
 import (
 	"context"
@@ -215,11 +217,11 @@ func TestJSONColumns_ATrimComparesTheColumnsAsRead(t *testing.T) { //NOSONAR go:
 
 // HC2-31 and HC2-32 (option B): every read a writer makes of the row it
 // writes reads the JSON columns as stored, and its compare holds them byte
-// for byte, so a row whose image_labels hold the JSON text null is written
-// on the first try that read it: a trim's or a strip's retry, after another
-// write changed the row before its first try (one miss, then the write),
-// and the payment of an owed trim or of a deletion whose lookup failed (one
-// write).
+// for byte, so a row whose image_labels hold the JSON text null matches as
+// it is on the first try that read it, and that try writes: a trim's or a
+// strip's retry, after another write changed the row before its first try
+// (one miss, then the write), and the payment of an owed trim or of a
+// deletion whose lookup failed (one write).
 func TestJSONColumns_ARetryAndAPaymentReadTheColumnsAsStored(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	t.Run("a trim's retry", func(t *testing.T) {
 		b, _ := businessVideoBot(t)

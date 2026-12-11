@@ -7,9 +7,11 @@ package main
 // one keeps a row a deletion leaves nothing else of; a cut keeps exactly the
 // notes that count on what it leaves. A note that does not count is a
 // writer's bug: never shown, it keeps nothing, and the next cut of its row
-// drops it, logged by the row's id alone. The deletion lookups stay as they
-// are, by a row's own message and its list, so a deletion of such a note's
-// item alone never finds its row (the residue, pinned below).
+// drops it, logged by the row's id alone where a trim writes the cut (a cut
+// that takes the row whole drops it with the row, and memory's cut of a
+// copy drops it, unlogged). The deletion lookups stay as they are, by a
+// row's own message and its list, so a deletion of such a note's item alone
+// never finds its row (the residue, pinned below).
 
 import (
 	"context"

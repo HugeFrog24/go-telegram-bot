@@ -646,8 +646,11 @@ func jsonColumn[T any](s []T) any {
 // compare-and-sets (stripRow, trimAlbumRow, blankDeletedArrival,
 // writeRecord) compare them byte for byte (col IS ?), never through json(),
 // so a value no writer here makes (the JSON text null, the empty text, keys
-// in another order, a field more) matches as it is, and is written over on
-// the first try that read it (HC2-31, HC2-32). The write is as ever: gorm's
+// in another order, a field more) matches as it is on the first try that
+// read it (HC2-31, HC2-32), and is written over only where that writer
+// writes the column: a strip and a trim write all four, a blanking no
+// image_labels or image_file_ids, an album's record no media_notes, and a
+// column a write leaves out keeps its value. The write is as ever: gorm's
 // json serializer, NULL for none.
 type storedJSON struct {
 	imageFileIDs, telegramMessageIDs, imageLabels, mediaNotes any

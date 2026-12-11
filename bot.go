@@ -1012,12 +1012,16 @@ func (b *Bot) blankDeletedArrival(row Message) Message {
 // arrived after its first to the album's row (storeAlbumArrival) in the
 // database, after the caller added it to the album's copy under
 // albumBuffersMu and released that (blind r4 #5): the database appends to
-// the list as it is there, which a deletion may have trimmed meanwhile (a
-// list that is not a JSON array, which no writer here makes, as none:
-// rowItemsJSON, so the item is neither lost nor the write failed), and only
-// while the row's uploads are NULL, none recorded yet: once recorded, they
-// name every photo (a value no writer here makes there, the JSON text null
-// or the empty text, counts as recorded, so the item is not appended).
+// the list as it is there, which a deletion may have trimmed meanwhile, and
+// only while the row's uploads are NULL, none recorded yet: once recorded,
+// they name every photo (a value no writer here makes there, the JSON text
+// null or the empty text, counts as recorded, so the item is not
+// appended). A list that is not a JSON array, which no writer here makes,
+// counts as none (rowItemsJSON), so the item is neither lost nor the write
+// failed. So does a list SQLite's JSON functions read as an array but
+// json_valid does not take (stored as JSONB, as JSON5, or with a raw
+// control character in a string), which no writer here makes either: the
+// item then replaces it, and the list's other items are lost.
 func (b *Bot) recordAlbumItem(row uint, k convKey, id int) {
 	err := b.db.Unscoped().Model(&Message{}).Where("id = ? AND image_file_ids IS NULL", row).
 		Update("telegram_message_ids", gorm.Expr("json_insert("+rowItemsJSON+", '$[#]', ?)", id)).Error
