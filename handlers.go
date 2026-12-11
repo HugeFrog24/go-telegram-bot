@@ -1249,9 +1249,21 @@ func (b *Bot) servedOrDirect(ctx context.Context, msg *models.Message) (business
 // took the captioned item's picture out of (a dead or expired upload, m-1)
 // no longer lists that item, and an edit of its caption is refused; the row
 // and memory keep the caption they had. A row of a single message lists its
-// own message or none, so its edits are applied as ever. A message found
-// deleted re-arms no window, restarts no turn and costs no rate limit.
+// own message or none, so its edits are applied as ever; its deletion takes
+// the row whole, whatever its text, so an edit written just before it whose
+// read again fails leaves nothing of it either (scoped Task 3 r5 #1's carry,
+// closed as moot). A message found deleted re-arms no window, restarts no
+// turn and costs no rate limit. An edit of a message id of 0 or below,
+// which Telegram never sends, is dropped first.
 func (b *Bot) handleEditedMessage(ctx context.Context, edited *models.Message) {
+	if edited.ID <= 0 {
+		// Telegram never sends one (blind Task 3 r5 Minor 3): dropped before
+		// anything reads or writes, as editRow's update, unlimited, would
+		// reach every row of the sender whose own message is 0.
+		InfoLogger.Printf("[%s] edit to message %d in chat %v dropped: no message has that id",
+			b.config.ID, edited.ID, targetFor(edited, edited.BusinessConnectionID).conv())
+		return
+	}
 	text := edited.Text
 	if text == "" {
 		text = edited.Caption

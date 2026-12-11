@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -121,6 +122,29 @@ func TestEditGuard_PastTheTombstonesBounds(t *testing.T) { //NOSONAR go:S100 -- 
 	}
 }
 
+// forgetCopy takes the copy of row id out of conversation k's memory, its
+// memory kept loaded.
+func forgetCopy(b *Bot, k convKey, id uint) {
+	b.chatMemoriesMu.Lock()
+	defer b.chatMemoriesMu.Unlock()
+	mem := b.chatMemories[k]
+	mem.Messages = slices.DeleteFunc(mem.Messages, func(m Message) bool { return m.ID == id })
+}
+
+// failNextRead fails, once armed, the next read of messages: an edit's
+// re-read, armed just as the deletion that races it is applied.
+func failNextRead(t *testing.T, b *Bot) *atomic.Bool {
+	t.Helper()
+	var fail atomic.Bool
+	require.NoError(t, b.db.Callback().Query().Before("gorm:query").Register("test:fail_edit_reread", func(db *gorm.DB) {
+		if db.Statement.Table == "messages" && fail.CompareAndSwap(true, false) {
+			_ = db.AddError(errors.New("disk I/O error"))
+		}
+	}))
+	t.Cleanup(func() { _ = b.db.Callback().Query().Remove("test:fail_edit_reread") })
+	return &fail
+}
+
 // Scoped Task 3 r5 #1, the album's half (its probe SR5i; the user carried
 // it to H-C2, and the J1 guard makes that carry moot for albums): the
 // deletion of 20 lands at the edit's write, and the edit's re-read then
@@ -137,18 +161,9 @@ func TestEditGuard_AnEditsReReadThatFailsAfterTheRace(t *testing.T) { //NOSONAR 
 			row := editedAlbum(t, b)
 			b.getOrCreateChatMemory(shopChat)
 			if !held {
-				b.chatMemoriesMu.Lock()
-				mem := b.chatMemories[shopChat]
-				mem.Messages = slices.DeleteFunc(mem.Messages, func(m Message) bool { return m.ID == row.ID })
-				b.chatMemoriesMu.Unlock()
+				forgetCopy(b, shopChat, row.ID)
 			}
-			var failRead atomic.Bool
-			require.NoError(t, b.db.Callback().Query().Before("gorm:query").Register("test:fail_edit_reread", func(db *gorm.DB) {
-				if db.Statement.Table == "messages" && failRead.CompareAndSwap(true, false) {
-					_ = db.AddError(errors.New("disk I/O error"))
-				}
-			}))
-			t.Cleanup(func() { _ = b.db.Callback().Query().Remove("test:fail_edit_reread") })
+			failRead := failNextRead(t, b)
 			atEditWrite(t, b, "EDITED caption", func() {
 				b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 20))
 				failRead.Store(true) // the next read of messages: the edit's re-read
@@ -289,5 +304,73 @@ func TestEditGuard_ASingleMessagesEditIsAppliedAsEver(t *testing.T) { //NOSONAR 
 				}
 			})
 		}
+	}
+}
+
+// Scoped Task 3 r5 #1, the single message's half (HC2-33: the carry is
+// closed as moot): the deletion of message 30 lands just after the edit's
+// write, and the edit's re-read then fails. The deletion takes the row
+// whole, by its id, whatever its text, and memory's copy with it: neither
+// the database nor memory holds the edited text, whether memory held the
+// message or not, and nothing owed brings it back.
+func TestEditGuard_ASingleMessagesReReadThatFailsAfterItsDeletion(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, held := range []bool{true, false} {
+		t.Run(fmt.Sprintf("memory holds it %v", held), func(t *testing.T) {
+			b, _ := historyTestBot(t, nil)
+			_ = captureInfo(t)
+			logged := captureErrors(t)
+			m := storeTgIn(t, b, shopChat, 30, "SINGLE")
+			if !held {
+				forgetCopy(b, shopChat, m.ID)
+			}
+			failRead := failNextRead(t, b)
+			var fired atomic.Bool
+			require.NoError(t, b.db.Callback().Update().After("gorm:commit_or_rollback_transaction").Register("test:after_edit_write", func(db *gorm.DB) {
+				if set, ok := db.Statement.Dest.(map[string]any); ok && db.Statement.Table == "messages" && set["text"] == "EDITED single" &&
+					fired.CompareAndSwap(false, true) {
+					b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 30))
+					failRead.Store(true) // the next read of messages: the edit's re-read
+				}
+			}))
+			t.Cleanup(func() { _ = b.db.Callback().Update().Remove("test:after_edit_write") })
+
+			b.handleUpdate(context.Background(), nil, textEdited(customer, 30, "EDITED single"))
+			failRead.Store(false)
+			waitAllIdle(t, b)
+			b.payDebts()
+
+			require.True(t, fired.Load(), "the edit was written, and the deletion landed just after")
+			require.Contains(t, logged.String(), "reading the row of edited message 30", "the edit's re-read failed")
+			assert.False(t, storedAnywhere(t, b, "EDITED single"), "the database holds no edited text")
+			assert.False(t, storedAnywhere(t, b, "SINGLE"), "nor the text it replaced")
+			assert.NotContains(t, strings.Join(memoryOf(b, shopChat), "\n"), "SINGLE", "nor does memory")
+			b.chatMemoriesMu.Lock()
+			delete(b.chatMemories, shopChat) // as an unload would
+			b.chatMemoriesMu.Unlock()
+			b.getOrCreateChatMemory(shopChat)
+			assert.NotContains(t, strings.Join(memoryOf(b, shopChat), "\n"), "SINGLE", "nor a reload")
+		})
+	}
+}
+
+// Blind Task 3 r5 Minor 3 (HC2-33): Telegram never sends a message id of 0
+// or below. An edit that names one is dropped before anything reads or
+// writes: it never reaches the rows of its sender whose own message is 0
+// (editRow's update has no limit), nor memory.
+func TestEditGuard_AnEditOfMessageZeroOrBelowIsDropped(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, id := range []int{0, -1} {
+		t.Run(fmt.Sprint("message ", id), func(t *testing.T) {
+			b, _ := historyTestBot(t, nil)
+			info := captureInfo(t)
+			_ = captureErrors(t)
+			m := storeTgIn(t, b, shopChat, id, "NUMBERLESS")
+
+			b.handleUpdate(context.Background(), nil, textEdited(customer, id, "EDITED numberless"))
+			waitAllIdle(t, b)
+
+			assert.Equal(t, "NUMBERLESS", albumRow(t, b, m.ID).Text, "the row's text is unchanged")
+			assert.NotContains(t, strings.Join(memoryOf(b, shopChat), "\n"), "EDITED", "and memory's")
+			assert.Contains(t, info.String(), fmt.Sprintf("[test_bot] edit to message %d in chat %v dropped", id, shopChat))
+		})
 	}
 }
