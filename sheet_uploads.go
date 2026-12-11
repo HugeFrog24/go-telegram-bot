@@ -22,17 +22,27 @@ import (
 // off.
 //
 // Each limit is shared at the scope of what it protects (batch D2's ruling
-// 1). The CPU is the process's, so the video job slots, the places in the
-// video line and in the video sticker line, and the frame lookups' slot and
-// shares are the process's, shared by its bots (videoJobSlots,
-// stickerJobSlots, videoPlaces, stickerPlaces, lookupSlots, lookupShares).
-// A Files API key's capacity is a bot's, so these tokens are each bot's own
-// (sheetUploadPool): a process of N bots has up to 4 × N such uploads in
-// flight.
+// 1, its premise corrected in its round 2). The CPU is the process's, so
+// the video job slots, the places in the video line and in the video
+// sticker line, and the frame lookups' slot and shares are the process's,
+// shared by its bots (videoJobSlots, stickerJobSlots, videoPlaces,
+// stickerPlaces, lookupSlots, lookupShares). The Files API's limit is the
+// organization's (about 500 requests a minute, its uploads, lists and
+// deletes together), and the process cannot tell which of its bots' keys
+// are of one organization: so its deletes are paced for the whole process
+// (inlineFilesPace, backgroundFilesPace; ruling 9.2), and its uploads in
+// flight are bounded per bot, by these tokens (sheetUploadPool), as each
+// bot's uploads are its own: a process of N bots has up to 4 × N such
+// uploads in flight.
 //
-// The residual: bots on one API key can still be rate limited (429) by the
-// Files API together, but no waiter of one bot fails for another bot's
-// uploads. Within a bot the wait (sheetUploadWait) equals the hold (an
+// The residual: bots whose keys are of one organization, or that share a
+// key (a bot with no anthropic_api_key uses the environment's), share that
+// limit, so one bot's uploads can make another bot's slow, or fail (429s
+// past the retries the client makes within an upload's 2 minutes): that
+// bot's sheets are then "could not be processed", and an album of its
+// whose not-watched picture's upload fails so fails whole. What no bot
+// does is wait for, or run out waiting for, another bot's tokens. Within a
+// bot the wait (sheetUploadWait) equals the hold (an
 // upload's photoUploadTimeout), 2 minutes each: while its Files API is slow
 // (429s, and the retries the client makes within an upload's 2 minutes),
 // its 4 uploads can each hold their token that long, so its uploads go out
