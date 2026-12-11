@@ -1201,7 +1201,7 @@ func TestRecordWrite_AWatchedVideosSheetRecordsItsUploadsExpiry(t *testing.T) { 
 }
 
 // E5 (the scoped review's SM9): a video whose message is deleted while it
-// is saved (saveVideo looks again once its file is written, and refuses it
+// is saved (saveVideo looks again once its record is stored, and refuses it
 // with errItemDeleted) is stopped, not failed: no note is ever written for
 // it, not even while its deletion is owed and not yet paid, nothing is asked
 // of the model, and nothing of it is kept.
@@ -1237,6 +1237,48 @@ func TestVideoJob_ADeletionDuringItsSaveStopsItWithNoNote(t *testing.T) { //NOSO
 			requireJobsFree(t, b)
 		})
 	}
+}
+
+// HC2-44: a video whose message's deletion lands just before the save
+// writes its file (the deletion's tombstone, then its drop of the message's
+// videos, which takes the record and removes the video's directory, so the
+// write fails) is logged as deleted as it was saved, with the bot's prefix,
+// never as a save that failed; it is stopped, with no note, and nothing of
+// it is kept.
+func TestVideoJob_ADeletionJustBeforeItsFileIsWrittenIsLoggedAsOne(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, stub, _, files := videoTurnBot(t)
+	logged := captureInfo(t)
+	_ = captureErrors(t)
+	standInVideoTools(t)
+	files.put("v93", standInClip)
+	b.getOrCreateChatMemory(shopChat)
+	write := writeStoredVideo
+	t.Cleanup(func() { writeStoredVideo = write })
+	var landed atomic.Bool
+	var rowID atomic.Uint64
+	writeStoredVideo = func(dir *os.Root, name string, data []byte) error {
+		if landed.CompareAndSwap(false, true) {
+			var row Message
+			if b.db.Where("telegram_message_id = ?", 93).Limit(1).Find(&row).Error == nil {
+				rowID.Store(uint64(row.ID)) // the row the job logs by
+			}
+			b.buryMessages(shopChat, []int{93})
+			b.dropVideosOfItems(shopChat, map[int]bool{93: true}, "its message was deleted")
+		}
+		return write(dir, name, data)
+	}
+
+	b.handleUpdate(context.Background(), nil, shopVideo(93, "SECRET caption", models.Video{Duration: 5}))
+	waitAllIdle(t, b)
+
+	require.True(t, landed.Load(), "the deletion landed before the write")
+	require.NotZero(t, rowID.Load())
+	assert.Contains(t, logged.String(), fmt.Sprintf("[%s] video message %d in chat %v not watched: it was deleted as it was saved", b.config.ID, rowID.Load(), shopChat))
+	assert.NotContains(t, logged.String(), "its save failed")
+	assert.Zero(t, notedRows(t, b), "no note")
+	assert.Empty(t, stub.requestBetas(), "nothing is asked of the model")
+	assert.Empty(t, liveVideos(t, b, shopChat), "nothing of it is kept")
+	requireJobsFree(t, b)
 }
 
 // E5 (the scoped review's SM11): a video's live checks read its row from

@@ -1469,6 +1469,53 @@ func TestSaveVideo_AVideoAndItsItemsDeletionInEitherOrder(t *testing.T) { //NOSO
 	}
 }
 
+// HC2-44: a deletion that lands once the video's record is stored and its
+// directory made, just before its file is written, removes that directory
+// (the record read by its drop), and the write fails: on Windows the
+// directory, which the save holds open, is pending deletion ("Access is
+// denied"), on Linux it is gone. The save looks again all the same, so
+// its error is the deletion's (errItemDeleted), not a failed write's, and
+// nothing of the video is left: no record, no directory. The second case of
+// TestSaveVideo_AVideoAndItsItemsDeletionInEitherOrder met this by chance,
+// about once in 100 runs on Windows; the seam makes it happen every time.
+func TestSaveVideo_ADeletionJustBeforeItsFileIsWrittenIsTheDeletions(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := businessVideoBot(t)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	row := b.createMessage(shopChat, customer.ID, "customer", "user", "ALBUM", true)
+	row.TelegramMessageID, row.TelegramMessageIDs = 20, []int{20, 21, 22}
+	row.ImageFileIDs = []string{"file_sheet_20", "file_sheet_21", "file_sheet_22"}
+	require.NoError(t, b.storeMessage(&row))
+
+	write := writeStoredVideo
+	t.Cleanup(func() { writeStoredVideo = write })
+	var landed atomic.Bool
+	var wrote error
+	writeStoredVideo = func(dir *os.Root, name string, data []byte) error {
+		if landed.CompareAndSwap(false, true) {
+			require.Equal(t, int64(1), storedItemVideos(t, b, shopChat, 21), "the record is stored")
+			b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 21))
+			require.Zero(t, storedItemVideos(t, b, shopChat, 21), "the deletion's drop read the record and took it")
+		}
+		wrote = write(dir, name, data)
+		return wrote
+	}
+
+	_, err := b.saveVideo(shopChat, 21, "video", videoBytes(16), mp4Probe())
+
+	require.True(t, landed.Load(), "the deletion landed before the write")
+	require.Error(t, wrote, "the write into the removed directory fails")
+	t.Logf("the write's error: %v", wrote)
+	require.ErrorIs(t, err, errItemDeleted)
+	assert.NotErrorIs(t, err, wrote, "the error is the deletion's, not the write's")
+	assert.Zero(t, storedItemVideos(t, b, shopChat, 21), "no record is left")
+	var recorded []Video
+	require.NoError(t, b.db.Unscoped().Where("bot_id = ? AND path != ''", b.botID).Find(&recorded).Error)
+	assert.Empty(t, recorded, "no record with a path, tombstones counted")
+	requireNoVideoDirLeft(t, b, shopChat)
+	assert.Equal(t, []int{20, 22}, albumRow(t, b, row.ID).TelegramMessageIDs, "the deletion went through")
+}
+
 // E2: a video of an item whose deletion was handled before its save, or
 // whose deletion is owed (a deletion whose rows could not be read; a trim
 // that failed), is refused the same way, with nothing left of it; another

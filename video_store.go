@@ -243,16 +243,21 @@ func finiteVideo(p mediaProbe) bool {
 // A video of a message deleted is refused (E2), with an error wrapping
 // errItemDeleted: one deleted already, before anything is reserved, so at
 // the cap no other video is evicted for it (scoped r2 m-2); and one
-// deleted meanwhile, once its record is stored and its file written, when
-// the save looks again whether a deletion left the message's tombstone or
-// owes its deletion (itemDeleted, the photo path's test of an item), and
-// drops the video and its record if one did. Its record comes first,
-// and a deletion lays its tombstones (and owes what it could not apply)
-// before its drop of the messages' videos reads the store
-// (dropVideosOfItems): so either that drop reads the record, and deletes
-// the video, or the second look sees the tombstone, or the debt. Both
-// looks run outside videoRefMu, which stays a leaf: each takes
-// chatMemoriesMu, then tombstonesMu.
+// deleted meanwhile, once its record is stored, when the save looks again
+// whether a deletion left the message's tombstone or owes its deletion
+// (itemDeleted, the photo path's test of an item), and drops the video and
+// its record if one did. It looks again whatever followed the record: its
+// file written, or a step after the record failed, as the write does when
+// the deletion removed the video's directory just before it (HC2-44: on
+// Windows the directory, which the save holds open, is pending deletion,
+// "Access is denied"; on Linux it is gone), so the error is the
+// deletion's, never a failed save's, and keepVideo logs the video as
+// deleted as it was saved. Its record comes first, and a deletion lays its
+// tombstones (and owes what it could not apply) before its drop of the
+// messages' videos reads the store (dropVideosOfItems): so either that drop
+// reads the record, and deletes the video, or the second look sees the
+// tombstone, or the debt. Both looks run outside videoRefMu, which stays a
+// leaf: each takes chatMemoriesMu, then tombstonesMu.
 func (b *Bot) saveVideo(k convKey, tgMessageID int, kind string, data []byte, probe mediaProbe) (Video, error) {
 	ext := extForFormat(probe.Format)
 	switch {
@@ -289,10 +294,10 @@ func (b *Bot) saveVideo(k convKey, tgMessageID int, kind string, data []byte, pr
 	b.evicted(evicted)
 	why := "its save failed"
 	if err == nil {
-		err = writeVideoFile(dir, filepath.Base(v.Path), data)
+		err = writeStoredVideo(dir, filepath.Base(v.Path), data)
 		_ = dir.Close()
 	}
-	if err == nil && b.itemDeleted(k, tgMessageID) {
+	if reserved && b.itemDeleted(k, tgMessageID) {
 		err, why = errItemDeleted, "its message was deleted as it was saved"
 	}
 	if err != nil {
@@ -314,6 +319,12 @@ func writeVideoFile(dir *os.Root, name string, data []byte) error {
 	_, err = f.Write(data)
 	return errors.Join(err, f.Close())
 }
+
+// writeStoredVideo is saveVideo's write of a video's file: writeVideoFile,
+// a variable that the save alone calls, so a test can land a deletion just
+// before the write (HC2-44); the video job's own write (videoJobDir.write)
+// calls writeVideoFile.
+var writeStoredVideo = writeVideoFile
 
 // reserveVideo gives v the next ref of its conversation's and stores its
 // record, with its path; evicts the oldest videos of b's its size puts past
@@ -998,7 +1009,11 @@ func (b *Bot) removeStrayVideoEntry(botDir *os.Root, conv string, kept *keptVide
 // conv of botDir that are still there and that no live video of b's holds
 // as its directory (kept), never following a link (removeVideoEntry), then
 // conv if it holds nothing; it returns how many entries it removed. The
-// caller holds videoRefMu.
+// caller holds videoRefMu. So its RemoveAll of a stale directory holds that
+// lock while it runs (as makeVideoDir's of one a database reset left does),
+// unlike a deletion's, which runs outside it (removeVideoDirs); stale
+// directories are rare, and the sweep takes them one conversation at a
+// time, so that hold is left as it is (HC2-44's tail, closed as moot).
 func (b *Bot) removeStaleVideoRefs(botDir *os.Root, conv string, stale []string, kept *keptVideoDirs) int {
 	dir, err := videoDirs(botDir, []string{conv}, false)
 	if err != nil {
