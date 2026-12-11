@@ -501,14 +501,14 @@ func freshVideoPlaces(t *testing.T) {
 // shared place, nor counts as at work for a shutdown's wait
 // (videoJobsAtWork), which a job's workDone leaves just after it frees its
 // slot; that no frame lookup holds a slot of the lookups' pool
-// (lookupSlots, R7-4); and that no upload holds a sheet upload token
-// (sheetUploadTokens, HC2-23).
+// (lookupSlots, R7-4); and that no upload holds one of b's sheet upload
+// tokens (sheetUploadPool, HC2-23; the bot's own since batch D2).
 func requireJobsFree(t *testing.T, b *Bot) {
 	t.Helper()
 	assert.Zero(t, len(videoJobSlots), "no job slot is held")
 	assert.Zero(t, len(stickerJobSlots), "no sticker job slot is held")
 	assert.Zero(t, len(lookupSlots), "no lookup slot is held")
-	assert.Zero(t, len(sheetUploadTokens), "no sheet upload token is held")
+	assert.Zero(t, len(b.sheetUploadPool()), "no sheet upload token of the bot's is held")
 	assert.Zero(t, heldVideoPlaces(), "no place in the video line is held")
 	assert.Zero(t, heldSenderChatPlaces(), "no sender chats' shared place is held")
 	assert.Zero(t, sharedPlaceWaiters(), "no sender chat's post waits for a shared place")

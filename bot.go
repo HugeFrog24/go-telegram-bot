@@ -387,6 +387,11 @@ type Bot struct {
 	// their work with their downloads is done (workDone): a shutdown waits
 	// for it (stop).
 	videoJobsAtWork openCount
+	// sheetUploadTokens is the bot's own sheet upload tokens
+	// (maxSheetUploads; HC2-23, per bot since batch D2): read through
+	// sheetUploadPool, which makes them on first use (sheetUploadsOnce).
+	sheetUploadTokens chan struct{}
+	sheetUploadsOnce  sync.Once
 	// videosKept is whether the bot may hold videos with video off: it
 	// found some as it was made (NewBot), or saved one since. With video
 	// off and none, what deletes rows makes no video statement at all
