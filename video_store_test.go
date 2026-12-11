@@ -1516,6 +1516,50 @@ func TestSaveVideo_ADeletionJustBeforeItsFileIsWrittenIsTheDeletions(t *testing.
 	assert.Equal(t, []int{20, 22}, albumRow(t, b, row.ID).TelegramMessageIDs, "the deletion went through")
 }
 
+// HC2-42: a store's root that is not, as it is opened, the directory the
+// store resolved and checked (one put in its place between the check and
+// the open: here openVideoStoreRoot opens another directory) is refused
+// (errVideoStoreChanged), and the store does as with one that will not
+// open: a save fails, writing into neither directory and storing no
+// record, and the sweep logs it once, with the bot's prefix, and leaves
+// the store to the next.
+func TestSaveVideo_AStoreRootSwappedAsItIsOpenedIsRefused(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := businessVideoBot(t)
+	_ = captureInfo(t)
+	errs := captureErrors(t)
+	resolved := storeRootOf(t, b)
+	other := t.TempDir()
+	open := openVideoStoreRoot
+	t.Cleanup(func() { openVideoStoreRoot = open })
+	var opens atomic.Int32
+	openVideoStoreRoot = func(string) (*os.Root, error) {
+		opens.Add(1)
+		return os.OpenRoot(other)
+	}
+
+	root, _, err := b.openVideoStore(true)
+	require.ErrorIs(t, err, errVideoStoreChanged)
+	assert.Nil(t, root)
+
+	_, err = b.saveVideo(shopChat, 21, "video", videoBytes(16), mp4Probe())
+	require.ErrorIs(t, err, errVideoStoreChanged)
+	for _, dir := range []string{resolved, other} {
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		assert.Empty(t, entries, "nothing is written into %s", dir)
+	}
+	var recorded int64
+	require.NoError(t, b.db.Unscoped().Model(&Video{}).Where("bot_id = ?", b.botID).Count(&recorded).Error)
+	assert.Zero(t, recorded, "no record is stored")
+
+	errs.Reset()
+	b.sweepVideoDirs()
+	assert.Equal(t, int32(3), opens.Load(), "each open went through the seam")
+	lines := strings.Split(strings.TrimSpace(errs.String()), "\n")
+	require.Len(t, lines, 1, "logged once")
+	assert.Equal(t, fmt.Sprintf("[%s] video sweep: opening the video store: %s: it changed as it was opened", b.config.ID, resolved), lines[0])
+}
+
 // E2: a video of an item whose deletion was handled before its save, or
 // whose deletion is owed (a deletion whose rows could not be read; a trim
 // that failed), is refused the same way, with nothing left of it; another

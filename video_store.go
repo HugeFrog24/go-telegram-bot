@@ -146,9 +146,17 @@ func (b *Bot) videoScope(k convKey) (string, []any) {
 func (b *Bot) videoRootDir() string { return cmp.Or(b.videoRoot, defaultVideoRoot) }
 
 // openVideoStore opens the store's root, its links resolved (an operator may
-// make it a link to another disk), as an os.Root, and returns its resolved
-// path too. create makes it first, mode 0700, when it is missing; a missing
-// root is fs.ErrNotExist otherwise.
+// make it a link to another disk), as an os.Root (openVideoStoreRoot), and
+// returns its resolved path too. create makes it first, mode 0700, when it
+// is missing; a missing root is fs.ErrNotExist otherwise. Once open, the
+// root must be the directory an os.Lstat of the resolved path found just
+// before the open (os.SameFile), as openVideoJobsDir's must: one put in its
+// place between the two, a link to another directory among others (which
+// os.OpenRoot follows), is refused with errVideoStoreChanged, which each
+// caller treats as a store that will not open (a save fails, a sweep or a
+// removal is left to the next) and logs once, with the bot's prefix. On
+// Windows os.SameFile reads the Lstat's file ID by its path as it compares,
+// so there it compares what is at the path then (HC2-42).
 func (b *Bot) openVideoStore(create bool) (*os.Root, string, error) {
 	dir := b.videoRootDir()
 	if create {
@@ -164,12 +172,30 @@ func (b *Bot) openVideoStore(create bool) (*os.Root, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	root, err := os.OpenRoot(resolved)
+	info, err := os.Lstat(resolved)
 	if err != nil {
 		return nil, "", err
 	}
+	root, err := openVideoStoreRoot(resolved)
+	if err != nil {
+		return nil, "", err
+	}
+	if opened, err := root.Stat("."); err != nil || !os.SameFile(info, opened) {
+		_ = root.Close()
+		return nil, "", fmt.Errorf("%s: %w", resolved, errVideoStoreChanged)
+	}
 	return root, resolved, nil
 }
+
+// errVideoStoreChanged is a video store's root that is not, as it is
+// opened, the directory resolved and checked (openVideoStore).
+var errVideoStoreChanged = errors.New("it changed as it was opened")
+
+// openVideoStoreRoot opens the video store's root, once resolved and
+// checked by os.Lstat (os.OpenRoot): a variable, so a test can open another
+// directory in its place, as a swap between the check and the open would,
+// and show that the check after the open (os.SameFile) refuses it (HC2-42).
+var openVideoStoreRoot = os.OpenRoot
 
 // videoDirs opens, beneath the store's root, the directories parts (at
 // least one), one by one, each looked at with Lstat first and never
