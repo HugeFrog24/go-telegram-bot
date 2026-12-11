@@ -41,7 +41,10 @@ import (
 // out (errSheetUploadWait), or its upload fails, both "could not be
 // processed". An album video's sheet then gives way to its not-watched
 // picture, whose upload goes to the same slow API, and fails its album, as
-// a photo's would, if it fails too.
+// a photo's would, if it fails too. An album's sheets wait out
+// sheetUploadWait once at most: once one of its sheets' waits ran out, its
+// later video items' sheets only try for a token, with no wait
+// (prepareAlbumVideo; batch D2's ruling 4).
 const maxSheetUploads = 4
 
 // sheetUploadPool is the bot's sheet upload tokens (maxSheetUploads), made
@@ -58,16 +61,21 @@ func (b *Bot) sheetUploadPool() chan struct{} {
 var sheetUploadWait = photoUploadTimeout
 
 // errSheetUploadWait is a wait for a sheet upload token that ran out
-// (sheetUploadWait). It fails as a failed upload does: a video's or a video
-// sticker's note, or an album video's label, says "could not be processed"
-// (sheetFailed), and an album video then gets its not-watched picture
-// (notWatchedPicture), which waits for no token.
+// (sheetUploadWait), or, for an album video item's sheet that only tries
+// for one (noWait: an earlier item's wait ran out; batch D2's ruling 4),
+// no token free at once. It fails as a failed upload does: a video's or a
+// video sticker's note, or an album video's label, says "could not be
+// processed" (sheetFailed), and an album video then gets its not-watched
+// picture (notWatchedPicture), which waits for no token.
 var errSheetUploadWait = errors.New("no upload of a video's picture ended in time to make room for this one")
 
 // uploadLimited uploads data, the JPEG of item itemID of media row row (a
 // video's or a video sticker's sheet), as uploadItemImage does, holding one
 // of the bot's sheet upload tokens (sheetUploadPool) from before the upload
-// until it returns, however it returns. live is the check made before the
+// until it returns, however it returns. With noWait (an album video item's
+// sheet once an earlier item's wait ran out, prepareAlbumVideo; batch D2's
+// ruling 4) it only tries for a token: with none free it uploads nothing
+// (errSheetUploadWait), at once. live is the check made before the
 // upload (videoStopped): it and ctx are asked first, and again once a wait
 // for a token ends with one, so an item deleted or cleared, or whose update
 // ended, while it waited is not uploaded, and its token goes back at once.
@@ -83,7 +91,7 @@ var errSheetUploadWait = errors.New("no upload of a video's picture ended in tim
 // its record write ends; an album's, handleMediaItems, whose video items go
 // one at a time); and each waiter's JPEG is at most toolOutputLimit, the
 // render's output bound.
-func (b *Bot) uploadLimited(ctx context.Context, row Message, itemID int, data []byte, live func() error) (string, error) {
+func (b *Bot) uploadLimited(ctx context.Context, row Message, itemID int, data []byte, noWait bool, live func() error) (string, error) {
 	ready := func() error {
 		if err := live(); err != nil {
 			return err
@@ -93,7 +101,7 @@ func (b *Bot) uploadLimited(ctx context.Context, row Message, itemID int, data [
 	if err := ready(); err != nil {
 		return "", err
 	}
-	waited, err := b.takeSheetUpload(ctx, row, itemID)
+	waited, err := b.takeSheetUpload(ctx, row, itemID, noWait)
 	if err != nil {
 		return "", err
 	}
@@ -109,13 +117,17 @@ func (b *Bot) uploadLimited(ctx context.Context, row Message, itemID int, data [
 // takeSheetUpload takes one of the bot's sheet upload tokens
 // (sheetUploadPool) for item itemID of row, waiting for one when every
 // token is held, with ctx and for sheetUploadWait at most, and reports
-// whether it waited. On an error it holds no token.
-func (b *Bot) takeSheetUpload(ctx context.Context, row Message, itemID int) (waited bool, err error) {
+// whether it waited; with noWait it never waits (errSheetUploadWait when
+// none is free). On an error it holds no token.
+func (b *Bot) takeSheetUpload(ctx context.Context, row Message, itemID int, noWait bool) (waited bool, err error) {
 	tokens := b.sheetUploadPool()
 	select {
 	case tokens <- struct{}{}:
 		return false, nil
 	default:
+	}
+	if noWait {
+		return false, fmt.Errorf("%w: none was free, and an earlier item of its album waited for one in vain", errSheetUploadWait)
 	}
 	InfoLogger.Printf("[%s] item %d of message row %d in chat %v waits for an upload: %d pictures of the bot's videos are being uploaded",
 		b.config.ID, itemID, row.ID, row.conv(), maxSheetUploads)

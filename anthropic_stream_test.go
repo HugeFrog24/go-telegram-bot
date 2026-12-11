@@ -174,8 +174,10 @@ type anthropicStub struct {
 	failFiles map[string]bool
 
 	// failUploads makes every Files API upload fail with a 400 (no retry):
-	// it is not counted as an upload.
-	failUploads bool
+	// it is not counted as an upload. failNextUploads makes the next so
+	// many fail so, then none.
+	failUploads     bool
+	failNextUploads int
 
 	// uploadGate, once set (holdUploads), holds each Files API upload until
 	// it is closed; uploadStarted is told of each as it reaches the stub.
@@ -285,7 +287,8 @@ func serveAnthropicStub(t *testing.T, stub *anthropicStub) *anthropicStub {
 					return
 				}
 			case http.MethodPost:
-				if stub.failUploads {
+				if stub.failUploads || stub.failNextUploads > 0 {
+					stub.failNextUploads = max(stub.failNextUploads-1, 0)
 					stub.mu.Unlock()
 					http.Error(w, `{"type":"error","error":{"type":"invalid_request_error","message":"refused"}}`, http.StatusBadRequest)
 					return

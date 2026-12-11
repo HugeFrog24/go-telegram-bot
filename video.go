@@ -1162,6 +1162,15 @@ type videoJob struct {
 	// conversation is whether the conversation's job is the job's own to
 	// hand on at its end (takeVideoJob), not its album's.
 	conversation bool
+	// noUploadWait and uploadWaitRanOut are an album video item's (batch
+	// D2's ruling 4), read and written by its album's goroutine alone, the
+	// one that runs the job: noUploadWait, set before its watch
+	// (prepareAlbumVideo), has its sheet only try for an upload token, with
+	// no wait (uploadLimited), as an earlier item's sheet's wait ran out;
+	// uploadWaitRanOut, set by its sheet's upload (sheetOf), is whether its
+	// sheet got no token in time (errSheetUploadWait), not a failed upload
+	// nor its update's end.
+	noUploadWait, uploadWaitRanOut bool
 	// mu guards the rest: a leaf, held for the directory's making, the
 	// download's write and the directory's removal, never across a wait.
 	mu         sync.Mutex
@@ -2217,7 +2226,10 @@ var stickerSheetTimeout = 15 * time.Second
 // checked again after the render, and again after a wait for the limit:
 // errItemDeleted or errPhotoCleared when it is no longer wanted then. A
 // render past its timeout is a failure (sheetFailed: "could not be
-// processed"), and so is a wait for the limit that runs out. The job's
+// processed"), and so is a wait for the limit that runs out, or an album
+// item's try for it, with no wait, that finds none free (the job's
+// noUploadWait, prepareAlbumVideo): either is the job's uploadWaitRanOut,
+// and a failed upload or its update's end is not. The job's
 // work with the download is done once the render returned, whatever it
 // returned (workDone): the download goes, and the slot frees, before the
 // check, the wait and the upload, which need the JPEG alone (E1).
@@ -2231,7 +2243,9 @@ func (b *Bot) sheetOf(ctx context.Context, job *videoJob, row Message, item int,
 	if err != nil {
 		return "", err
 	}
-	return b.uploadLimited(ctx, row, item, jpeg, func() error { return b.videoStopped(row, item, "before its sheet was sent") })
+	fileID, err := b.uploadLimited(ctx, row, item, jpeg, job.noUploadWait, func() error { return b.videoStopped(row, item, "before its sheet was sent") })
+	job.uploadWaitRanOut = errors.Is(err, errSheetUploadWait)
+	return fileID, err
 }
 
 // handleVideoMessage answers video w, a single message's (Task 5), stored
@@ -2330,6 +2344,13 @@ type albumVideoItems struct {
 	// place to a job waiting behind its album: every item after it is busy
 	// at once.
 	busy bool
+	// uploadWaitRanOut: an item's sheet's wait for one of the bot's upload
+	// tokens ran out (errSheetUploadWait; not its upload failing, nor its
+	// update ending): every item after it still takes its slot and is
+	// rendered, but its sheet only tries for a token, with no wait, and is
+	// "could not be processed" when none is free (batch D2's ruling 4). A
+	// token found free later does not clear it.
+	uploadWaitRanOut bool
 }
 
 // prepareAlbumVideo prepares video w of item item of album row row
@@ -2350,11 +2371,20 @@ type albumVideoItems struct {
 // cancellation: scoped Task 5 r2 F9 stays out of reach).
 //
 // An item's sheet waits for the bot's limit on such uploads as a single
-// video's does (uploadLimited, HC2-23). One whose sheet is not sent, its
-// wait for the limit run out (errSheetUploadWait) or its upload failed, is
-// labelled "could not be processed", as a single video's note says
-// (sheetFailed), and gets its not-watched picture, whose upload is outside
-// the limit and never waits (notWatchedPicture; batch D2's ruling 3).
+// video's does (uploadLimited, HC2-23), until one item's sheet's wait runs
+// out (errSheetUploadWait): from then on every later video item of the
+// album still takes its slot and is rendered, but its sheet only tries for
+// a token, with no wait (av.uploadWaitRanOut, the job's noUploadWait; batch
+// D2's ruling 4), and is "could not be processed" when none is free. So an
+// album's sheets wait out sheetUploadWait once at most, not once for each
+// item. Only a wait that runs out counts, not a failed upload nor its
+// update's end; and a wait that ends with a token is not counted, so while
+// the bot's uploads are slow but still end, each item's sheet may still
+// wait up to sheetUploadWait. One whose sheet is not sent, its wait run out
+// or no token free, or its upload failed, is labelled "could not be
+// processed", as a single video's note says (sheetFailed), and gets its
+// not-watched picture, whose upload is outside the limit and never waits
+// (notWatchedPicture; batch D2's ruling 3).
 // Past its render, an item so holds its album's conversation's video job
 // for up to 7 minutes: its sheet's wait and upload (sheetUploadWait and
 // photoUploadTimeout, 2 minutes each), its picture's download (the media
@@ -2448,11 +2478,15 @@ func (b *Bot) prepareAlbumVideo(ctx context.Context, row Message, item *models.M
 				b.config.ID, item.ID, row.ID, row.conv())
 			return albumPicture{}, err
 		default:
+			job.noUploadWait = av.uploadWaitRanOut // its sheet only tries for a token (batch D2's ruling 4)
 			var ok bool
 			func() {
 				defer job.end() // whichever way the job went, the download is done with
 				prep, ok = b.watchVideo(ctx, job, row, item.ID, w)
 			}()
+			if job.uploadWaitRanOut {
+				av.uploadWaitRanOut = true // the album's later items' sheets only try for a token
+			}
 			if !ok {
 				return albumPicture{}, prep.stopped
 			}
