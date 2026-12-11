@@ -1015,7 +1015,9 @@ func (b *Bot) blankDeletedArrival(row Message) Message {
 // the list as it is there, which a deletion may have trimmed meanwhile (a
 // list that is not a JSON array, which no writer here makes, as none:
 // rowItemsJSON, so the item is neither lost nor the write failed), and only
-// while the row holds no uploads, which name every photo once recorded.
+// while the row's uploads are NULL, none recorded yet: once recorded, they
+// name every photo (a value no writer here makes there, the JSON text null
+// or the empty text, counts as recorded, so the item is not appended).
 func (b *Bot) recordAlbumItem(row uint, k convKey, id int) {
 	err := b.db.Unscoped().Model(&Message{}).Where("id = ? AND image_file_ids IS NULL", row).
 		Update("telegram_message_ids", gorm.Expr("json_insert("+rowItemsJSON+", '$[#]', ?)", id)).Error
@@ -3395,8 +3397,8 @@ func recordEntries(m anthropic.BetaSystemMessageParam) string {
 // item it stands for, J1 for notes) and is not blank, in their order, a
 // line each; "" for none, and for a message of anyone else's, whose media
 // is not shown either. A note that does not count is a writer's bug, never
-// shown, and not logged here: the next cut or strip of its row logs it as
-// it drops it (keepNotes).
+// shown, and not logged here: the next trim or strip that writes its row
+// drops it (keepNotes) and logs it, once (logStray).
 func notesText(msg Message) string {
 	if !msg.IsUser {
 		return ""
