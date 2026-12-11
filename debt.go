@@ -631,12 +631,15 @@ func (b *Bot) resettled(u debtUnit) *debtUnit {
 
 // settleUnit takes payment u's records off their conversation's debt, and
 // returns how many it took: one owed again meanwhile (another pointer, a
-// retry's replaced by the settle owed aside, P2) stays, and is not paid.
+// retry's replaced by the settle owed aside, P2) stays, and is not paid. A
+// trim's payment takes its record off itself (paidTrim, as the deletion's
+// trim does): a trim no longer owed once paid counts as the one it paid.
 func (b *Bot) settleUnit(u debtUnit) int {
 	b.chatMemoriesMu.Lock()
 	defer b.chatMemoriesMu.Unlock()
 	if u.w != nil {
-		if b.settleLocked(u.pos.k, owedKey{id: u.pos.id, op: u.pos.op}, u.w) {
+		key := owedKey{id: u.pos.id, op: u.pos.op}
+		if b.settleLocked(u.pos.k, key, u.w) || (u.pos.op == owedTrim && b.owed[u.pos.k][key] == nil) {
 			return 1
 		}
 		return 0

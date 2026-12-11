@@ -518,3 +518,21 @@ func TestDebt_AnOwedTrimOfARowAStripEmptiedPaysWithNoWrite(t *testing.T) { //NOS
 		})
 	}
 }
+
+// HC2-35: an owed trim paid by the debt counts as one owed write paid,
+// though its payment takes its record off itself (paidTrim).
+func TestDebt_APaidOwedTrimCountsOne(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, album := albumOwedIn(t)
+	arm := failTrims(t, b.db)
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 11))
+	waitAllIdle(t, b)
+	require.True(t, owes(b, shopChat), "the trim is owed")
+	arm.Store(false)
+	info := captureInfo(t)
+
+	assert.Equal(t, 1, b.payDebts(), "one owed write paid")
+
+	assert.False(t, owes(b, shopChat))
+	assert.Equal(t, []int{10, 12}, albumRow(t, b, album.ID).TelegramMessageIDs, "the trim is written")
+	assert.Contains(t, info.String(), "[test_bot] 1 owed database write(s) went through")
+}

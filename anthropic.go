@@ -598,9 +598,7 @@ func (b *Bot) selfHeal(ctx context.Context, k convKey, history []anthropic.BetaM
 	ErrorLogger.Printf("[%s] self-heal: replaced dead file_id %s in chat %v's request (attempt %d/%d)",
 		b.config.ID, missingFileID, k, attempt, bound)
 	b.stripDeadFileIDFromMemory(k, missingFileID)
-	if _, cleanupErr := b.markFilesPendingCleanup(ctx, k, []string{missingFileID}); cleanupErr != nil {
-		ErrorLogger.Printf("[%s] mark files pending cleanup: %v", b.config.ID, cleanupErr)
-	}
+	_, _ = b.markFilesPendingCleanup(ctx, k, []string{missingFileID}) // its failures are logged there, each once
 	// Its delete goes to the cleanup job (blind H-B1 r4 #4): a 404 that named
 	// it wrongly leaves no live upload that no row names; one that named it
 	// rightly makes the delete a 404 too, which counts as done. A failure to

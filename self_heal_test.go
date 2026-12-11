@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -544,8 +545,9 @@ func TestSelfHeal_AStripThatGivesUpStillHealsTheTurn(t *testing.T) { //NOSONAR g
 	require.Equal(t, 2, stub.count(), "healed and retried")
 	assert.NotContains(t, stub.body(t, 1), "file_dead", "the retry leaves the dead image out")
 	assert.EqualValues(t, trimAttempts, n.Load(), "the strip tried trimAttempts times")
-	assert.Contains(t, logged.String(), "mark files pending cleanup: update row")
-	assert.Contains(t, logged.String(), errAlbumRowContended.Error())
+	assert.Contains(t, logged.String(), fmt.Sprintf("[test_bot] stripping dead uploads from message row %d: %v", photo.ID, errAlbumRowContended))
+	assert.Equal(t, 1, strings.Count(logged.String(), errAlbumRowContended.Error()), "logged once, by its row (HC2-35)")
+	assert.NotContains(t, logged.String(), "mark files pending cleanup", "and not again by the self-heal")
 	files, _ := meanwhile(trimAttempts)
 	assert.Equal(t, append([]string{"file_dead"}, files...), albumRow(t, b, photo.ID).ImageFileIDs, "the row is as the other writes left it")
 	for _, m := range b.getOrCreateChatMemory(chatKey(chatID)).Messages {
@@ -556,6 +558,31 @@ func TestSelfHeal_AStripThatGivesUpStillHealsTheTurn(t *testing.T) { //NOSONAR g
 	var queued []FileCleanup
 	require.NoError(t, b.db.Where("file_id = ?", "file_dead").Find(&queued).Error)
 	assert.Len(t, queued, 1, "its delete is queued")
+}
+
+// HC2-35: a self-heal whose read of the rows to strip fails heals the turn
+// all the same, and the failure is logged once, with the bot's prefix.
+func TestSelfHeal_AFailedReadOfTheRowsToStripIsLoggedOnce(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	stub := &selfHealStub{deadFile: "file_dead", deadFiles: 1}
+	b := selfHealBot(t, stub)
+	logged := captureErrors(t)
+	_ = captureInfo(t)
+	const chatID = int64(7980)
+	photo := storePhoto(t, b, chatID, "the receipt")
+	storeUserText(t, b, chatID, "what does it say?")
+	require.NoError(t, b.db.Callback().Query().Before("gorm:query").Register("test:fail_strip_scan", func(db *gorm.DB) {
+		if db.Statement.Table == "messages" && strings.Contains(fmt.Sprint(db.Statement.Clauses["WHERE"].Expression), "image_file_ids IS NOT NULL") {
+			_ = db.AddError(errors.New("disk I/O error"))
+		}
+	}))
+	t.Cleanup(func() { _ = b.db.Callback().Query().Remove("test:fail_strip_scan") })
+
+	b.respondToChat(textReq(chatID))
+
+	require.Equal(t, 2, stub.count(), "healed and retried")
+	assert.Equal(t, 1, strings.Count(logged.String(), "scan rows for cleanup"), "logged once")
+	assert.Contains(t, logged.String(), "[test_bot] mark files pending cleanup: scan rows for cleanup: disk I/O error")
+	assert.Equal(t, []string{"file_dead"}, albumRow(t, b, photo.ID).ImageFileIDs, "the row, unread, keeps its dead upload")
 }
 
 // Blind r4 Minor 1 (P1b inverted; scoped r4 finding 4): the request-time

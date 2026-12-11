@@ -728,8 +728,9 @@ func (b *Bot) deleteRowFiles(ctx context.Context, row Message, batch *inlineDele
 // out of the row. A row it cannot strip (one that keeps changing under it,
 // trimAttempts misses, or whose write fails) is left as it is, its dead
 // upload with it: the failure is logged by its row, and the pass goes on to
-// the next row (blind r4 Minor 1). The errors are returned joined, or nil: a
-// request that reads such a row later heals it again.
+// the next row (blind r4 Minor 1). A read of the rows that fails is logged
+// too. Each failure is logged here once, and the errors are returned
+// joined, or nil: a request that reads such a row later heals it again.
 func (b *Bot) markFilesPendingCleanup(ctx context.Context, k convKey, deadFileIDs []string) (int, error) {
 	if len(deadFileIDs) == 0 {
 		return 0, nil
@@ -743,7 +744,9 @@ func (b *Bot) markFilesPendingCleanup(ctx context.Context, k convKey, deadFileID
 	if err := b.db.WithContext(ctx).Where(scope, args...).
 		Where("image_file_ids IS NOT NULL").
 		Find(&rows).Error; err != nil {
-		return 0, fmt.Errorf("scan rows for cleanup: %w", err)
+		err = fmt.Errorf("scan rows for cleanup: %w", err)
+		ErrorLogger.Printf("[%s] mark files pending cleanup: %v", b.config.ID, err)
+		return 0, err
 	}
 	now := time.Now()
 	live := func() *gorm.DB { return b.db.WithContext(ctx) }
