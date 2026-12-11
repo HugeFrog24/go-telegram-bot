@@ -209,6 +209,24 @@ var errVideoBusy = errors.New("no job slot came free in time")
 // way. Video stickers take no place in this line: they stand in one of
 // their own, with the same two rules (stickerPlaces).
 //
+// Nothing in the line is per bot (HC2-25; batch D2's ruling 6, which
+// documents it and changes nothing): a person's one place counts across
+// the process's bots, and the slots are served first come, first served,
+// whichever bot asked (videoJobsFor: 1 on a host of up to 3 CPUs, 2 from
+// 4). So about 5 accounts, each sending its next video made to decode
+// slowly as its last one ends, keep a 1-slot host's line full, and about 10
+// a 2-slot host's: such a job holds its slot through its download (a few
+// seconds as a rule) and about 80 s more (probeTimeout, keyframeTimeout
+// and sheetTimeout: 10 s, 10 s and 60 s), so 4 of them waiting for 1 slot,
+// or 8 for 2, stand 320 s deep, past videoSlotWait (5 minutes), and nearly
+// every other person's video, in every bot of the process, waits its 5
+// minutes and is busy. Each account then sends one about every 400 s (its
+// 320 s in line and its 80 s job), about 9 an hour, within a sender's
+// limits, and about 216 a day, past the template's 200 or so (the README's
+// figures), so round the clock each needs two bots' daily budgets, or the
+// 5 a sixth account. The plain case needs no one to mean it: a busy public
+// bot makes a quiet bot's videos in the same process wait.
+//
 // A person's place is a try-take and adds no wait. The sender chats' wait
 // is on the line's own queue (videoLine.waiting): the line's lock is a
 // leaf, held for the places' and the queue's read and write alone, never

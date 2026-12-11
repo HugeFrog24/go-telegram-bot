@@ -1,12 +1,14 @@
 package main
 
 // HC2-23 (batch C3, rulings 1 to 3; per bot since batch D2, rulings 1 and
-// 2): each bot has at most maxSheetUploads uploads of video sheets and of
-// album videos' not-watched pictures in flight at once, in a pool of its
-// own (sheetUploadPool). A sheet asks for its token once its render
-// returned, so a waiting one holds no job slot; the wait ends with its
-// update's context or once sheetUploadWait runs out, and its message is
-// checked again after it. A photo's upload never waits for it.
+// 2): each bot has at most maxSheetUploads uploads of video sheets in
+// flight at once, in a pool of its own (sheetUploadPool); an album video's
+// not-watched picture is uploaded outside it, as a photo is (batch D2,
+// ruling 3), and an album's sheets wait out sheetUploadWait once at most
+// (ruling 4). A sheet asks for its token once its render returned, so a
+// waiting one holds no job slot; the wait ends with its update's context
+// or once sheetUploadWait runs out, and its message is checked again after
+// it. A photo's upload never waits for it.
 
 import (
 	"context"
