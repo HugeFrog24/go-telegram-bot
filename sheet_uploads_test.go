@@ -268,25 +268,56 @@ func TestSheetUploads_APanicAfterTheWaitGivesItsTokenBack(t *testing.T) { //NOSO
 	requireJobsFree(t, b)
 }
 
-// An album video's not-watched picture waits for the same tokens, and
-// uploads once one is given back.
-func TestSheetUploads_ANotWatchedPictureTakesTheSameLimit(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+// An album video's not-watched picture never waits for the sheet upload
+// tokens (batch D2, ruling 3; batch C3 had it take the same limit): with
+// every one of the bot's tokens held, its picture uploads at once, as a
+// photo's would, and its album is answered.
+func TestSheetUploads_ANotWatchedPictureNeverWaitsForThem(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, stub, _, files, _ := albumBot(t)
 	logged := captureInfoLocked(t)
 	release := holdSlots(t, b.sheetUploadPool())
 	b.handleUpdate(context.Background(), nil, albumOf(false, 160, notWatchedItem(160, false)))
-	awaitUploadWait(t, logged, 160)
-	time.Sleep(200 * time.Millisecond)
-	assert.Zero(t, stub.uploadCount(), "its picture waits while every token is held")
-	assert.Empty(t, stub.requestBetas(), "and the album with it")
-
-	<-b.sheetUploadPool() // one of the uploads in flight ends
-	require.Eventually(t, func() bool { return len(stub.requestBetas()) == 1 }, 15*time.Second, 5*time.Millisecond, "the album is answered")
+	require.Eventually(t, func() bool { return len(stub.requestBetas()) == 1 }, 15*time.Second, 5*time.Millisecond,
+		"the album is answered while every token is held")
 	waitAlbumsDone(t, b)
+	assert.Zero(t, uploadWaits(logged.String(), 160), "its picture never waits")
 	assert.Equal(t, 1, stub.uploadCount())
 	assert.True(t, uploadedWith(stub, placeholderJPEG()), "its picture, the placeholder")
+	assert.Less(t, len(placeholderJPEG()), 1000, "which is under 1 kB, as notWatchedPicture's comment says")
 	assert.Zero(t, files.gotten("v160"), "the video itself is never asked for")
-	assert.Equal(t, maxSheetUploads-1, len(b.sheetUploadPool()), "its token went back")
+	assert.Equal(t, maxSheetUploads, len(b.sheetUploadPool()), "no token taken or given back")
+	release()
+	requireJobsFree(t, b)
+}
+
+// An album video whose sheet's wait for a token runs out is labelled "could
+// not be processed" and gets its not-watched picture with no second wait,
+// as that picture takes no token (batch D2, ruling 3; blind C3's P2 and
+// scoped C3's S3, adopted and inverted: before, the picture waited again,
+// and its wait running out too failed the whole album, its photo's upload
+// deleted again and the user told). The album is answered: its photo, and
+// the video's picture labelled with its note.
+func TestSheetUploads_AnAlbumVideoWhoseSheetsWaitRunsOutGetsItsPictureWithNoSecondWait(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, stub, tg, files, _ := albumBot(t, 800)
+	logged := captureInfoLocked(t)
+	release := holdSlots(t, b.sheetUploadPool())
+	shortenUploadWait(t, 400*time.Millisecond)
+	files.put("v801", standInClip)
+	sendAlbum(t, b, stub,
+		albumOf(false, 800, photoMedia(800, "cap")),
+		albumOf(false, 801, videoMedia(801, "", models.Video{Duration: 5})))
+
+	assert.Equal(t, 1, uploadWaits(logged.String(), 801), "the sheet's wait alone: none for its picture")
+	row := albumRowOf(t, b, chatKey(ownerChat), 800)
+	assert.Equal(t, []int{800, 801}, row.TelegramMessageIDs, "the album is answered whole")
+	note := "[Video 0:05, " + videoSizeMB(int64(len(standInClip))) + " MB: not watched — " + videoFailed + "]"
+	assert.Equal(t, []string{"", note}, row.ImageLabels, "the video's picture labelled with its note")
+	assert.Equal(t, 2, stub.uploadCount(), "the photo and the video's picture")
+	assert.True(t, uploadedWith(stub, placeholderJPEG()), "its picture, the placeholder: it has no preview frame")
+	assert.Empty(t, stub.deletedFiles(), "nothing uploaded is deleted again")
+	assert.Empty(t, liveVideos(t, b, chatKey(ownerChat)), "its video is not kept")
+	assert.NotContains(t, sentTexts(tg.sent), "Sorry, I couldn't process one of your images.")
+	assert.Equal(t, maxSheetUploads, len(b.sheetUploadPool()), "no token taken or given back")
 	release()
 	requireJobsFree(t, b)
 }

@@ -7,20 +7,19 @@ import (
 	"time"
 )
 
-// maxSheetUploads is how many uploads of pictures of its videos each bot
-// has in flight at once, across its chats (HC2-23, batch C3's rulings 1 to
-// 3; a pool per bot since batch D2, its rulings 1 and 2): a video's or a
-// video sticker's sheet (sheetOf), and an album video's picture when the
-// video is not watched (notWatchedPicture). One more waits for one of them
-// to end (uploadLimited). It is above the most sheets the job slots turn
-// out at once (maxVideoJobsCap and maxStickerJobs), so a sheet waits while
-// its bot's Files API is slow to take them, and also behind its bot's album
-// videos' not-watched pictures, which take tokens holding no job slot and
-// no place in the video line (prepareAlbumVideo: the item's job, if it had
-// one, ended first). A bot's waiters are bounded by its conversations with
-// a video job in flight: one each, as each holds its conversation's video
-// job through its wait (uploadLimited). A photo's upload
-// (uploadPhotoFromItem) never waits for it, on any bot, video on or off.
+// maxSheetUploads is how many uploads of its videos' sheets each bot has in
+// flight at once, across its chats (HC2-23, batch C3's rulings 1 to 3; a
+// pool per bot since batch D2, its rulings 1 and 2): a video's or a video
+// sticker's sheet (sheetOf). One more waits for one of them to end
+// (uploadLimited). It is above the most sheets the job slots turn out at
+// once (maxVideoJobsCap and maxStickerJobs), so a sheet waits while its
+// bot's Files API is slow to take them. An album video's not-watched
+// picture is uploaded outside it, as a photo is (notWatchedPicture; batch
+// D2's ruling 3), so no sheet waits behind one. A bot's waiters are bounded
+// by its conversations with a video job in flight: one each, as each holds
+// its conversation's video job through its wait (uploadLimited). A photo's
+// upload (uploadPhotoFromItem) never waits for it, on any bot, video on or
+// off.
 //
 // Each limit is shared at the scope of what it protects (batch D2's ruling
 // 1). The CPU is the process's, so the video job slots, the places in the
@@ -38,9 +37,11 @@ import (
 // (429s, and the retries the client makes within an upload's 2 minutes),
 // its 4 uploads can each hold their token that long, so its uploads go out
 // at about 4 every 2 minutes, each to the same slow API, and nearly every
-// one of its sheets and album pictures that comes to wait in that window
-// fails: its wait runs out (errSheetUploadWait), or its upload fails, both
-// "could not be processed", or an album failing whole.
+// one of its sheets that comes to wait in that window fails: its wait runs
+// out (errSheetUploadWait), or its upload fails, both "could not be
+// processed". An album video's sheet then gives way to its not-watched
+// picture, whose upload goes to the same slow API, and fails its album, as
+// a photo's would, if it fails too.
 const maxSheetUploads = 4
 
 // sheetUploadPool is the bot's sheet upload tokens (maxSheetUploads), made
@@ -58,19 +59,18 @@ var sheetUploadWait = photoUploadTimeout
 
 // errSheetUploadWait is a wait for a sheet upload token that ran out
 // (sheetUploadWait). It fails as a failed upload does: a video's or a video
-// sticker's note says "could not be processed" (sheetFailed), and an album
-// whose picture it was fails as one whose photo's upload failed does.
+// sticker's note, or an album video's label, says "could not be processed"
+// (sheetFailed), and an album video then gets its not-watched picture
+// (notWatchedPicture), which waits for no token.
 var errSheetUploadWait = errors.New("no upload of a video's picture ended in time to make room for this one")
 
 // uploadLimited uploads data, the JPEG of item itemID of media row row (a
-// video's or a video sticker's sheet; an album video's not-watched
-// picture), as uploadItemImage does, holding one of the bot's sheet upload
-// tokens (sheetUploadPool) from before the upload until it returns, however
-// it returns. live is the check made before the upload
-// (videoStopped; mediaItemLive, beforeUpload): it and ctx are asked first,
-// and again once a wait for a token ends with one, so an item deleted or
-// cleared, or whose update ended, while it waited is not uploaded, and its
-// token goes back at once.
+// video's or a video sticker's sheet), as uploadItemImage does, holding one
+// of the bot's sheet upload tokens (sheetUploadPool) from before the upload
+// until it returns, however it returns. live is the check made before the
+// upload (videoStopped): it and ctx are asked first, and again once a wait
+// for a token ends with one, so an item deleted or cleared, or whose update
+// ended, while it waited is not uploaded, and its token goes back at once.
 //
 // The wait ends with ctx, or once sheetUploadWait has run out
 // (errSheetUploadWait): either way no token was taken, and none goes back.
@@ -81,8 +81,8 @@ var errSheetUploadWait = errors.New("no upload of a video's picture ended in tim
 // conversations with a video job in flight: one waiter each, as each holds
 // that job through its wait (a single video's or sticker's, takeJob, until
 // its record write ends; an album's, handleMediaItems, whose video items go
-// one at a time); and each waiter's JPEG is at most toolOutputLimit (a
-// sheet's, the render's output bound; a preview frame's is far less).
+// one at a time); and each waiter's JPEG is at most toolOutputLimit, the
+// render's output bound.
 func (b *Bot) uploadLimited(ctx context.Context, row Message, itemID int, data []byte, live func() error) (string, error) {
 	ready := func() error {
 		if err := live(); err != nil {

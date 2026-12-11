@@ -2212,7 +2212,7 @@ var stickerSheetTimeout = 15 * time.Second
 // bot builds keeps, its long edge at most size.maxEdge, within
 // size.timeout: a video's sheet_frames, maxImageEdge and sheetTimeout, a
 // sticker's stickerSheetFrames, stickerSheetEdge and stickerSheetTimeout)
-// and uploads it as a photo of item item of row is, within the process's
+// and uploads it as a photo of item item of row is, within the bot's
 // limit on such uploads (uploadLimited, HC2-23), once its message is
 // checked again after the render, and again after a wait for the limit:
 // errItemDeleted or errPhotoCleared when it is no longer wanted then. A
@@ -2349,19 +2349,25 @@ type albumVideoItems struct {
 // cancels the item's job but its update's context (no per-item
 // cancellation: scoped Task 5 r2 F9 stays out of reach).
 //
-// An item can wait twice for the process's limit on such uploads
-// (uploadLimited, HC2-23). One whose sheet is not sent, its wait for the
-// limit run out (errSheetUploadWait) or its upload failed, is labelled
-// "could not be processed", as a single video's note says (sheetFailed),
-// and gets its not-watched picture, whose upload waits for the limit
-// again, up to sheetUploadWait more: if that wait runs out too, the album
-// fails, as one whose photo did not upload. Past its render, the item so
-// holds its album's conversation's video job for its sheet's wait and
-// upload, its picture's download (the media budget's downloadTimeout, a
-// minute) and its picture's wait and upload, each wait sheetUploadWait and
-// each upload photoUploadTimeout, 2 minutes: up to 9 minutes. One deadline
-// for an item, and a picture's failure failing the item, not the album,
-// are batch D's (batch C3's scoped F2, blind F2).
+// An item's sheet waits for the bot's limit on such uploads as a single
+// video's does (uploadLimited, HC2-23). One whose sheet is not sent, its
+// wait for the limit run out (errSheetUploadWait) or its upload failed, is
+// labelled "could not be processed", as a single video's note says
+// (sheetFailed), and gets its not-watched picture, whose upload is outside
+// the limit and never waits (notWatchedPicture; batch D2's ruling 3).
+// Past its render, an item so holds its album's conversation's video job
+// for up to 7 minutes: its sheet's wait and upload (sheetUploadWait and
+// photoUploadTimeout, 2 minutes each), its picture's download (the media
+// budget's downloadTimeout, a minute) and its picture's upload (2
+// minutes). That is for each video item: an album of N of them holds the
+// job for N items' waits for a slot, renders and those minutes.
+//
+// Its picture's upload fails only where a photo's would (uploadItemImage:
+// the bot's own Files API, or the upload's journal entry, failing it), and
+// the album then fails, as one whose photo did not upload: under the same
+// condition the album's photos fail, and fail it, by the rule older than
+// video watching, so an album fails on a video's picture as it would for a
+// photo (batch D2's ruling 5).
 //
 // The item is one message to its sender's limits, as a single video is
 // (decision 1, round 2), unless it is the one the album's own admission
@@ -2480,25 +2486,35 @@ const previewMaxScans = 3
 const previewQuality = 85
 
 // notWatchedPicture uploads the picture of album item item, a video the
-// bot did not watch (decision 1), through the photo path's checks and
-// upload (mediaItemLive before its download and before its upload,
-// uploadItemImage), within the limit a sheet's upload keeps (uploadLimited,
-// HC2-23; its check asked again after a wait for it): Telegram's preview
-// frame of it (its thumbnail),
-// re-encoded (previewFrame), or, with none, or one whose download fails or
-// that is no baseline JPEG of at most previewEdge px a side, the bot's own
+// bot did not watch (decision 1), as a photo's is uploaded
+// (uploadPhotoFromItem): through the photo path's checks (mediaItemLive
+// before its download and before its upload, then ctx) and its upload
+// (uploadItemImage), never within the limit on the bot's sheet uploads
+// (uploadLimited; batch D2's ruling 3, which took these pictures out of
+// it): Telegram's preview frame of it (its thumbnail), re-encoded
+// (previewFrame), or, with none, or one whose download fails or that is no
+// baseline JPEG of at most previewEdge px a side, the bot's own
 // placeholder, which says nothing: the label says what it is.
 // errItemDeleted or errPhotoCleared when the item, or its album, is no
-// longer wanted. Its wait for the limit is one of its own: an item whose
-// sheet's wait for it ran out, or whose sheet's upload failed, waits here
-// again, up to sheetUploadWait more, and one whose wait here runs out too
-// (errSheetUploadWait) fails its album (prepareAlbumVideo).
+// longer wanted. A preview frame is at most previewDownloadBytes (200 kB)
+// and the placeholder under 1 kB (553 bytes), and an album's video items
+// are prepared one at a time, so outside the limit the uploads in flight
+// grow by at most one for each album being prepared. So an item whose
+// sheet's wait for the limit ran out, or whose sheet's upload failed, gets
+// its picture with no second wait, and no sheet waits behind an album's
+// picture.
 func (b *Bot) notWatchedPicture(ctx context.Context, row Message, item *models.Message) (string, error) {
 	if err := b.mediaItemLive(row, item.ID, beforeFetch); err != nil {
 		return "", err
 	}
 	data := b.previewFrame(ctx, row, item)
-	return b.uploadLimited(ctx, row, item.ID, data, func() error { return b.mediaItemLive(row, item.ID, beforeUpload) })
+	if err := b.mediaItemLive(row, item.ID, beforeUpload); err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return b.uploadItemImage(ctx, row, item.ID, data)
 }
 
 // previewFrame is album item item's preview frame, its video's thumbnail
