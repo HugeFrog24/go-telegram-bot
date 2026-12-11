@@ -666,7 +666,16 @@ func (b *Bot) payOwed(ctx context.Context, k convKey, key owedKey, w *owedWrite)
 		if len(rows) == 0 {
 			return true
 		}
-		failed, _ := b.applyDeletionOnce(queuedFiles(ctx), k, goneOf(rows[0], w.gone), rows)
+		// None of the messages it owes is on the row any more (a strip of
+		// the row's uploads took their items out): the trim is paid with no
+		// write, as cutRow with nothing gone would take the row whole. The
+		// row's own message counts (goneOf), so a deletion of the captioned
+		// item still cuts the caption.
+		gone := goneOf(rows[0], w.gone)
+		if len(gone) == 0 {
+			return true
+		}
+		failed, _ := b.applyDeletionOnce(queuedFiles(ctx), k, gone, rows)
 		return len(failed) == 0
 	case owedSettle:
 		return b.settleRow(ctx, k, key.id, b.settleNow(k, key.id, *w)) == nil

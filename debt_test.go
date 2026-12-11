@@ -484,3 +484,37 @@ func TestDebt_AHardPartWhoseBlankingOrPurgeFailsStaysOwed(t *testing.T) { //NOSO
 		})
 	}
 }
+
+// HC2-38: an album's trim of item 11 owed, then a strip of all three
+// uploads, their messages with them: no deleted message is on the row any
+// more, so the trim is paid with no write, and the row stays live with its
+// caption. A deletion of the captioned item, 10, still cuts the caption
+// (goneOf counts the row's own message): the row, left nothing, goes.
+func TestDebt_AnOwedTrimOfARowAStripEmptiedPaysWithNoWrite(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for item, kept := range map[int]bool{11: true, 10: false} {
+		t.Run(fmt.Sprintf("item %d", item), func(t *testing.T) {
+			b, album := albumOwedIn(t)
+			arm := failTrims(t, b.db)
+			b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, item))
+			waitAllIdle(t, b)
+			require.True(t, owes(b, shopChat), "the trim is owed")
+			arm.Store(false)
+			left, err := b.stripUploads(album.ID, map[string]bool{"f10": true, "f11": true, "f12": true})
+			require.NoError(t, err)
+			require.Zero(t, left)
+
+			b.payDebts()
+
+			assert.False(t, owes(b, shopChat), "the trim is paid")
+			row := albumRow(t, b, album.ID)
+			if !kept {
+				assert.True(t, row.ID == 0 || row.DeletedAt.Valid, "the caption goes with the deleted item, and the row with it")
+				return
+			}
+			require.NotZero(t, row.ID)
+			assert.False(t, row.DeletedAt.Valid, "the row stays live")
+			assert.Equal(t, "ALBUM", row.Text, "its caption with it")
+			assert.Equal(t, 10, row.TelegramMessageID)
+		})
+	}
+}
