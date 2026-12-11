@@ -625,6 +625,52 @@ func (b *Bot) holdsVideos() bool {
 	return len(found) > 0
 }
 
+// videoHolders is what the steward reads once a run (readVideoHolders) to
+// tell which bots it does not run may hold videos, where each stand-in
+// once read its own (holdsVideos: an Lstat and a query each; HC2-46): the
+// bot IDs the videos table names (botIDsIn: tombstones, and records whose
+// file is gone, among them) and the names in the store's root
+// (videoStoreNames), each with why it could not be read.
+type videoHolders struct {
+	root      string          // the store's directory (videoRootDir), as holdsVideos looks in it
+	recorded  []uint          // the bot IDs the videos table names
+	byRecord  map[uint]bool   // recorded, as a set
+	recordErr error           // why the table could not be read
+	names     map[string]bool // the names in the store's root; none for a store with no root
+	listErr   error           // why the store could not be listed
+}
+
+// readVideoHolders reads the steward's videoHolders: one read of the bot
+// IDs the videos table names, and one listing of the store's root.
+func (b *Bot) readVideoHolders() *videoHolders {
+	h := &videoHolders{root: b.videoRootDir()}
+	h.recorded, h.recordErr = b.botIDsIn("videos")
+	h.byRecord = make(map[uint]bool, len(h.recorded))
+	for _, id := range h.recorded {
+		h.byRecord[id] = true
+	}
+	h.names, h.listErr = b.videoStoreNames()
+	return h
+}
+
+// holds is what holdsVideos would say of a stand-in for bot id, from the
+// run's reads: its directory in the store is there, by an os.Lstat that
+// follows no link at its place, as holdsVideos's, made as the stand-in is
+// made and only where the listing names it or could not be made (the
+// listing alone does not count: what it named may have gone since, as
+// holdsVideos, looking then, would see); or the table names it, or could
+// not be read (a failed read counts as holding some). The table is as the
+// run read it: a record another process stores since counts from the next
+// run.
+func (h *videoHolders) holds(id uint) bool {
+	if name := strconv.FormatUint(uint64(id), 10); h.listErr != nil || h.names[name] {
+		if _, err := os.Lstat(filepath.Join(h.root, name)); err == nil {
+			return true
+		}
+	}
+	return h.recordErr != nil || h.byRecord[id]
+}
+
 // mayHoldVideos reports whether b may hold videos: video is on, or it
 // kept some from when it was (videosKept). Only then do the paths that
 // delete rows look for their videos (dropVideosOf, dropVideosOfItems): a
@@ -1106,11 +1152,10 @@ func listVideoDirs(botDir *os.Root) (map[string][]string, error) {
 	return listed, nil
 }
 
-// videoStoreBotIDs is the bot IDs the video store's root has an entry of:
-// the names that are bot IDs as videoRelDir writes them (integers above 0,
-// with no sign and no leading zero); anything else there is not the
-// store's to judge. A store with no root has none.
-func (b *Bot) videoStoreBotIDs() ([]uint, error) {
+// videoStoreNames is the names in the video store's root, its every
+// entry's, as one listing reads them (the steward's, once a run:
+// readVideoHolders). A store with no root has none.
+func (b *Bot) videoStoreNames() (map[string]bool, error) {
 	root, _, err := b.openVideoStore(false)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -1123,13 +1168,25 @@ func (b *Bot) videoStoreBotIDs() ([]uint, error) {
 	if err != nil {
 		return nil, err
 	}
-	var ids []uint
+	names := make(map[string]bool, len(entries))
 	for _, e := range entries {
-		if id, err := strconv.ParseUint(e.Name(), 10, strconv.IntSize); err == nil && id > 0 && strconv.FormatUint(id, 10) == e.Name() {
+		names[e.Name()] = true
+	}
+	return names, nil
+}
+
+// storeBotIDs is the bot IDs among names, the store root's
+// (videoStoreNames): the names that are bot IDs as videoRelDir writes them
+// (integers above 0, with no sign and no leading zero); anything else
+// there is not the store's to judge.
+func storeBotIDs(names map[string]bool) []uint {
+	var ids []uint
+	for name := range names {
+		if id, err := strconv.ParseUint(name, 10, strconv.IntSize); err == nil && id > 0 && strconv.FormatUint(id, 10) == name {
 			ids = append(ids, uint(id))
 		}
 	}
-	return ids, nil
+	return ids
 }
 
 // removeUnownedVideoDir removes b's directory in the store, with all it

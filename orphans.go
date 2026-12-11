@@ -259,8 +259,9 @@ func (o *orphanSweep) retentionFor(bot orphanBot, now time.Time) orphanVerdict {
 // too while the host clock is ahead of Telegram's time by more than
 // clockAheadBound: no row goes and no first sight is recorded, but the
 // video sweeps run, by the earlier clock, so no video goes early (HC2-45).
-// Nothing runs before Telegram's time is known. It reports whether one
-// stopped at its bound with more to sweep.
+// Nothing runs before Telegram's time is known. Which bots may hold
+// videos it reads once a run (readVideoHolders), for every stand-in it
+// makes. It reports whether one stopped at its bound with more to sweep.
 func (b *Bot) sweepOrphanBots(ctx context.Context) (more bool) {
 	o := b.orphans
 	if o.unreadable && !o.unreadableLogged {
@@ -278,6 +279,7 @@ func (b *Bot) sweepOrphanBots(ctx context.Context) (more bool) {
 		ErrorLogger.Printf("[%s] retention: reading which bots the database holds: %v", b.config.ID, err)
 		return false
 	}
+	held := b.readVideoHolders()
 	earlier, _ := b.earlierNow()
 	later, _ := b.laterNow()
 	now, seen := wallUTC(earlier), wallUTC(later)
@@ -285,21 +287,22 @@ func (b *Bot) sweepOrphanBots(ctx context.Context) (more bool) {
 		if ctx.Err() != nil {
 			return true
 		}
-		if rows && b.sweepOrphanRows(ctx, bot, now, seen) {
+		if rows && b.sweepOrphanRows(ctx, bot, now, seen, held) {
 			more = true
 		}
 		if o.videosUnrun(bot, now) {
-			b.sweepOrphanVideos(bot) // R1: each video at its own expiry, whatever the verdict
+			b.sweepOrphanVideos(bot, held) // R1: each video at its own expiry, whatever the verdict
 		}
 	}
-	return b.sweepVideoOnlyBots(ctx, bots, now) || more
+	return b.sweepVideoOnlyBots(ctx, bots, held, now) || more
 }
 
 // sweepOrphanRows carries out the steward's verdict on bot's rows
 // (retentionFor), bot not run here, at now: its first sight recorded at
-// seen, or its rows swept (sweepRetention). It reports whether that sweep
-// stopped at its bound with more to sweep.
-func (b *Bot) sweepOrphanRows(ctx context.Context, bot orphanBot, now, seen time.Time) (more bool) {
+// seen, or its rows swept (sweepRetention), by a stand-in that may hold
+// videos as held says. It reports whether that sweep stopped at its bound
+// with more to sweep.
+func (b *Bot) sweepOrphanRows(ctx context.Context, bot orphanBot, now, seen time.Time, held *videoHolders) (more bool) {
 	o := b.orphans
 	verdict := o.retentionFor(bot, now)
 	if verdict.firstSeen {
@@ -309,6 +312,7 @@ func (b *Bot) sweepOrphanRows(ctx context.Context, bot orphanBot, now, seen time
 		return false
 	}
 	orphan := b.orphan(bot, verdict.days)
+	orphan.videosKept.Store(held.holds(bot.id))
 	orphan.prunes = o.prunesOf(bot.id)
 	o.logOrphan(orphan, verdict)
 	_, more = orphan.sweepRetention(ctx)
@@ -316,22 +320,20 @@ func (b *Bot) sweepOrphanRows(ctx context.Context, bot orphanBot, now, seen time
 }
 
 // sweepVideoOnlyBots is sweepOrphanVideos for each bot the video store
-// names, by its records (tombstones too) or its directories
-// (videoStoreBotIDs), that withRows, the bots the database's rows name,
-// does not: a bot whose rows have all gone, or one no record names any
-// more, as a database reset leaves its directory. It reports whether ctx
-// ended first.
-func (b *Bot) sweepVideoOnlyBots(ctx context.Context, withRows []orphanBot, now time.Time) bool {
-	recorded, err := b.botIDsIn("videos")
-	if err != nil {
-		ErrorLogger.Printf("[%s] video sweep of bots not run here: reading which bots the videos table holds: %v", b.config.ID, err)
+// names, by its records (tombstones too) or its directories (storeBotIDs),
+// as the run read them (held), that withRows, the bots the database's rows
+// name, does not: a bot whose rows have all gone, or one no record names
+// any more, as a database reset leaves its directory. It reports whether
+// ctx ended first.
+func (b *Bot) sweepVideoOnlyBots(ctx context.Context, withRows []orphanBot, held *videoHolders, now time.Time) bool {
+	if held.recordErr != nil {
+		ErrorLogger.Printf("[%s] video sweep of bots not run here: reading which bots the videos table holds: %v", b.config.ID, held.recordErr)
 		return false
 	}
-	stored, err := b.videoStoreBotIDs()
-	if err != nil {
-		ErrorLogger.Printf("[%s] video sweep of bots not run here: listing the video store: %v", b.config.ID, err)
+	if held.listErr != nil {
+		ErrorLogger.Printf("[%s] video sweep of bots not run here: listing the video store: %v", b.config.ID, held.listErr)
 	}
-	ids := slices.DeleteFunc(append(recorded, stored...), func(id uint) bool {
+	ids := slices.DeleteFunc(append(slices.Clone(held.recorded), storeBotIDs(held.names)...), func(id uint) bool {
 		return slices.ContainsFunc(withRows, func(bot orphanBot) bool { return bot.id == id })
 	})
 	if len(ids) == 0 {
@@ -347,23 +349,25 @@ func (b *Bot) sweepVideoOnlyBots(ctx context.Context, withRows []orphanBot, now 
 			return true
 		}
 		if b.orphans.videosUnrun(bot, now) {
-			b.sweepOrphanVideos(bot)
+			b.sweepOrphanVideos(bot, held)
 		}
 	}
 	return false
 }
 
 // sweepOrphanVideos runs the video sweep (sweepVideos) of bot, which no
-// process runs (videosUnrun), if it may hold videos (holdsVideos: its records,
-// tombstones too, or its directory in the store): each of its videos goes
+// process runs (videosUnrun), if it may hold videos (held.holds, the run's
+// one read of what holdsVideos reads: its records, tombstones too, or its
+// directory in the store): each of its videos goes
 // at its own expiry, whatever the bot's retention (R1), and what any
 // delete of its missed goes too (A4). A bot no record names (a database
 // reset) then loses its directory, once no live video of its holds it
 // (removeUnownedVideoDir). Its tombstones' sweep goes on where its last
 // stand-in's stopped (tombstonesAfter). It takes none of the steward's
 // locks: the stand-in's videoRefMu is its own.
-func (b *Bot) sweepOrphanVideos(bot orphanBot) {
+func (b *Bot) sweepOrphanVideos(bot orphanBot, held *videoHolders) {
 	orphan := b.orphan(bot, 0)
+	orphan.videosKept.Store(held.holds(bot.id))
 	if !orphan.mayHoldVideos() {
 		return
 	}
@@ -409,6 +413,9 @@ func (o *orphanSweep) prunesOf(id uint) *pruneSchedule {
 // orphan is a Bot that stands for bot, which this process does not run, to
 // sweep its rows at days: its database, its ID, the steward's clock and
 // Telegram time. It runs no turn, holds no memory, and calls no API.
+// Whether it may hold videos (videosKept) is its caller's to set: the
+// steward's, from what it read once a run (videoHolders), not a read of
+// the stand-in's own (holdsVideos) each (HC2-46).
 func (b *Bot) orphan(bot orphanBot, days int) *Bot {
 	name := bot.identifier
 	if name == "" {
@@ -424,7 +431,6 @@ func (b *Bot) orphan(bot orphanBot, days int) *Bot {
 		userLimiters: make(map[int64]*userLimiter),
 		videoRoot:    b.videoRoot, // its swept rows' videos go too (A3), beneath its own bot directory
 	}
-	o.videosKept.Store(o.holdsVideos())
 	return o
 }
 

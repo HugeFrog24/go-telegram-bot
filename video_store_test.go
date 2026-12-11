@@ -1872,7 +1872,9 @@ func TestRetention_TheStewardsSweepOfAnotherBotTakesItsVideos(t *testing.T) { //
 	require.NoError(t, gone.linkVideoToMessage(v.ID, oldRow.ID))
 	own, _ := videoRowFrom(t, steward, shopChat, customer, 10)
 
-	swept, _ := steward.orphan(orphanBot{id: gone.botID, identifier: "gone_bot"}, 90).sweepRetention(context.Background())
+	orphan := steward.orphan(orphanBot{id: gone.botID, identifier: "gone_bot"}, 90)
+	orphan.videosKept.Store(steward.readVideoHolders().holds(gone.botID)) // as the steward sets it
+	swept, _ := orphan.sweepRetention(context.Background())
 
 	require.Equal(t, 1, swept)
 	requireVideoGone(t, gone, v)
@@ -2112,6 +2114,168 @@ func TestOrphans_AHostClockAheadStillSweepsTheVideosOfBotsNoProcessRuns(t *testi
 	requireVideoKept(t, o, early, "expired by the host clock alone")
 	requireKept(t, steward, row, old, unseen)
 	assert.Nil(t, lastSeenOf(t, steward, 61), "no first sight is recorded")
+}
+
+// HC2-46: one run of the steward's reads once which bots it does not run
+// may hold videos: one read of the bot IDs the videos table names and one
+// listing of the store, however many stand-ins it makes, where each
+// stand-in read its own (holdsVideos: an Lstat, and a query of the table).
+// Here three bots with rows, no config and no videos, each first seen in
+// the run, whose video pass each makes a stand-in.
+func TestOrphans_AStewardsRunReadsWhichBotsHoldVideosOnce(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	steward, _ := businessVideoBot(t)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	dir := t.TempDir()
+	writeBotConfig(t, dir, "running.json", steward.config.ID, "tok-running", true, "")
+	stewardOf(t, steward, dir)
+	for _, id := range []uint{60, 61, 62} {
+		rowOfBot(t, steward, id, "a row of a bot not run here", time.Hour)
+	}
+	steward.noteServerTime(steward.clock.Now())
+	var queries, scans, opens atomic.Int32
+	require.NoError(t, steward.db.Callback().Query().After("gorm:query").Register("test:count_video_queries", func(db *gorm.DB) {
+		if db.Statement.Table == "videos" {
+			queries.Add(1) // a stand-in's holdsVideos: its LIMIT 1 read of the table
+		}
+	}))
+	require.NoError(t, steward.db.Callback().Row().After("gorm:row").Register("test:count_video_scans", func(db *gorm.DB) {
+		if strings.Contains(db.Statement.SQL.String(), "FROM videos") {
+			scans.Add(1) // the skip scan of the bot IDs the table names (botIDsIn)
+		}
+	}))
+	t.Cleanup(func() {
+		_ = steward.db.Callback().Query().Remove("test:count_video_queries")
+		_ = steward.db.Callback().Row().Remove("test:count_video_scans")
+	})
+	open := openVideoStoreRoot
+	t.Cleanup(func() { openVideoStoreRoot = open })
+	openVideoStoreRoot = func(dir string) (*os.Root, error) {
+		opens.Add(1) // the store opened: here, to list it
+		return open(dir)
+	}
+
+	steward.sweepOrphanBots(context.Background())
+
+	for _, id := range []uint{60, 61, 62} {
+		require.NotNil(t, lastSeenOf(t, steward, id), "bot %d was first seen in the run, its video pass run", id)
+	}
+	assert.Equal(t, int32(1), scans.Load(), "one read of the bot IDs the videos table names")
+	assert.Equal(t, int32(1), opens.Load(), "one listing of the store")
+	assert.Zero(t, queries.Load(), "no stand-in reads the table")
+}
+
+// HC2-46: what the steward reads once a run tells each bot it does not run
+// what that bot's stand-in's holdsVideos would, under every condition
+// holdsVideos tests: a record whose file is gone (its path empty), a tombstone
+// alone, a directory and no record, a record and no directory, an entry
+// that is no directory (a file; a link, where links can be made), nothing;
+// a store with no root; a store that will not list (each bot's place is
+// then looked at with an Lstat); a store root that can be read but not
+// searched (Linux, not root: neither the listing, made through os.Root,
+// nor holdsVideos' Lstat gets into it); a directory removed after the
+// run's listing (the Lstat, as holdsVideos', finds it gone: the listing
+// alone does not count); and a videos table that will not read (a failed
+// read counts as holding some; the steward's run logs it, once, and skips
+// the video pass of the bots only the store names).
+func TestOrphans_TheRunsReadOfWhichBotsHoldVideosIsHoldsVideos(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	type place struct {
+		id   uint
+		name string
+		want bool
+	}
+	check := func(t *testing.T, steward *Bot, places []place) {
+		t.Helper()
+		held := steward.readVideoHolders()
+		for _, p := range places {
+			assert.Equal(t, p.want, standIn(steward, p.id, p.name).holdsVideos(), "holdsVideos: %s", p.name)
+			assert.Equal(t, p.want, held.holds(p.id), "the run's read: %s", p.name)
+		}
+	}
+	bare := func(t *testing.T) (*Bot, string) {
+		t.Helper()
+		steward, _ := businessVideoBot(t)
+		_ = captureInfo(t)
+		_ = captureErrors(t)
+		return steward, storeRootOf(t, steward)
+	}
+	t.Run("each condition", func(t *testing.T) {
+		steward, root := bare(t)
+		at := func(id uint) string { return filepath.Join(root, strconv.FormatUint(uint64(id), 10)) }
+		pathless := saveTestVideo(t, standIn(steward, 60, "pathless"), shopChat, 10, 16)
+		require.NoError(t, steward.db.Model(&Video{}).Where("id = ?", pathless.ID).UpdateColumn("path", "").Error)
+		require.NoError(t, os.RemoveAll(at(60)))
+		tomb := standIn(steward, 61, "tombstone")
+		v := saveTestVideo(t, tomb, shopChat, 10, 16)
+		require.NoError(t, tomb.deleteVideos([]Video{v}))
+		require.NoError(t, os.RemoveAll(at(61)))
+		var tombstones int64
+		require.NoError(t, steward.db.Unscoped().Model(&Video{}).Where("bot_id = ? AND deleted_at IS NOT NULL", 61).Count(&tombstones).Error)
+		require.Equal(t, int64(1), tombstones, "a tombstone alone")
+		require.NoError(t, os.MkdirAll(filepath.Join(at(62), "4242_0", "v1"), 0o700))
+		saveTestVideo(t, standIn(steward, 63, "no directory"), shopChat, 10, 16)
+		require.NoError(t, os.RemoveAll(at(63)))
+		require.NoError(t, os.WriteFile(at(64), []byte("a file"), 0o600))
+		places := []place{{60, "a record whose file is gone", true}, {61, "a tombstone alone", true},
+			{62, "a directory and no record", true}, {63, "a record and no directory", true},
+			{64, "a file at its place", true}, {65, "nothing", false}}
+		if err := os.Symlink(filepath.Join(root, "nowhere"), at(66)); err == nil {
+			places = append(places, place{66, "a link to nowhere at its place", true})
+		} else {
+			t.Logf("no link made here (%v): that case is left to a system that makes one", err)
+		}
+		check(t, steward, places)
+	})
+	t.Run("a store with no root", func(t *testing.T) {
+		steward, _ := bare(t)
+		steward.videoRoot = filepath.Join(t.TempDir(), "none")
+		saveTestVideo(t, standIn(steward, 63, "a record"), shopChat, 10, 16)
+		require.NoError(t, os.RemoveAll(steward.videoRoot))
+		check(t, steward, []place{{63, "a record, no root", true}, {65, "nothing, no root", false}})
+	})
+	t.Run("a store that will not list", func(t *testing.T) {
+		steward, root := bare(t)
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "62"), 0o700))
+		open := openVideoStoreRoot
+		t.Cleanup(func() { openVideoStoreRoot = open })
+		openVideoStoreRoot = func(string) (*os.Root, error) { return nil, fs.ErrPermission }
+		check(t, steward, []place{{62, "a directory, the store not listed", true}, {65, "nothing, the store not listed", false}})
+	})
+	t.Run("a store root that can be read but not searched", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("Linux and a user the mode binds: the root's search bit")
+		}
+		steward, root := bare(t)
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "62"), 0o700))
+		require.NoError(t, os.Chmod(root, 0o600))
+		t.Cleanup(func() { _ = os.Chmod(root, 0o700) })
+		check(t, steward, []place{{62, "a directory the root will not let be looked at", false}, {65, "nothing", false}})
+	})
+	t.Run("a directory removed after the run's listing", func(t *testing.T) {
+		steward, root := bare(t)
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "62", "4242_0", "v1"), 0o700))
+		held := steward.readVideoHolders()
+		require.True(t, held.names["62"], "the listing names it")
+		require.NoError(t, os.RemoveAll(filepath.Join(root, "62")))
+		assert.False(t, standIn(steward, 62, "removed").holdsVideos(), "holdsVideos: removed since the listing")
+		assert.False(t, held.holds(62), "the run's read: removed since the listing")
+	})
+	t.Run("a videos table that will not read", func(t *testing.T) {
+		steward, root := bare(t)
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "62"), 0o700))
+		require.NoError(t, steward.db.Migrator().DropTable(&Video{}))
+		check(t, steward, []place{{62, "a directory, the table unread", true}, {65, "nothing, the table unread", true}})
+
+		dir := t.TempDir()
+		writeBotConfig(t, dir, "running.json", steward.config.ID, "tok-running", true, "")
+		stewardOf(t, steward, dir)
+		steward.noteServerTime(steward.clock.Now())
+		errs := captureErrors(t)
+		steward.sweepOrphanBots(context.Background())
+		assert.Equal(t, 1, strings.Count(errs.String(), fmt.Sprintf("[%s] video sweep of bots not run here: reading which bots the videos table holds: ", steward.config.ID)),
+			"the run logs the failed read once")
+		assert.NotContains(t, errs.String(), "[#62]", "and makes no stand-in for the bot only the store names")
+	})
 }
 
 // Scoped r3 SJ3c (mutant SR3M12; J3, E1): while a config file cannot be
