@@ -329,8 +329,18 @@ func deleteRowsByID(ids []uint, del func(chunk []uint) error) error {
 // notes that count on them, and its caption unless the item it is on was
 // (T2); it goes whole once no message is left, whatever its notes, as it
 // then stands for no item. Any other row goes whole. A row with no notes
-// goes as it did before rows carried them.
+// goes as it did before rows carried them. What a writer's bug left on the
+// row that the cut drops is not logged here: the trim that writes the cut
+// logs it (cutRowStray, trimAlbumRow).
 func cutRow(row Message, gone map[int]bool) (trimmed Message, lost []string, whole bool) {
+	trimmed, lost, whole, _ = cutRowStray(row, gone)
+	return trimmed, lost, whole
+}
+
+// cutRowStray is cutRow, and what of a writer's bug the cut dropped
+// (strayMedia): labels that did not match the images, a note on no item the
+// row stood for.
+func cutRowStray(row Message, gone map[int]bool) (trimmed Message, lost []string, whole bool, stray strayMedia) {
 	switch {
 	case row.IsUser && len(row.ImageFileIDs) == 0 && len(row.TelegramMessageIDs) > 0:
 		trimmed = row
@@ -339,15 +349,15 @@ func cutRow(row Message, gone map[int]bool) (trimmed Message, lost []string, who
 			trimmed.Text, trimmed.TelegramMessageID = "", 0
 		}
 		if len(trimmed.TelegramMessageIDs) == 0 {
-			return Message{}, nil, true
+			return Message{}, nil, true, strayMedia{}
 		}
-		keepNotes(&trimmed, row, gone)
-		return trimmed, nil, false
+		stray.notes = keepNotes(&trimmed, row, gone)
+		return trimmed, nil, false, stray
 	case !row.IsUser || len(row.ImageFileIDs) == 0 || len(row.TelegramMessageIDs) != len(row.ImageFileIDs):
-		return Message{}, nil, true
+		return Message{}, nil, true, strayMedia{}
 	}
 	trimmed = row
-	withoutImages(&trimmed, func(fileID string, messageID int) bool {
+	_, stray = withoutImages(&trimmed, func(fileID string, messageID int) bool {
 		if gone[messageID] {
 			lost = append(lost, fileID)
 			return true
@@ -357,11 +367,13 @@ func cutRow(row Message, gone map[int]bool) (trimmed Message, lost []string, who
 	if gone[row.TelegramMessageID] {
 		trimmed.Text = ""
 	}
-	keepNotes(&trimmed, row, gone)
-	if len(trimmed.ImageFileIDs) == 0 && strings.TrimSpace(trimmed.Text) == "" && notesText(trimmed) == "" {
-		return Message{}, nil, true
+	if keepNotes(&trimmed, row, gone) {
+		stray.notes = true
 	}
-	return trimmed, lost, false
+	if len(trimmed.ImageFileIDs) == 0 && strings.TrimSpace(trimmed.Text) == "" && notesText(trimmed) == "" {
+		return Message{}, nil, true, strayMedia{}
+	}
+	return trimmed, lost, false, stray
 }
 
 // notesWithout is notes without those on the Telegram messages gone, in
@@ -398,11 +410,10 @@ func noteCounts(row Message, item int) bool {
 // that its list left out stays out once the list is emptied, though the
 // row then stands for that message (blind r2 #2, scoped r2 #2). None left
 // is none (nil). A note it drops that did not count on row names no item
-// the row stood for, a writer's bug: it is logged, by the row's id alone,
-// as misaligned labels are (withoutImages).
-func keepNotes(m *Message, row Message, gone map[int]bool) {
+// the row stood for, a writer's bug: it reports that (stray), for the
+// caller that writes the row to log, as misaligned labels are (logStray).
+func keepNotes(m *Message, row Message, gone map[int]bool) (stray bool) {
 	var kept []MediaNote
-	stray := false
 	for _, n := range m.MediaNotes {
 		switch {
 		case !gone[n.TelegramMessageID] && noteCounts(*m, n.TelegramMessageID) && noteCounts(row, n.TelegramMessageID):
@@ -411,10 +422,8 @@ func keepNotes(m *Message, row Message, gone map[int]bool) {
 			stray = true
 		}
 	}
-	if stray {
-		ErrorLogger.Printf("message row %d: a media note names no item the row stands for, a writer's bug: it is dropped", row.ID)
-	}
 	m.MediaNotes = kept
+	return stray
 }
 
 // applyDeletion takes the Telegram messages gone out of conversation k, as
@@ -570,7 +579,7 @@ const trimAttempts = 64
 // is cut for the caller to delete whole, or zero if the row is gone.
 func (b *Bot) trimAlbumRow(row Message, gone map[int]bool) (cut Message, dropped []string, kept bool, err error) {
 	for range trimAttempts {
-		trimmed, lost, all := cutRow(row, gone)
+		trimmed, lost, all, stray := cutRowStray(row, gone)
 		if all {
 			return row, nil, false, nil
 		}
@@ -587,6 +596,7 @@ func (b *Bot) trimAlbumRow(row Message, gone map[int]bool) (cut Message, dropped
 		}
 		if result.RowsAffected > 0 {
 			b.markErased() // the items deleted leave the row's text
+			b.logStray(row.ID, stray)
 			return trimmed, lost, true, nil
 		}
 		var now []Message

@@ -9,7 +9,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -413,30 +415,34 @@ func TestTrimAlbumRow_KeepsLabelsAligned(t *testing.T) { //NOSONAR go:S100 -- un
 
 // M3: labels that do not match their images (a writer's bug), fewer or
 // more, all go when an image is stripped, and the images are stripped as
-// ever. The line logged names the row alone: no label.
+// ever. The strip reports them, for the writer of the row to log by the
+// row's id alone (logStray; HC2-36), and logs nothing itself.
 func TestWithoutImages_LabelsThatDoNotMatchAllGo(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	logged := captureErrors(t)
 	m := Message{Model: gorm.Model{ID: 77}, IsUser: true, ImageFileIDs: []string{"a", "b"}, TelegramMessageIDs: []int{1, 2},
 		ImageLabels: []string{"SECRET-LABEL"}}
 
-	require.True(t, withoutImages(&m, func(fid string, _ int) bool { return fid == "a" }))
+	stripped, stray := withoutImages(&m, func(fid string, _ int) bool { return fid == "a" })
 
+	require.True(t, stripped)
 	assert.Equal(t, []string{"b"}, m.ImageFileIDs)
 	assert.Equal(t, []int{2}, m.TelegramMessageIDs)
 	assert.Nil(t, m.ImageLabels)
-	assert.Contains(t, logged.String(), "message row 77")
-	assert.NotContains(t, logged.String(), "SECRET")
+	assert.Equal(t, strayMedia{labels: true}, stray, "reported")
 
 	longer := Message{Model: gorm.Model{ID: 78}, IsUser: true, ImageFileIDs: []string{"a", "b"}, TelegramMessageIDs: []int{1, 2},
 		ImageLabels: []string{"SECRET-A", "SECRET-B", "SECRET-C"}}
-	require.True(t, withoutImages(&longer, func(fid string, _ int) bool { return fid == "a" }))
+	stripped, stray = withoutImages(&longer, func(fid string, _ int) bool { return fid == "a" })
+	require.True(t, stripped)
 	assert.Equal(t, []string{"b"}, longer.ImageFileIDs)
 	assert.Nil(t, longer.ImageLabels, "labels longer than the images do not match them either: they all go")
-	assert.Contains(t, logged.String(), "message row 78")
-	assert.NotContains(t, logged.String(), "SECRET")
+	assert.Equal(t, strayMedia{labels: true}, stray, "reported")
+	assert.Empty(t, logged.String(), "the strip itself logs nothing")
 
 	aligned := Message{ImageFileIDs: []string{"a"}, ImageLabels: []string{"L"}}
-	assert.False(t, withoutImages(&aligned, func(string, int) bool { return false }), "nothing dropped, nothing changed")
+	stripped, stray = withoutImages(&aligned, func(string, int) bool { return false })
+	assert.False(t, stripped, "nothing dropped, nothing changed")
+	assert.Equal(t, strayMedia{}, stray)
 	assert.Equal(t, []string{"L"}, aligned.ImageLabels)
 }
 
@@ -490,4 +496,67 @@ func TestRecordAlbumItem_LeavesTheLabelsAndNotes(t *testing.T) { //NOSONAR go:S1
 	assert.Equal(t, []int{20, 21}, got.TelegramMessageIDs)
 	assert.Equal(t, row.MediaNotes, got.MediaNotes)
 	assert.Nil(t, got.ImageLabels)
+}
+
+// HC2-36 (scoped Task 4 r1 #4 and r2 #3): a row whose labels do not match
+// its images (three images, two labels), or that holds a note on no item it
+// stands for, cut by a Business deletion of one of its items or stripped of
+// one of its uploads (the cleanup job's strip, the self-heal's): the
+// writer's bug is logged once, by the bot that writes the row, with its
+// prefix, by the row's id alone; not by memory's cut of its copy, nor again
+// by a compare-and-set's try that missed.
+func TestStrayMedia_IsLoggedOnceByTheBotThatWritesTheRow(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	shapes := map[string]struct {
+		set  func(m *Message)
+		line string
+	}{
+		"labels": {func(m *Message) { m.ImageLabels = []string{"SECRET-L20", "SECRET-L21"} },
+			"its image labels do not match its images, a writer's bug: they are dropped"},
+		"a note": {func(m *Message) { m.MediaNotes = []MediaNote{{TelegramMessageID: 99, Note: "SECRET-N99"}} },
+			"a media note names no item the row stands for, a writer's bug: it is dropped"},
+	}
+	writes := map[string]func(t *testing.T, b *Bot, row uint, misses int32){
+		"a Business deletion": func(t *testing.T, b *Bot, row uint, misses int32) {
+			contendTrims(t, b, row, misses)
+			b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 21))
+			waitAllIdle(t, b)
+		},
+		"the cleanup's strip": func(t *testing.T, b *Bot, row uint, misses int32) {
+			contendStrips(t, b, row, misses)
+			_, err := b.stripUploads(row, map[string]bool{"f21": true})
+			require.NoError(t, err)
+		},
+		"the self-heal's strip": func(t *testing.T, b *Bot, row uint, misses int32) {
+			contendStrips(t, b, row, misses)
+			_, err := b.markFilesPendingCleanup(context.Background(), shopChat, []string{"f21"})
+			require.NoError(t, err)
+		},
+	}
+	for shape, s := range shapes {
+		for write, do := range writes {
+			for _, misses := range []int32{0, 1} {
+				t.Run(fmt.Sprintf("%s, %s, %d misses", shape, write, misses), func(t *testing.T) {
+					b, _ := businessVideoBot(t)
+					_ = captureInfo(t)
+					logged := captureErrors(t)
+					row := b.createMessage(shopChat, customer.ID, customer.Username, "user", "ALBUM", true)
+					row.TelegramMessageID, row.ImageFileIDs, row.TelegramMessageIDs = 20, []string{"f20", "f21", "f22"}, []int{20, 21, 22}
+					s.set(&row)
+					require.NoError(t, b.storeMessage(&row))
+					b.getOrCreateChatMemory(shopChat)
+					_, ok := b.joinConversation(row)
+					require.True(t, ok)
+
+					do(t, b, row.ID, misses)
+
+					assert.Equal(t, []string{fmt.Sprintf("[test_bot] message row %d: %s", row.ID, s.line)},
+						strings.Split(strings.TrimSpace(logged.String()), "\n"), "one line, by the row's id alone")
+					got := albumRow(t, b, row.ID)
+					assert.NotContains(t, got.ImageFileIDs, "f21", "the row is written")
+					assert.Nil(t, got.MediaNotes, "without what the writer's bug left")
+					assert.Nil(t, got.ImageLabels)
+				})
+			}
+		}
+	}
 }

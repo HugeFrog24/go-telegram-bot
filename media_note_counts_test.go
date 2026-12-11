@@ -404,9 +404,11 @@ func TestDeletion_ATurnRestartsOnlyForANoteItRead(t *testing.T) { //NOSONAR go:S
 }
 
 // N1: a cut that drops a note that did not count before it (a writer's
-// bug) logs it as a strip logs misaligned labels: by the row's id alone,
-// none of the note's text. A cut that drops a note that counted (its item
-// deleted) logs nothing; nor does rendering a row whose note does not count.
+// bug) reports it, as a strip reports misaligned labels, for the trim that
+// writes the cut to log by the row's id alone (logStray; HC2-36): the cut
+// itself logs nothing. A cut that drops a note that counted (its item
+// deleted) reports nothing; nor does rendering a row whose note does not
+// count log anything.
 func TestNoteThatDoesNotCount_ItsDropIsLoggedByTheRowAlone(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	logged := captureErrors(t)
 	row := Message{Model: gorm.Model{ID: 77}, IsUser: true, Text: "T", TelegramMessageID: 20, ImageFileIDs: []string{"f20", "f21"},
@@ -415,21 +417,21 @@ func TestNoteThatDoesNotCount_ItsDropIsLoggedByTheRowAlone(t *testing.T) { //NOS
 	_ = contentBlocksForMessage(row)
 	require.Empty(t, logged.String(), "never at render time")
 
-	cut, _, whole := cutRow(row, map[int]bool{21: true})
+	cut, _, whole, stray := cutRowStray(row, map[int]bool{21: true})
 
 	require.False(t, whole)
 	assert.Equal(t, []MediaNote{{TelegramMessageID: 20, Note: "SECRET-20"}}, cut.MediaNotes)
-	assert.Contains(t, logged.String(), "message row 77")
-	assert.NotContains(t, logged.String(), "SECRET")
+	assert.Equal(t, strayMedia{notes: true}, stray, "reported")
+	assert.Empty(t, logged.String(), "not logged by the cut")
 
-	logged.Reset()
 	counted := row
 	counted.MediaNotes = []MediaNote{{TelegramMessageID: 20, Note: "SECRET-20"}}
-	cut, _, whole = cutRow(counted, map[int]bool{20: true})
+	cut, _, whole, stray = cutRowStray(counted, map[int]bool{20: true})
 
 	require.False(t, whole)
 	assert.Nil(t, cut.MediaNotes, "the deleted item's note goes")
-	assert.Empty(t, logged.String(), "a note that counted: no writer's bug")
+	assert.Equal(t, strayMedia{}, stray, "a note that counted: no writer's bug")
+	assert.Empty(t, logged.String())
 }
 
 // stripsOf are the two database strips of a row's uploads: the dead
@@ -583,7 +585,8 @@ func TestStrip_KeepsTheNoteOnTheRowsOwnMessage(t *testing.T) { //NOSONAR go:S100
 
 // N1 (a writer's bug, blind P1's shape): a strip of the album's photo 21
 // drops the note on item 22, which the row does not list, from the
-// database, on both strips, and from memory, logged by the row's id alone.
+// database, on both strips, and from memory; each strip of the row logs it
+// by the row's id alone, memory's strip does not (HC2-36).
 func TestNoteThatDoesNotCount_AStripDropsIt(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	for name, strip := range stripsOf {
 		t.Run(name, func(t *testing.T) {
@@ -613,8 +616,7 @@ func TestNoteThatDoesNotCount_AStripDropsIt(t *testing.T) { //NOSONAR go:S100 --
 		require.True(t, ok)
 		assert.Equal(t, []string{"f20"}, held.ImageFileIDs)
 		assert.Nil(t, held.MediaNotes)
-		assert.Contains(t, logged.String(), fmt.Sprintf("message row %d: a media note", row.ID))
-		assert.NotContains(t, logged.String(), "N-22")
+		assert.Empty(t, logged.String(), "memory's strip logs nothing: the row's strip does (HC2-36)")
 	})
 }
 
@@ -671,7 +673,7 @@ func TestNoteThatDoesNotCount_NeverComesToCount(t *testing.T) { //NOSONAR go:S10
 		require.True(t, ok)
 		assert.Nil(t, held.MediaNotes)
 		assert.NotContains(t, requestNow(t, b), "N-30")
-		assert.Contains(t, logged.String(), fmt.Sprintf("message row %d: a media note", row.ID))
+		assert.Empty(t, logged.String(), "memory's strip logs nothing: the row's strip does (HC2-36)")
 	})
 	t.Run("the cut", func(t *testing.T) {
 		b, _ := businessVideoBot(t)
@@ -756,7 +758,9 @@ func TestStrip_OfNothingLeavesANoteThatDoesNotCount(t *testing.T) { //NOSONAR go
 	assert.Equal(t, row.MediaNotes, held.MediaNotes, "nothing stripped: the note stays as it is")
 	assert.Empty(t, logged.String(), "and nothing is logged")
 	m := row
-	assert.False(t, withoutImages(&m, func(string, int) bool { return false }))
+	stripped, stray := withoutImages(&m, func(string, int) bool { return false })
+	assert.False(t, stripped)
+	assert.Equal(t, strayMedia{}, stray, "nor reported")
 	assert.Equal(t, row.MediaNotes, m.MediaNotes)
 }
 
@@ -813,7 +817,9 @@ func TestNoteThatDoesNotCount_ARowLeftNamingNoMessageKeepsNone(t *testing.T) { /
 		_ = captureErrors(t)
 		m := zero
 		m.MediaNotes = slices.Clone(zero.MediaNotes)
-		require.True(t, withoutImages(&m, func(fid string, _ int) bool { return fid == "f20" }))
+		stripped, stray := withoutImages(&m, func(fid string, _ int) bool { return fid == "f20" })
+		require.True(t, stripped)
+		assert.Equal(t, strayMedia{notes: true}, stray, "the note of item 0 dropped, a writer's bug, reported")
 		assert.Equal(t, []MediaNote{{TelegramMessageID: 21, Note: "N-21"}}, m.MediaNotes)
 	})
 }

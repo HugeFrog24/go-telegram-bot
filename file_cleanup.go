@@ -201,7 +201,8 @@ func (b *Bot) stripUploads(row uint, gone map[string]bool) (left int, err error)
 	if len(now) == 0 {
 		return 0, nil
 	}
-	left, _, err = stripRow(b.db.Unscoped, now[0], func(fid string) bool { return gone[fid] }, func() time.Time { return wallUTC(b.clock.Now()) })
+	left, _, stray, err := stripRow(b.db.Unscoped, now[0], func(fid string) bool { return gone[fid] }, func() time.Time { return wallUTC(b.clock.Now()) })
+	b.logStray(row, stray)
 	return left, err
 }
 
@@ -220,24 +221,26 @@ func (b *Bot) stripUploads(row uint, gone map[string]bool) (left int, err error)
 // unscoped, any row; in the default scope, a live row only, so a row a
 // /clear deleted meanwhile is neither read again nor written. cleaned is
 // when the row's last upload went, if it does. It returns how many uploads
-// the row holds then (0 once it is gone), and whether it wrote. A strip of
+// the row holds then (0 once it is gone), whether it wrote, and what of a
+// writer's bug the write dropped (stray), for the caller to log once. A strip of
 // an album video item's sheet takes the item, and so its video, with it
 // (withoutImages; m-1, accepted: video Task 6's decision 2).
-func stripRow(db func() *gorm.DB, row Message, drop func(fileID string) bool, cleaned func() time.Time) (left int, stripped bool, err error) {
+func stripRow(db func() *gorm.DB, row Message, drop func(fileID string) bool, cleaned func() time.Time) (left int, stripped bool, stray strayMedia, err error) {
 	for try := range trimAttempts {
 		if try > 0 {
 			var now []Message
 			if err := db().Where("id = ?", row.ID).Limit(1).Find(&now).Error; err != nil {
-				return 0, false, err
+				return 0, false, strayMedia{}, err
 			}
 			if len(now) == 0 {
-				return 0, false, nil
+				return 0, false, strayMedia{}, nil
 			}
 			row = now[0]
 		}
 		cut := row
-		if !withoutImages(&cut, func(fid string, _ int) bool { return drop(fid) }) {
-			return len(row.ImageFileIDs), false, nil
+		stripped, stray = withoutImages(&cut, func(fid string, _ int) bool { return drop(fid) })
+		if !stripped {
+			return len(row.ImageFileIDs), false, strayMedia{}, nil
 		}
 		columns := []string{"ImageFileIDs", "TelegramMessageIDs", "ImageLabels", "MediaNotes"}
 		if len(cut.ImageFileIDs) == 0 {
@@ -254,11 +257,11 @@ func stripRow(db func() *gorm.DB, row Message, drop func(fileID string) bool, cl
 			Updates(&Message{ImageFileIDs: cut.ImageFileIDs, TelegramMessageIDs: cut.TelegramMessageIDs, ImageLabels: cut.ImageLabels,
 				MediaNotes: cut.MediaNotes, FilesCleanedAt: cut.FilesCleanedAt})
 		if result.Error != nil {
-			return 0, false, result.Error
+			return 0, false, strayMedia{}, result.Error
 		}
 		if result.RowsAffected > 0 {
-			return len(cut.ImageFileIDs), true, nil
+			return len(cut.ImageFileIDs), true, stray, nil
 		}
 	}
-	return 0, false, errAlbumRowContended
+	return 0, false, strayMedia{}, errAlbumRowContended
 }

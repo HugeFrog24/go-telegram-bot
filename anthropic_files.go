@@ -753,7 +753,8 @@ func (b *Bot) markFilesPendingCleanup(ctx context.Context, k convKey, deadFileID
 	updated := 0
 	var errs []error
 	for _, row := range rows {
-		_, stripped, err := stripRow(live, row, func(fid string) bool { _, dead := deadSet[fid]; return dead }, func() time.Time { return now })
+		_, stripped, stray, err := stripRow(live, row, func(fid string) bool { _, dead := deadSet[fid]; return dead }, func() time.Time { return now })
+		b.logStray(row.ID, stray)
 		if err != nil {
 			ErrorLogger.Printf("[%s] stripping dead uploads from message row %d: %v", b.config.ID, row.ID, err)
 			errs = append(errs, fmt.Errorf("update row %d: %w", row.ID, err))

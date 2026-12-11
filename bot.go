@@ -1502,7 +1502,7 @@ func (b *Bot) stripDeadFileIDFromMemory(k convKey, deadFileID string) {
 		if len(cm.Messages[i].ImageFileIDs) == 0 {
 			continue
 		}
-		withoutImages(&cm.Messages[i], func(fid string, _ int) bool { return fid == deadFileID })
+		withoutImages(&cm.Messages[i], func(fid string, _ int) bool { return fid == deadFileID }) // the row's strip logs what it drops (stray)
 	}
 }
 
@@ -1517,16 +1517,17 @@ func (b *Bot) stripDeadFileIDFromMemory(k convKey, deadFileID string) {
 // and one that empties the list keeps the note on the row's own message
 // when the list named it, as the row then stands for that message (J1 for
 // notes; a note never comes to count, keepNotes). Labels that do not match
-// the images (a writer's bug) all go, logged by the row's id alone, and the
-// images are stripped as ever; a note that did not count before goes too,
-// logged the same way (keepNotes). None left is none (nil). A strip that
-// strips nothing changes nothing. A strip of an album video item's sheet
-// (a dead or expiring upload, never a deletion) takes the item out of the
-// list with it, so the row no longer stands for that item, and its video
-// goes with it: a lookup refuses it, and the hourly sweep removes it (m-1,
-// accepted: video Task 6's decision 2); a strip that empties a single
-// video's list leaves the row its own message, so its video stays.
-func withoutImages(m *Message, drop func(fileID string, messageID int) bool) bool {
+// the images (a writer's bug) all go, and the images are stripped as ever;
+// a note that did not count before goes too (keepNotes). Either is
+// reported (stray), for the caller that writes the row to log, once
+// (logStray). None left is none (nil). A strip that strips nothing changes
+// nothing. A strip of an album video item's sheet (a dead or expiring
+// upload, never a deletion) takes the item out of the list with it, so the
+// row no longer stands for that item, and its video goes with it: a lookup
+// refuses it, and the hourly sweep removes it (m-1, accepted: video Task
+// 6's decision 2); a strip that empties a single video's list leaves the
+// row its own message, so its video stays.
+func withoutImages(m *Message, drop func(fileID string, messageID int) bool) (stripped bool, stray strayMedia) {
 	aligned := len(m.TelegramMessageIDs) == len(m.ImageFileIDs)
 	labelled := len(m.ImageLabels) == len(m.ImageFileIDs)
 	files := make([]string, 0, len(m.ImageFileIDs))
@@ -1549,19 +1550,37 @@ func withoutImages(m *Message, drop func(fileID string, messageID int) bool) boo
 		}
 	}
 	if len(files) == len(m.ImageFileIDs) {
-		return false
+		return false, strayMedia{}
 	}
-	if m.ImageLabels != nil && !labelled {
-		ErrorLogger.Printf("message row %d: its image labels do not match its images, a writer's bug: they are dropped", m.ID)
-	}
+	stray.labels = m.ImageLabels != nil && !labelled
 	before := *m
 	m.ImageFileIDs = files
 	if aligned {
 		m.TelegramMessageIDs = ids
 	}
 	m.ImageLabels = labels
-	keepNotes(m, before, nil)
-	return true
+	stray.notes = keepNotes(m, before, nil)
+	return true, stray
+}
+
+// strayMedia is what a strip or a cut of a row dropped that a writer's bug
+// had left on it (withoutImages, keepNotes): labels that did not match its
+// images, a note on no item the row stood for.
+type strayMedia struct {
+	labels, notes bool
+}
+
+// logStray logs what a write of row id dropped that a writer's bug had left
+// on it, by the row's id alone: once per row and write, by the caller that
+// wrote it, never by a copy's cut in memory, a load's view or a
+// compare-and-set's try that missed (scoped Task 4 r1 #4, r2 #3).
+func (b *Bot) logStray(id uint, stray strayMedia) {
+	if stray.labels {
+		ErrorLogger.Printf("[%s] message row %d: its image labels do not match its images, a writer's bug: they are dropped", b.config.ID, id)
+	}
+	if stray.notes {
+		ErrorLogger.Printf("[%s] message row %d: a media note names no item the row stands for, a writer's bug: it is dropped", b.config.ID, id)
+	}
 }
 
 // joinText is joinConversation for a text message that goes on to a batch or
