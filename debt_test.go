@@ -489,25 +489,37 @@ func TestDebt_AHardPartWhoseBlankingOrPurgeFailsStaysOwed(t *testing.T) { //NOSO
 // uploads, their messages with them: no deleted message is on the row any
 // more, so the trim is paid with no write, and the row stays live with its
 // caption. A deletion of the captioned item, 10, still cuts the caption
-// (goneOf counts the row's own message): the row, left nothing, goes.
+// (goneOf counts the row's own message): the row, left nothing, goes. A
+// trim of items 11 and 12 owed, then a strip of 11's upload alone: 12 is
+// still on the row, so the payment trims it, its upload with it (scoped E1
+// L1: settling once any owed message is off the row would keep it).
 func TestDebt_AnOwedTrimOfARowAStripEmptiedPaysWithNoWrite(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	for item, kept := range map[int]bool{11: true, 10: false} {
-		t.Run(fmt.Sprintf("item %d", item), func(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		gone  []int           // the messages deleted, their trim owed
+		strip map[string]bool // the uploads the strip then takes
+		left  int             // the uploads it leaves
+	}{
+		{"item 11", []int{11}, map[string]bool{"f10": true, "f11": true, "f12": true}, 0},
+		{"item 10", []int{10}, map[string]bool{"f10": true, "f11": true, "f12": true}, 0},
+		{"items 11 and 12, a strip of 11 alone", []int{11, 12}, map[string]bool{"f11": true}, 2},
+	} {
+		t.Run(c.name, func(t *testing.T) {
 			b, album := albumOwedIn(t)
 			arm := failTrims(t, b.db)
-			b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, item))
+			b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, c.gone...))
 			waitAllIdle(t, b)
 			require.True(t, owes(b, shopChat), "the trim is owed")
 			arm.Store(false)
-			left, err := b.stripUploads(album.ID, map[string]bool{"f10": true, "f11": true, "f12": true})
+			left, err := b.stripUploads(album.ID, c.strip)
 			require.NoError(t, err)
-			require.Zero(t, left)
+			require.Equal(t, c.left, left)
 
 			b.payDebts()
 
 			assert.False(t, owes(b, shopChat), "the trim is paid")
 			row := albumRow(t, b, album.ID)
-			if !kept {
+			if slices.Contains(c.gone, 10) {
 				assert.True(t, row.ID == 0 || row.DeletedAt.Valid, "the caption goes with the deleted item, and the row with it")
 				return
 			}
@@ -515,6 +527,10 @@ func TestDebt_AnOwedTrimOfARowAStripEmptiedPaysWithNoWrite(t *testing.T) { //NOS
 			assert.False(t, row.DeletedAt.Valid, "the row stays live")
 			assert.Equal(t, "ALBUM", row.Text, "its caption with it")
 			assert.Equal(t, 10, row.TelegramMessageID)
+			if c.left > 0 {
+				assert.Equal(t, []int{10}, row.TelegramMessageIDs, "12, deleted, is trimmed")
+				assert.Equal(t, []string{"f10"}, row.ImageFileIDs, "its upload with it")
+			}
 		})
 	}
 }

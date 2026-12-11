@@ -179,7 +179,9 @@ func TestDebtPay_TheInMemorySweepsRunBeforeThePayments(t *testing.T) { //NOSONAR
 }
 
 // M2S-d: a payment takes off only the record it paid: a trim owed again
-// during its payment, merged with another message, stays owed.
+// during its payment, merged with another message, stays owed, and the tick
+// counts no write paid, as its record is still owed (settleUnit; scoped E1
+// L4).
 func TestDebtPay_AWriteOwedAgainDuringItsPaymentStaysOwed(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, album := albumOwedIn(t)
 	b.owe(shopChat, owedTrim, []uint{album.ID}, owedWrite{gone: map[int]bool{11: true}})
@@ -191,9 +193,10 @@ func TestDebtPay_AWriteOwedAgainDuringItsPaymentStaysOwed(t *testing.T) { //NOSO
 		}
 	}))
 	t.Cleanup(func() { _ = b.db.Callback().Update().Remove(name) })
-	b.payDebts()
+	paid := b.payDebts()
 	w := owedRecord(t, b, shopChat, album.ID, owedTrim)
 	assert.True(t, w.gone[12], "the message owed again is still owed")
+	assert.Zero(t, paid, "the tick counts no write paid")
 }
 
 // P6 (H-B2 r4, scoped SR3-2): a settle's statements take the tick's

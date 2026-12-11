@@ -308,48 +308,71 @@ func TestEditGuard_ASingleMessagesEditIsAppliedAsEver(t *testing.T) { //NOSONAR 
 }
 
 // Scoped Task 3 r5 #1, the single message's half (HC2-33: the carry is
-// closed as moot): the deletion of message 30 lands just after the edit's
-// write, and the edit's re-read then fails. The deletion takes the row
-// whole, by its id, whatever its text, and memory's copy with it: neither
-// the database nor memory holds the edited text, whether memory held the
-// message or not, and nothing owed brings it back.
+// closed as moot): the deletion of message 30 lands at the edit's write,
+// just before it (atEditWrite, as the album's half lands it), or just after
+// it, and the next read of messages, the edit's re-read if it wrote, then
+// fails. The deletion takes the row whole, by its id, whatever its text,
+// and memory's copy with it: the write finds no row, or its text goes with
+// the row, so no re-read is needed to take the edit out again. Neither the
+// database nor memory nor a reload holds the edited text or the text it
+// replaced, whether memory held the message or not, and nothing owed brings
+// it back. A deletion that only blanked the text would leave the row for
+// the write at it, and the failed re-read would keep the edit (scoped E1
+// M1).
 func TestEditGuard_ASingleMessagesReReadThatFailsAfterItsDeletion(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	for _, held := range []bool{true, false} {
-		t.Run(fmt.Sprintf("memory holds it %v", held), func(t *testing.T) {
-			b, _ := historyTestBot(t, nil)
-			_ = captureInfo(t)
-			logged := captureErrors(t)
-			m := storeTgIn(t, b, shopChat, 30, "SINGLE")
-			if !held {
-				forgetCopy(b, shopChat, m.ID)
-			}
-			failRead := failNextRead(t, b)
-			var fired atomic.Bool
-			require.NoError(t, b.db.Callback().Update().After("gorm:commit_or_rollback_transaction").Register("test:after_edit_write", func(db *gorm.DB) {
-				if set, ok := db.Statement.Dest.(map[string]any); ok && db.Statement.Table == "messages" && set["text"] == "EDITED single" &&
-					fired.CompareAndSwap(false, true) {
-					b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 30))
-					failRead.Store(true) // the next read of messages: the edit's re-read
+	for _, after := range []bool{false, true} {
+		for _, held := range []bool{true, false} {
+			t.Run(fmt.Sprintf("deleted after the write %v, memory holds it %v", after, held), func(t *testing.T) {
+				b, _ := historyTestBot(t, nil)
+				_ = captureInfo(t)
+				logged := captureErrors(t)
+				m := storeTgIn(t, b, shopChat, 30, "SINGLE")
+				if !held {
+					forgetCopy(b, shopChat, m.ID)
 				}
-			}))
-			t.Cleanup(func() { _ = b.db.Callback().Update().Remove("test:after_edit_write") })
+				failRead := failNextRead(t, b)
+				deleteIt := func() {
+					b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 30))
+					failRead.Store(true) // the next read of messages: the edit's re-read, if it wrote
+				}
+				var landed func() bool
+				if after {
+					var fired atomic.Bool
+					require.NoError(t, b.db.Callback().Update().After("gorm:commit_or_rollback_transaction").Register("test:after_edit_write", func(db *gorm.DB) {
+						if set, ok := db.Statement.Dest.(map[string]any); ok && db.Statement.Table == "messages" && set["text"] == "EDITED single" &&
+							fired.CompareAndSwap(false, true) {
+							deleteIt()
+						}
+					}))
+					t.Cleanup(func() { _ = b.db.Callback().Update().Remove("test:after_edit_write") })
+					landed = fired.Load
+				} else {
+					writes := atEditWrite(t, b, "EDITED single", deleteIt)
+					landed = func() bool { return writes.Load() == 1 }
+				}
 
-			b.handleUpdate(context.Background(), nil, textEdited(customer, 30, "EDITED single"))
-			failRead.Store(false)
-			waitAllIdle(t, b)
-			b.payDebts()
+				b.handleUpdate(context.Background(), nil, textEdited(customer, 30, "EDITED single"))
+				failRead.Store(false)
+				waitAllIdle(t, b)
+				b.payDebts()
 
-			require.True(t, fired.Load(), "the edit was written, and the deletion landed just after")
-			require.Contains(t, logged.String(), "reading the row of edited message 30", "the edit's re-read failed")
-			assert.False(t, storedAnywhere(t, b, "EDITED single"), "the database holds no edited text")
-			assert.False(t, storedAnywhere(t, b, "SINGLE"), "nor the text it replaced")
-			assert.NotContains(t, strings.Join(memoryOf(b, shopChat), "\n"), "SINGLE", "nor does memory")
-			b.chatMemoriesMu.Lock()
-			delete(b.chatMemories, shopChat) // as an unload would
-			b.chatMemoriesMu.Unlock()
-			b.getOrCreateChatMemory(shopChat)
-			assert.NotContains(t, strings.Join(memoryOf(b, shopChat), "\n"), "SINGLE", "nor a reload")
-		})
+				require.True(t, landed(), "the deletion landed at the edit's write, or just after it")
+				if after {
+					require.Contains(t, logged.String(), "reading the row of edited message 30", "the edit's re-read failed")
+				}
+				for _, text := range []string{"EDITED single", "SINGLE"} {
+					assert.False(t, storedAnywhere(t, b, text), "the database holds no %q", text)
+					assert.NotContains(t, strings.Join(memoryOf(b, shopChat), "\n"), text, "nor does memory")
+				}
+				b.chatMemoriesMu.Lock()
+				delete(b.chatMemories, shopChat) // as an unload would
+				b.chatMemoriesMu.Unlock()
+				b.getOrCreateChatMemory(shopChat)
+				for _, text := range []string{"EDITED single", "SINGLE"} {
+					assert.NotContains(t, strings.Join(memoryOf(b, shopChat), "\n"), text, "nor a reload")
+				}
+			})
+		}
 	}
 }
 
