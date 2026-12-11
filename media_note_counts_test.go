@@ -293,11 +293,14 @@ func TestNoteThatDoesNotCount_TheNextCutDropsIt(t *testing.T) { //NOSONAR go:S10
 // the deletion lookups go by a row's own message and its list
 // (rowsOfMessages, buriedOf), never inside its notes, so a deletion of the
 // note's item 22 alone, handled after the row is stored or before it, does
-// not find the row. The note stays on it, in the database and in memory,
-// until a cut or a strip of the row or the row's own deletion; meanwhile it
-// is never shown and keeps nothing. This is what a writer's bug leaves, not
-// a path of today: no writer stores a note of an item its row does not
-// stand for.
+// not find the row. The note stays on it in the database until a cut or a
+// strip of the row or the row's own deletion. Memory's copy loses it at the
+// deletion handled after the row is stored: a deletion that finds no row
+// still cuts memory by its Telegram ids (HC2-37), and that cut, as a
+// deletion's cut of memory does on every copy memory holds, drops a note
+// that does not count (keepNotes). Meanwhile it is never shown and keeps
+// nothing. This is what a writer's bug leaves, not a path of today: no
+// writer stores a note of an item its row does not stand for.
 func TestNoteThatDoesNotCount_ADeletionOfItsItemAloneDoesNotReachIt(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	t.Run("after the row is stored", func(t *testing.T) {
 		b, _ := businessVideoBot(t)
@@ -314,7 +317,7 @@ func TestNoteThatDoesNotCount_ADeletionOfItsItemAloneDoesNotReachIt(t *testing.T
 		assert.Equal(t, row.MediaNotes, got.MediaNotes, "the residue: no deletion lookup finds the row by its note")
 		held, ok := heldCopy(b, row.ID)
 		require.True(t, ok)
-		assert.Equal(t, row.MediaNotes, held.MediaNotes, "nor its copy in memory")
+		assert.Nil(t, held.MediaNotes, "memory's copy loses it: the deletion cuts memory by its ids (HC2-37), dropping a note that does not count")
 		assert.NotContains(t, requestNow(t, b), "N-22-STRAY", "never shown")
 	})
 	t.Run("before it (a tombstone)", func(t *testing.T) {
