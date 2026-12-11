@@ -213,19 +213,24 @@ var errVideoBusy = errors.New("no job slot came free in time")
 // documents it and changes nothing): a person's one place counts across
 // the process's bots, and the slots are served first come, first served,
 // whichever bot asked (videoJobsFor: 1 on a host of up to 3 CPUs, 2 from
-// 4). So about 5 accounts, each sending its next video made to decode
-// slowly as its last one ends, keep a 1-slot host's line full, and about 10
-// a 2-slot host's: such a job holds its slot through its download (a few
-// seconds as a rule) and about 80 s more (probeTimeout, keyframeTimeout
-// and sheetTimeout: 10 s, 10 s and 60 s), so 4 of them waiting for 1 slot,
-// or 8 for 2, stand 320 s deep, past videoSlotWait (5 minutes), and nearly
-// every other person's video, in every bot of the process, waits its 5
-// minutes and is busy. Each account then sends one about every 400 s (its
-// 320 s in line and its 80 s job), about 9 an hour, within a sender's
-// limits, and about 216 a day, past the template's 200 or so (the README's
-// figures), so round the clock each needs two bots' daily budgets, or the
-// 5 a sixth account. The plain case needs no one to mean it: a busy public
-// bot makes a quiet bot's videos in the same process wait.
+// 4). A job of a video made to decode slowly holds its slot through its
+// download (a few seconds as a rule) and about 80 s more (probeTimeout,
+// keyframeTimeout and sheetTimeout: 10 s, 10 s and 60 s). By a simulation
+// of the line (scoped D2's, re-run in D2's round 2: first come, first
+// served, each waiter busy past videoSlotWait, 5 minutes; each account
+// sending its next such video as its last one ends or goes busy; a job of
+// its download and 80 s), about 5 accounts on a 1-slot host, or about 10
+// on a 2-slot one, keep the line about 5 minutes deep, their own videos
+// going busy at times too: nearly every other person's video, in every bot
+// of the process, waits most of its 5 minutes, and about half of them
+// (about two in five on 2 slots) are busy; about 8 accounts make about
+// three in four busy (about 16 on 2 slots, about two in three). Each
+// account sends about 11 an hour, within a sender's limits, and about 260
+// a day, its busy ones counted, past the template's 200 or so (the
+// README's figures), so round the clock each needs two bots' daily
+// budgets, or the 5 two more accounts. The plain case needs no one to mean
+// it: a busy public bot makes a quiet bot's videos in the same process
+// wait.
 //
 // A person's place is a try-take and adds no wait. The sender chats' wait
 // is on the line's own queue (videoLine.waiting): the line's lock is a
