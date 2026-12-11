@@ -54,7 +54,10 @@ import (
 // a photo's would, if it fails too. An album's sheets wait out
 // sheetUploadWait once at most: once one of its sheets' waits ran out, its
 // later video items' sheets only try for a token, with no wait
-// (prepareAlbumVideo; batch D2's ruling 4).
+// (prepareAlbumVideo; batch D2's ruling 4). Each such item still takes its
+// job slot and is downloaded and rendered first, and while other sheets of
+// the bot wait, a token given back goes to them first (a full channel hands
+// the freed place to a waiting send), so its try seldom finds one free then.
 const maxSheetUploads = 4
 
 // sheetUploadPool is the bot's sheet upload tokens (maxSheetUploads), made

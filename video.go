@@ -1185,14 +1185,15 @@ type videoJob struct {
 	// conversation is whether the conversation's job is the job's own to
 	// hand on at its end (takeVideoJob), not its album's.
 	conversation bool
-	// noUploadWait and uploadWaitRanOut are an album video item's (batch
-	// D2's ruling 4), read and written by its album's goroutine alone, the
-	// one that runs the job: noUploadWait, set before its watch
-	// (prepareAlbumVideo), has its sheet only try for an upload token, with
-	// no wait (uploadLimited), as an earlier item's sheet's wait ran out;
-	// uploadWaitRanOut, set by its sheet's upload (sheetOf), is whether its
-	// sheet got no token in time (errSheetUploadWait), not a failed upload
-	// nor its update's end.
+	// noUploadWait and uploadWaitRanOut are batch D2's ruling 4's, each
+	// touched only by the goroutine that runs the job. noUploadWait is set
+	// only for an album's video item, by its album's goroutine before the
+	// item's watch (prepareAlbumVideo), and has its sheet only try for an
+	// upload token, with no wait (uploadLimited), as an earlier item's
+	// sheet's wait ran out. uploadWaitRanOut is written on every job by its
+	// sheet's upload (sheetOf), and read only for an album's item, by its
+	// album's goroutine: whether its sheet got no token in time
+	// (errSheetUploadWait), not a failed upload nor its update's end.
 	noUploadWait, uploadWaitRanOut bool
 	// mu guards the rest: a leaf, held for the directory's making, the
 	// download's write and the directory's removal, never across a wait.
@@ -2398,8 +2399,12 @@ type albumVideoItems struct {
 // out (errSheetUploadWait): from then on every later video item of the
 // album still takes its slot and is rendered, but its sheet only tries for
 // a token, with no wait (av.uploadWaitRanOut, the job's noUploadWait; batch
-// D2's ruling 4), and is "could not be processed" when none is free. So an
-// album's sheets wait out sheetUploadWait once at most, not once for each
+// D2's ruling 4), and is "could not be processed" when none is free. While
+// other sheets of the bot wait, a token given back goes to them first (a
+// full channel hands the freed place to a waiting send), so such a try
+// seldom finds one free then, and the item's slot, download and render go
+// to a sheet that is not sent (blind D2's F3: the shape ruling 4 chose). So
+// an album's sheets wait out sheetUploadWait once at most, not once for each
 // item. Only a wait that runs out counts, not a failed upload nor its
 // update's end; and a wait that ends with a token is not counted, so while
 // the bot's uploads are slow but still end, each item's sheet may still
@@ -2543,17 +2548,22 @@ const previewMaxScans = 3
 const previewQuality = 85
 
 // notWatchedPicture uploads the picture of album item item, a video the
-// bot did not watch (decision 1), as a photo's is uploaded
-// (uploadPhotoFromItem): through the photo path's checks (mediaItemLive
-// before its download and before its upload, then ctx) and its upload
-// (uploadItemImage), never within the limit on the bot's sheet uploads
-// (uploadLimited; batch D2's ruling 3, which took these pictures out of
-// it): Telegram's preview frame of it (its thumbnail), re-encoded
+// bot did not watch (decision 1), through the photo path's two live checks
+// (mediaItemLive before its download, beforeFetch, and before its upload,
+// beforeUpload) and its upload (uploadItemImage), asked its update's end
+// (ctx) before that upload, and never within the limit on the bot's sheet
+// uploads (uploadLimited; batch D2's ruling 3, which took these pictures
+// out of it): Telegram's preview frame of it (its thumbnail), re-encoded
 // (previewFrame), or, with none, or one whose download fails or that is no
 // baseline JPEG of at most previewEdge px a side, the bot's own
 // placeholder, which says nothing: the label says what it is.
 // errItemDeleted or errPhotoCleared when the item, or its album, is no
-// longer wanted. A preview frame is at most previewDownloadBytes (200 kB)
+// longer wanted. Its ctx is its update's (prepareAlbumVideo's), not the
+// album's downloads' context a photo's upload asks (uploadPhotoFromItem),
+// which the album's failure ends: so a picture whose item had begun when
+// its album failed is still uploaded, and deleted again with the album's
+// other uploads (uploadPhotoItems; blind D2's F5, left to batch I). A
+// preview frame is at most previewDownloadBytes (200 kB)
 // and the placeholder under 1 kB (553 bytes), and an album's video items
 // are prepared one at a time, so outside the limit the uploads in flight
 // grow by at most one for each album being prepared. So an item whose
