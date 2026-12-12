@@ -79,8 +79,10 @@ type owedKey struct {
 //
 // An unread deletion's placed is the messages of gone that a row stood for
 // when a write took them off it, or took the row away, after the deletion
-// was owed (placeOwed):
-// its payment counts them as placed though no row stands for them by then
+// was owed (placeOwed), and, for a buried deletion's record (oweBuried),
+// every message of gone as it is filed: a row stood for each as its
+// deletion was owed, the row as read or stored whose read again failed.
+// Its payment counts them as placed though no row stands for them by then
 // (payUnread). They count as placed before the write, whether or not it
 // goes through: that is safe, as a row stood for them after the deletion
 // was owed either way. A write that fails leaves the row standing for them
@@ -527,6 +529,13 @@ func standingIn(rows []Message, gone map[int]bool) []int {
 // deleted, a reply that may have gone out as one goes whole. A settle owed
 // live of a reply it covers is put aside (asideCoveredSettles).
 func (b *Bot) oweUnread(k convKey, gone map[int]bool, notOwn []int, maybeBefore int) {
+	b.fileUnread(k, gone, notOwn, maybeBefore, false)
+}
+
+// fileUnread is oweUnread, each of its records filed with every message of
+// its gone placed (owedWrite.placed) when stood is set: a row stood for
+// them as the deletion was owed (oweBuried).
+func (b *Bot) fileUnread(k convKey, gone map[int]bool, notOwn []int, maybeBefore int, stood bool) {
 	filedBefore := uint(b.storedThrough.Load()) + 1
 	ids := slices.Sorted(maps.Keys(gone))
 	others := make(map[int]bool, len(notOwn))
@@ -545,7 +554,11 @@ func (b *Bot) oweUnread(k convKey, gone map[int]bool, notOwn []int, maybeBefore 
 				own[id] = true
 			}
 		}
-		b.owe(k, owedUnread, []uint{0}, owedWrite{gone: set, own: own, maybeBefore: maybeBefore, filedBefore: filedBefore}) // one record, under a key of its own (owe)
+		w := owedWrite{gone: set, own: own, maybeBefore: maybeBefore, filedBefore: filedBefore}
+		if stood {
+			w.placed = maps.Clone(set) // a map of its own: placeOwed writes into it under chatMemoriesMu, gone is read without
+		}
+		b.owe(k, owedUnread, []uint{0}, w) // one record, under a key of its own (owe)
 	}
 	if maybeBefore > 0 && len(ids) == 0 {
 		b.owe(k, owedUnread, []uint{0}, owedWrite{maybeBefore: maybeBefore, filedBefore: filedBefore}) // one record, under a key of its own (owe)
@@ -570,9 +583,15 @@ func (b *Bot) oweUnread(k convKey, gone map[int]bool, notOwn []int, maybeBefore 
 // k's messages, that were handled by then (their tombstones) and whose
 // application to a row a failed read leaves undone: hiding no reply
 // (maybeBefore 0: each deletion's handler took its own possibly delivered
-// step), the bot's own of them as notOwn finds them now.
+// step), the bot's own of them as notOwn finds them now. Each record is
+// filed with every message of gone placed (fileUnread, owedWrite.placed):
+// the row as read or stored, whose read again failed, stood for each of
+// them (buriedOf), so its payment takes no possibly delivered reply, none
+// its handler kept and none filed after the deletion (the blind F1a round
+// 2 review's N1), and makes no possibly delivered read. It still reads the
+// rows of gone, and applies the deletions to those that stand for them.
 func (b *Bot) oweBuried(k convKey, gone map[int]bool) {
-	b.oweUnread(k, gone, b.notOwn(k, slices.Sorted(maps.Keys(gone))), 0)
+	b.fileUnread(k, gone, b.notOwn(k, slices.Sorted(maps.Keys(gone))), 0, true)
 }
 
 // payUnread reads again the rows of the deletion w owed (owedUnread), and

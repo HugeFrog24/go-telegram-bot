@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Q1 (H-B2 r5, scoped SR4-1, blind r4 #1 and #3): a Business deletion whose
@@ -719,4 +721,142 @@ func TestDeletionDebt_TheBotsOwnOrRefusedMessageTakesNoReply(t *testing.T) { //N
 			assertReplyKept(t, b, "REPLY THAT MAY HAVE GONE OUT")
 		})
 	}
+}
+
+// C1 (the blind F1a round 2 review's N1, its probes P11 and P11b ported):
+// the deletions oweBuried owes, those whose application a record write's
+// or an arrival's blanking read again leaves undone, are of messages a row
+// stood for as they were owed (buriedOf). Their records are filed with
+// every message placed, so the payment takes no possibly delivered reply:
+// not one the deletion's handler kept, nor one filed after the deletion.
+// It still applies the deletion to a row that stands for its message.
+
+// failRowReadByID fails, while armed, a read of messages whose WHERE holds
+// the condition "id = ?" among its own: a row read again by its id
+// (writeRecord's, blankDeletedArrival's). The blind review's
+// r2FailRowByIDRead.
+func failRowReadByID(t *testing.T, db *gorm.DB) *atomic.Bool {
+	t.Helper()
+	arm := new(atomic.Bool)
+	const name = "test:fail_row_read_by_id"
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register(name, func(tx *gorm.DB) {
+		if !arm.Load() || tx.Statement.Table != "messages" {
+			return
+		}
+		where, ok := tx.Statement.Clauses["WHERE"].Expression.(clause.Where)
+		if !ok {
+			return
+		}
+		for _, e := range where.Exprs {
+			if x, ok := e.(clause.Expr); ok && x.SQL == "id = ?" {
+				_ = tx.AddError(errors.New("disk I/O error"))
+				return
+			}
+		}
+	}))
+	t.Cleanup(func() { _ = db.Callback().Query().Remove(name) })
+	return arm
+}
+
+// buryWhileReadAgainFails has album row's write miss its compare and its
+// read again fail, the album's record write onto it (writeRecord) or the
+// blanking of its first item (blankDeletedArrival) by path: the deletions
+// of its messages handled by then are owed (oweBuried).
+func buryWhileReadAgainFails(t *testing.T, b *Bot, row Message, path string) {
+	t.Helper()
+	reads := failRowReadByID(t, b.db)
+	reads.Store(true)
+	defer reads.Store(false)
+	if path == "writeRecord" {
+		rec := mediaRecord{images: []string{"file-55", "file-56"}, items: []int{55, 56}, album: true, text: "ALBUM", own: 55}
+		_, ok, err := b.recordAlbum(row, rec)
+		require.Error(t, err, "its read again failed")
+		require.False(t, ok)
+	} else {
+		b.blankDeletedArrival(row)
+	}
+	require.True(t, owes(b, shopChat), "the buried deletion owed")
+}
+
+// P11: the album's item deleted with the database healthy: its handler
+// finds the row, trims the item off it, and keeps the possibly delivered
+// reply. The write then misses (the trim changed the row) and its read
+// again fails: the buried deletion's payment keeps the reply too, and
+// makes no possibly delivered read. At 742b9e3 it took the reply: the
+// memory after a restart read ["QUESTION"].
+func TestDeletionDebt_ABuriedDeletionsPaymentKeepsTheReplyItsHandlerKept(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, c := range []struct {
+		path    string
+		deleted int
+	}{
+		{"writeRecord", 56},         // an item the record write finds taken off
+		{"blankDeletedArrival", 55}, // the album's first item, deleted as its row was stored
+	} {
+		t.Run(c.path, func(t *testing.T) {
+			b, _ := historyTestBot(t, nil)
+			_ = captureInfo(t)
+			_ = captureErrors(t)
+			maybeReplyIn(t, b, 31, "QUESTION", "PD REPLY")
+			row, err := b.storeMediaArrival(shopPhoto(55, "alb", "ALBUM"), shopTarget, 55, []int{55, 56})
+			require.NoError(t, err)
+			b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, c.deleted))
+			waitAllIdle(t, b)
+			require.False(t, owes(b, shopChat))
+			require.True(t, storedAnywhere(t, b, "PD REPLY"), "the handler found the row: the reply stays")
+			require.True(t, b.buried(shopChat, c.deleted), "its tombstone")
+			buryWhileReadAgainFails(t, b, row, c.path)
+			maybeReads := countRowsRead(t, b.db, "possibly_delivered")
+			for range 3 {
+				b.payDebts()
+			}
+			assert.Zero(t, maybeReads.Load(), "every message placed: no possibly delivered read")
+			assert.False(t, owes(b, shopChat), "paid")
+			assert.True(t, storedAnywhere(t, b, "PD REPLY"), "a row stood for the message: the reply stays")
+			assert.Equal(t, []string{"QUESTION", "PD REPLY"}, memoryIn(restarted(t, b), shopChat), "back at a load")
+		})
+	}
+}
+
+// P11b: P11's record write, the possibly delivered reply filed after the
+// item's deletion was handled (README: one filed after the deletion is
+// never taken). At 742b9e3 the buried record's bound, set as it was owed,
+// took it.
+func TestDeletionDebt_ABuriedDeletionsPaymentKeepsAReplyFiledAfterTheDeletion(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	row, err := b.storeMediaArrival(shopPhoto(55, "alb", "ALBUM"), shopTarget, 55, []int{55, 56})
+	require.NoError(t, err)
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 56))
+	waitAllIdle(t, b)
+	require.False(t, owes(b, shopChat))
+	maybeReplyIn(t, b, 31, "QUESTION", "PD REPLY FILED AFTER")
+	buryWhileReadAgainFails(t, b, row, "writeRecord")
+	for range 3 {
+		b.payDebts()
+	}
+	assert.False(t, owes(b, shopChat), "paid")
+	assert.True(t, storedAnywhere(t, b, "PD REPLY FILED AFTER"), "filed after the deletion: never taken")
+}
+
+// The pin: a buried deletion whose row still stands for its message at the
+// payment (its deletion handled before the row was stored, so no handler
+// trimmed it) is applied to the row: the item goes off it.
+func TestDeletionDebt_ABuriedDeletionsPaymentStillAppliesTheDeletion(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 56)) // before its album's row is stored
+	waitAllIdle(t, b)
+	require.True(t, b.buried(shopChat, 56))
+	row, err := b.storeMediaArrival(shopPhoto(55, "alb", "ALBUM"), shopTarget, 55, []int{55, 56})
+	require.NoError(t, err)
+	require.NoError(t, b.db.Model(&Message{}).Where("id = ?", row.ID).Update("text", "ALBUM, EDITED").Error) // the write's compare misses
+	buryWhileReadAgainFails(t, b, row, "writeRecord")
+	require.Equal(t, []int{55, 56}, albumRow(t, b, row.ID).TelegramMessageIDs, "the row stands for 56 still")
+	for range 3 {
+		b.payDebts()
+	}
+	assert.False(t, owes(b, shopChat), "paid")
+	assert.Equal(t, []int{55}, albumRow(t, b, row.ID).TelegramMessageIDs, "the deletion applied to the row")
 }
