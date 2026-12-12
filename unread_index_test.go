@@ -64,8 +64,8 @@ func baseOwedViewer(b *Bot, k convKey) func(Message) (Message, bool) {
 }
 
 // indexFromRecords is the unread index conversation k's records make, as
-// indexLocked would build it from nothing (nil: none). The caller holds
-// chatMemoriesMu.
+// indexLocked would build it from nothing (nil: none), each message's keys
+// in order (sortedIndex). The caller holds chatMemoriesMu.
 func indexFromRecords(b *Bot, k convKey) *unreadIndex {
 	var idx *unreadIndex
 	for key, w := range b.owed[k] {
@@ -73,10 +73,10 @@ func indexFromRecords(b *Bot, k convKey) *unreadIndex {
 			continue
 		}
 		if idx == nil {
-			idx = &unreadIndex{names: map[int]int{}, gone: map[int]bool{}, hides: map[owedKey]unreadHide{}}
+			idx = &unreadIndex{names: map[int][]uint{}, gone: map[int]bool{}, hides: map[owedKey]unreadHide{}}
 		}
 		for id := range w.gone {
-			idx.names[id]++
+			idx.names[id] = append(idx.names[id], key.id)
 			idx.gone[id] = true
 		}
 		if w.maybeBefore > 0 {
@@ -86,7 +86,51 @@ func indexFromRecords(b *Bot, k convKey) *unreadIndex {
 	if idx != nil && len(idx.names) == 0 && len(idx.hides) == 0 {
 		return nil
 	}
-	return idx
+	return sortedIndex(idx)
+}
+
+// sortedIndex is idx with each message's keys (names) in order, a copy:
+// the records that name a message, whatever the order they were filed and
+// taken off in (R2-1). nil for nil.
+func sortedIndex(idx *unreadIndex) *unreadIndex {
+	if idx == nil {
+		return nil
+	}
+	sorted := &unreadIndex{names: make(map[int][]uint, len(idx.names)), gone: idx.gone, hides: idx.hides}
+	for id, keys := range idx.names {
+		sorted.names[id] = slices.Sorted(slices.Values(keys))
+	}
+	return sorted
+}
+
+// placedWith is the unread records of conversation k that hold item
+// placed already, by their pointers. The caller holds chatMemoriesMu.
+func placedWith(b *Bot, k convKey, item int) map[*owedWrite]bool {
+	placed := map[*owedWrite]bool{}
+	for key, w := range b.owed[k] {
+		if key.op == owedUnread && w.placed[item] {
+			placed[w] = true
+		}
+	}
+	return placed
+}
+
+// checkPlaced asserts that placeOwed(k, item) placed item in every unread
+// record of k that names it, and in no other (what it held before, before
+// kept), as the base's walk of every record did (R2-1).
+func checkPlaced(t *testing.T, b *Bot, k convKey, item int, before map[*owedWrite]bool, step int) bool {
+	t.Helper()
+	b.chatMemoriesMu.RLock()
+	defer b.chatMemoriesMu.RUnlock()
+	for key, w := range b.owed[k] {
+		if key.op != owedUnread {
+			continue
+		}
+		if !assert.Equal(t, before[w] || w.gone[item], w.placed[item], "step %d (place), %v: record %d's placed %d", step, k, key.id, item) {
+			return false
+		}
+	}
+	return true
 }
 
 // indexProbes is rows of every shape a view meets, of row ids 1 to 20 and
@@ -131,7 +175,7 @@ func checkIndex(t *testing.T, b *Bot, convs []convKey, probes []Message, step in
 	b.chatMemoriesMu.RLock()
 	defer b.chatMemoriesMu.RUnlock()
 	for _, k := range convs {
-		if !assert.Equal(t, indexFromRecords(b, k), b.unread[k], "step %d (%s), %v: the index as its records make it", step, what, k) {
+		if !assert.Equal(t, indexFromRecords(b, k), sortedIndex(b.unread[k]), "step %d (%s), %v: the index as its records make it", step, what, k) {
 			return false
 		}
 		view, want := b.owedViewer(k), baseOwedViewer(b, k)
@@ -156,7 +200,9 @@ func checkIndex(t *testing.T, b *Bot, convs []convKey, probes []Message, step in
 // deletes and purges, over three conversations, the same messages named by
 // several), settles (of a record owed, or of one replaced or paid since),
 // payments and placings: after each step, each conversation's index is
-// what its records make, and its view of every row is the base's.
+// what its records make (each message's keys too: R2-1), and its view of
+// every row is the base's; after a placing, every record that names the
+// message holds it placed, and no other gained it.
 func TestDebt_TheUnreadIndexViewsAsTheRecordsDo(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	seed := uint64(time.Now().UnixNano())
 	t.Logf("seed %d", seed)
@@ -204,7 +250,14 @@ func TestDebt_TheUnreadIndexViewsAsTheRecordsDo(t *testing.T) { //NOSONAR go:S10
 			b.chatMemoriesMu.Unlock()
 		case r < 18:
 			what = "place"
-			b.placeOwed(k, 1+rng.IntN(12))
+			item := 1 + rng.IntN(12)
+			b.chatMemoriesMu.RLock()
+			before := placedWith(b, k, item)
+			b.chatMemoriesMu.RUnlock()
+			b.placeOwed(k, item)
+			if !checkPlaced(t, b, k, item, before, step) {
+				return
+			}
 		default:
 			what = "pay"
 			b.payDebts()

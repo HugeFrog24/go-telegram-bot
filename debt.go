@@ -216,15 +216,19 @@ func (b *Bot) settleLocked(k convKey, key owedKey, w *owedWrite) bool {
 
 // unreadIndex is what conversation k's unread deletions owed (owedUnread)
 // hide, kept as they are owed and paid, so that a view of its debt
-// (owedViewer) gathers nothing: each Telegram message the records name
-// (their gone sets), with how many name it (names) and as a set (gone,
+// (owedViewer) gathers nothing and a placement (placeOwed) touches only
+// the records that name what it places: each Telegram message the records
+// name (their gone sets), with the keys of the records that name it
+// (names: each one's unreadSeq, the id of its key) and as a set (gone,
 // what standsFor and cutRow read), an entry going once no record names it;
 // and each record's hide (hides: its maybeBefore, when it has one, and its
 // filedBefore), by its key. It changes only as a record is filed or
 // replaced (owe) and as one is taken off (settleLocked), under
 // chatMemoriesMu for writing: a record replaced goes out before its
 // successor goes in. Every reader holds chatMemoriesMu, for reading at
-// least. Filing a record and taking it off cost its own messages, once.
+// least. Filing a record costs its own messages, once; taking it off, for
+// each of them, a look through the keys of the records that name it (one,
+// unless that message's deletion was owed again).
 //
 // It has no cap, as the debt has none: the owner ruled "no cap on pinned
 // memories for now" (L350), and a cap on unread records is that kind of
@@ -234,7 +238,7 @@ func (b *Bot) settleLocked(k convKey, key owedKey, w *owedWrite) bool {
 // messages the records name, a few tens of bytes each; what a view costs
 // does not.
 type unreadIndex struct {
-	names map[int]int
+	names map[int][]uint
 	gone  map[int]bool
 	hides map[owedKey]unreadHide
 }
@@ -258,11 +262,11 @@ func (b *Bot) indexLocked(k convKey, key owedKey, w *owedWrite) {
 	}
 	idx := b.unread[k]
 	if idx == nil {
-		idx = &unreadIndex{names: make(map[int]int), gone: make(map[int]bool), hides: make(map[owedKey]unreadHide)}
+		idx = &unreadIndex{names: make(map[int][]uint), gone: make(map[int]bool), hides: make(map[owedKey]unreadHide)}
 		b.unread[k] = idx
 	}
 	for id := range w.gone {
-		idx.names[id]++
+		idx.names[id] = append(idx.names[id], key.id)
 		idx.gone[id] = true
 	}
 	if w.maybeBefore > 0 {
@@ -279,10 +283,13 @@ func (b *Bot) unindexLocked(k convKey, key owedKey, w *owedWrite) {
 		return
 	}
 	for id := range w.gone {
-		if idx.names[id]--; idx.names[id] <= 0 {
+		keys := slices.DeleteFunc(idx.names[id], func(seq uint) bool { return seq == key.id })
+		if len(keys) == 0 {
 			delete(idx.names, id)
 			delete(idx.gone, id)
+			continue
 		}
+		idx.names[id] = keys
 	}
 	delete(idx.hides, key)
 	if len(idx.names) == 0 && len(idx.hides) == 0 {
@@ -381,21 +388,24 @@ func possiblyReplying(message Message, newest int, filedBefore uint) bool {
 // album's first item (blankDeletedArrival). Each counts them before it
 // writes: a payment that then reads no row for one reads placed after the
 // rows (payUnread), and finds it there. It takes chatMemoriesMu for
-// writing.
+// writing, and under it returns at once unless k's unread index names one
+// of items (unreadIndex); otherwise it counts each in the records that
+// name it (unreadIndex.names) and touches no other: what it costs grows
+// with items and the records that name them, not with k's debt.
 func (b *Bot) placeOwed(k convKey, items ...int) {
 	if len(items) == 0 {
 		return
 	}
 	b.chatMemoriesMu.Lock()
 	defer b.chatMemoriesMu.Unlock()
-	for key, w := range b.owed[k] {
-		if key.op != owedUnread {
-			continue
-		}
-		for _, id := range items {
-			if !w.gone[id] {
-				continue
-			}
+	idx := b.unread[k]
+	if idx == nil || !slices.ContainsFunc(items, func(id int) bool { return idx.gone[id] }) {
+		return // no unread deletion of k names any of them
+	}
+	debt := b.owed[k]
+	for _, id := range items {
+		for _, seq := range idx.names[id] {
+			w := debt[owedKey{id: seq, op: owedUnread}]
 			if w.placed == nil {
 				w.placed = make(map[int]bool)
 			}
