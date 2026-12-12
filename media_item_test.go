@@ -90,7 +90,7 @@ var shopTarget = replyTarget{chatID: shopChat.chatID, businessConnectionID: shop
 // deletion owed (its rows' read failed, no tombstone: one expired, P1).
 func deleteItem(b *Bot, how string, id int) {
 	if how == "owed" {
-		b.oweUnread(shopChat, map[int]bool{id: true}, id) // as the handler does when the rows' read fails
+		b.oweUnread(shopChat, map[int]bool{id: true}, []int{id}, id) // as the handler does when the rows' read fails
 		return
 	}
 	b.buryMessages(shopChat, []int{id})

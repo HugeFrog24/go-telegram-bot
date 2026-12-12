@@ -976,7 +976,7 @@ func (b *Bot) storeAlbumArrival(message *models.Message, to replyTarget) (Messag
 // then (discardIfDeletedAsRead, whose trim compares them as read), logged
 // by the row's id alone, so the deleted item's message, caption and note
 // never stay on it (scoped Task 4 r2 #6), and returns what is left of it; a
-// read again that fails owes them (oweUnread), as no write then follows
+// read again that fails owes them (oweBuried), as no write then follows
 // that would apply them. Before its write, its messages count as placed in
 // the unread deletions owed that name them (placeOwed, HC2-48): the row
 // stood for them.
@@ -1009,7 +1009,7 @@ func (b *Bot) blankDeletedArrival(row Message) Message {
 	now, read, err := readStored(b.db.Unscoped().Where("id = ?", row.ID).Limit(1))
 	if err != nil {
 		ErrorLogger.Printf("[%s] reading album row %d in chat %v again, its deletions owed: %v", b.config.ID, row.ID, row.conv(), err)
-		b.oweUnread(row.conv(), b.buriedOf(row), 0)
+		b.oweBuried(row.conv(), b.buriedOf(row))
 		return blanked
 	}
 	if len(now) == 1 {
@@ -1264,7 +1264,7 @@ func albumOnto(cur Message, rec mediaRecord) Message {
 // (readStored), and writes what onto makes of that, trimAttempts tries at
 // most (errAlbumRowContended): never a copy read before the miss. A read
 // again that fails gives up, owing the deletions of the row's messages
-// handled by then (oweUnread), as no write then follows that would apply
+// handled by then (oweBuried), as no write then follows that would apply
 // them (Task 3 r5's lesson). onto refuses a row (its error), or finds
 // nothing to write (false). A note that would not count on the row as
 // written is refused (errNoteWouldNotCount), logged by the row's id alone.
@@ -1280,7 +1280,7 @@ func (b *Bot) writeRecord(row Message, onto func(cur Message) (Message, bool, er
 			now, read, err := readStored(b.db.Where("id = ?", row.ID).Limit(1))
 			if err != nil {
 				if gone := b.buriedOf(cur); len(gone) > 0 {
-					b.oweUnread(cur.conv(), gone, 0)
+					b.oweBuried(cur.conv(), gone)
 				}
 				return Message{}, false, fmt.Errorf("reading media message row %d again: %w", row.ID, err)
 			}

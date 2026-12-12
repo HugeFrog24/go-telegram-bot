@@ -1816,7 +1816,7 @@ func TestSaveVideo_ADeletedOrOwedItemIsRefused(t *testing.T) { //NOSONAR go:S100
 	_ = captureInfo(t)
 	_ = captureErrors(t)
 	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 30)) // its tombstone laid, no row of it yet
-	b.oweUnread(shopChat, map[int]bool{31: true}, 0)                            // a deletion whose rows could not be read
+	b.oweUnread(shopChat, map[int]bool{31: true}, []int{31}, 0)                 // a deletion whose rows could not be read
 	album := b.createMessage(shopChat, customer.ID, "customer", "user", "ALBUM", true)
 	album.TelegramMessageID, album.TelegramMessageIDs = 40, []int{40, 41}
 	require.NoError(t, b.storeMessage(&album))
@@ -1850,7 +1850,7 @@ func TestSaveVideo_ARefusedSaveEvictsNothing(t *testing.T) { //NOSONAR go:S100 -
 	for _, k := range []convKey{shopChat, {chatID: -100777, threadID: 5}} {
 		for name, deleted := range map[string]func(b *Bot, item int){
 			"its tombstone laid":            func(b *Bot, item int) { b.buryMessages(k, []int{item}) },
-			"an unread deletion of it owed": func(b *Bot, item int) { b.oweUnread(k, map[int]bool{item: true}, 0) },
+			"an unread deletion of it owed": func(b *Bot, item int) { b.oweUnread(k, map[int]bool{item: true}, []int{item}, 0) },
 			"a trim of it owed": func(b *Bot, item int) {
 				b.owe(k, owedTrim, []uint{777}, owedWrite{gone: map[int]bool{item: true}})
 			},
@@ -1890,7 +1890,7 @@ func TestDebt_ItsDeletesForGoodTakeTheirVideos(t *testing.T) { //NOSONAR go:S100
 	require.NoError(t, b.db.Delete(&Message{}, purgedRow.ID).Error) // soft-deleted, its purge owed
 
 	b.owe(shopChat, owedDelete, []uint{hardRow.ID}, owedWrite{hard: true})
-	b.oweUnread(shopChat, map[int]bool{11: true}, 0)
+	b.oweUnread(shopChat, map[int]bool{11: true}, []int{11}, 0)
 	b.owe(shopChat, owedPurge, []uint{purgedRow.ID}, owedWrite{})
 	b.payDebts()
 

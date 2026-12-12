@@ -89,14 +89,15 @@ func (b *Bot) handleDeletedBusinessMessages(ctx context.Context, deleted *models
 		// reply it did not name), noted on the running turn first, as
 		// below.
 		ErrorLogger.Printf("[%s] reading the messages deleted in chat %v, owed: %v", b.config.ID, k, err)
+		notOwn := b.notOwn(k, ids)
 		newest := 0
-		for _, id := range b.notOwn(k, ids) {
+		for _, id := range notOwn {
 			newest = max(newest, id)
 		}
 		if newest != 0 {
 			b.noteUnplacedDeletion(k, newest)
 		}
-		b.oweUnread(k, gone, newest)
+		b.oweUnread(k, gone, notOwn, newest) // the bot's own as now, kept for the payment (owedWrite.own)
 		return
 	}
 	// Not the bot's own messages that no row stands for, nor those it
@@ -107,7 +108,7 @@ func (b *Bot) handleDeletedBusinessMessages(ctx context.Context, deleted *models
 		if err != nil {
 			// Out of memory now, owed (P1).
 			ErrorLogger.Printf("[%s] reading the replies in chat %v that may have gone out as deleted messages, owed: %v", b.config.ID, k, err)
-			b.oweUnread(k, nil, newest)
+			b.oweUnread(k, nil, nil, newest)
 		}
 		rows = withRows(rows, maybe)
 	}

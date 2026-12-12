@@ -64,9 +64,18 @@ type owedKey struct {
 
 // owedWrite is what an owed write needs: whether a delete is for good too
 // (hard); an album's deleted messages (gone); an unread deletion's
-// (gone, maybeBefore, filedBefore, placed); a reply's settling (fix: whether its row is aside, and what it
+// (gone, own, maybeBefore, filedBefore, placed); a reply's settling (fix: whether its row is aside, and what it
 // answers; marks: the user messages it answered; reply: the reply as it was
 // filed, which a clear since may hide, settleNow).
+//
+// An unread deletion's own is the messages of gone that were the bot's own,
+// or that it had refused, as the deletion was owed: those its caller's
+// notOwn left out then (oweUnread), nil for none, as in the usual record.
+// Its payment leaves them out of its bound as the handler did (unplacedOf),
+// whatever notOwn says by then: a refusal past tombstoneTTL, or an own
+// message pushed off ownMessagesPerChat, counts as the bot's still. Gone
+// less own is that notOwn, kept as its complement so that the usual record
+// holds nothing more.
 //
 // An unread deletion's placed is the messages of gone that a row stood for
 // when a write took them off it, or took the row away, after the deletion
@@ -80,6 +89,7 @@ type owedWrite struct {
 	gone        map[int]bool
 	maybeBefore int
 	filedBefore uint
+	own         map[int]bool
 	placed      map[int]bool
 	fix         bool
 	aside       bool
@@ -417,12 +427,13 @@ func (b *Bot) placeOwed(k convKey, items ...int) {
 }
 
 // unplacedOf is ids, messages of the unread deletion w, without those
-// placed since it was owed (owedWrite.placed). It takes chatMemoriesMu for
+// placed since it was owed (owedWrite.placed) and those that were the
+// bot's own when it was owed (owedWrite.own). It takes chatMemoriesMu for
 // reading.
 func (b *Bot) unplacedOf(w *owedWrite, ids []int) []int {
 	b.chatMemoriesMu.RLock()
 	defer b.chatMemoriesMu.RUnlock()
-	return slices.DeleteFunc(slices.Clone(ids), func(id int) bool { return w.placed[id] })
+	return slices.DeleteFunc(slices.Clone(ids), func(id int) bool { return w.placed[id] || w.own[id] })
 }
 
 // leftOff is the Telegram messages row stood for (its own and its items')
@@ -470,10 +481,13 @@ func standingIn(rows []Message, gone map[int]bool) []int {
 }
 
 // oweUnread owes a Business deletion whose rows could not be read (P1): the
-// Telegram messages gone, a record per deletionChunk of them, and the
-// replies that may have gone out as one of them (maybeBefore), on each, or
-// on a record of their own for none gone, each record under a key of its
-// own (owe: never merged with another). Those replies are bounded by the
+// Telegram messages gone, a record per deletionChunk of them, each keeping
+// which of its messages were the bot's own or refused as the deletion is
+// owed (owedWrite.own: those of gone that notOwn, its caller's notOwn of
+// gone, leaves out), and the replies that may have gone out as one of them
+// (maybeBefore), on each, or on a record of their own for none gone, each
+// record under a key of its own (owe: never merged with another). Those
+// replies are bounded by the
 // rows stored so far (filedBefore, the next row id, so no clock: an owe
 // made later has the wider bound): one filed later went out later, and
 // cannot be a message the deletion named; one in
@@ -483,15 +497,26 @@ func standingIn(rows []Message, gone map[int]bool) []int {
 // message the deletion leaves nothing of goes, an album loses the photos
 // deleted, a reply that may have gone out as one goes whole. A settle owed
 // live of a reply it covers is put aside (asideCoveredSettles).
-func (b *Bot) oweUnread(k convKey, gone map[int]bool, maybeBefore int) {
+func (b *Bot) oweUnread(k convKey, gone map[int]bool, notOwn []int, maybeBefore int) {
 	filedBefore := uint(b.storedThrough.Load()) + 1
 	ids := slices.Sorted(maps.Keys(gone))
+	others := make(map[int]bool, len(notOwn))
+	for _, id := range notOwn {
+		others[id] = true
+	}
 	for chunk := range slices.Chunk(ids, deletionChunk) {
 		set := make(map[int]bool, len(chunk))
+		var own map[int]bool
 		for _, id := range chunk {
 			set[id] = true
+			if !others[id] {
+				if own == nil {
+					own = make(map[int]bool)
+				}
+				own[id] = true
+			}
 		}
-		b.owe(k, owedUnread, []uint{0}, owedWrite{gone: set, maybeBefore: maybeBefore, filedBefore: filedBefore}) // one record, under a key of its own (owe)
+		b.owe(k, owedUnread, []uint{0}, owedWrite{gone: set, own: own, maybeBefore: maybeBefore, filedBefore: filedBefore}) // one record, under a key of its own (owe)
 	}
 	if maybeBefore > 0 && len(ids) == 0 {
 		b.owe(k, owedUnread, []uint{0}, owedWrite{maybeBefore: maybeBefore, filedBefore: filedBefore}) // one record, under a key of its own (owe)
@@ -510,6 +535,15 @@ func (b *Bot) oweUnread(k convKey, gone map[int]bool, maybeBefore int) {
 		b.chatMemoriesMu.RUnlock()
 	}
 	b.deleteFromMemory(k, gone, replies)
+}
+
+// oweBuried owes, as oweUnread does, the deletions of gone, conversation
+// k's messages, that were handled by then (their tombstones) and whose
+// application to a row a failed read leaves undone: hiding no reply
+// (maybeBefore 0: each deletion's handler took its own possibly delivered
+// step), the bot's own of them as notOwn finds them now.
+func (b *Bot) oweBuried(k convKey, gone map[int]bool) {
+	b.oweUnread(k, gone, b.notOwn(k, slices.Sorted(maps.Keys(gone))), 0)
 }
 
 // payUnread reads again the rows of the deletion w owed (owedUnread), and
@@ -547,7 +581,7 @@ func (b *Bot) payUnread(ctx context.Context, k convKey, key owedKey, w *owedWrit
 		if rows, stored, err = b.rowsOfMessages(k, ids); err != nil {
 			return false
 		}
-		newest = newestUnplaced(b.notOwn(k, b.unplacedOf(w, ids)), rows)
+		newest = newestUnplaced(b.unplacedOf(w, ids), rows) // the bot's own as the deletion was owed (owedWrite.own)
 	}
 	if newest != 0 {
 		maybe, err := b.possiblyDeliveredRows(k, newest, w.filedBefore)

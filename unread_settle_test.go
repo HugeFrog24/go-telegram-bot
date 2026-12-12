@@ -90,7 +90,7 @@ func TestSettleDebt_AFirstSettleAfterAnUnreadDeletionWritesItAside(t *testing.T)
 	storeTgIn(t, b, shopChat, 31, "QUESTION")
 	turn := filingTurn(t, b, shopChat)
 	b.noteSent(turn, delivered{text: "REPLY DELETED BEFORE ITS SETTLE", ids: []int{901}})
-	hook := func(*chatTurn) { b.oweUnread(shopChat, map[int]bool{901: true}, 901) } // its rows' read failed
+	hook := func(*chatTurn) { b.oweUnread(shopChat, map[int]bool{901: true}, []int{901}, 901) } // its rows' read failed
 	b.beforeSettle.Store(&hook)
 	reads := failRowsRead(t, b.db, "json_each")
 	reply, err := b.recordTurnReply(turn, shopChat, "REPLY DELETED BEFORE ITS SETTLE")
@@ -120,7 +120,7 @@ func TestSettleDebt_AnUnreadDeletionOwedAsARetryWritesPutsItBackAside(t *testing
 	require.NoError(t, b.db.Callback().Update().Before("gorm:begin_transaction").Register(name, func(tx *gorm.DB) {
 		if set, ok := tx.Statement.Dest.(map[string]any); ok {
 			if _, settling := set["answers_telegram_id"]; settling && writes.Add(1) == 1 {
-				b.oweUnread(shopChat, map[int]bool{901: true}, 901)
+				b.oweUnread(shopChat, map[int]bool{901: true}, []int{901}, 901)
 			}
 		}
 	}))

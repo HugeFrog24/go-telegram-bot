@@ -579,3 +579,23 @@ func TestDeletionDebt_ATrimCountsOnlyWhatItTakesOffAsPlaced(t *testing.T) { //NO
 	assert.False(t, owes(b, shopChat), "paid")
 	assert.False(t, storedAnywhere(t, b, "REPLY THAT MAY HAVE GONE OUT"), "56 was never placed: the reply goes")
 }
+
+// R2-3 (scoped A7): the bot's own messages, and those it refused, of an
+// unread deletion are read as it is owed (owedWrite.own), as its handler
+// reads them, not at its payment. Message 50, refused (noteRefused), is
+// deleted while the rows' read fails: the handler counts it the bot's, and
+// hides no reply for it. By the payment its refusal's window
+// (tombstoneTTL) has lapsed, and notOwn would count it no longer; the
+// payment still takes no possibly delivered reply for it.
+func TestDeletionDebt_ARefusedMessagesDeletionIsPaidAsItWasOwed(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	maybeReplyIn(t, b, 3, "QUESTION", "REPLY THAT MAY HAVE GONE OUT")
+	b.noteRefused(shopTarget, 50)
+	deleteWhileReadFails(t, b, 50)
+	advance(b, tombstoneTTL+time.Second)
+	require.Equal(t, []int{50}, b.notOwn(shopChat, []int{50}), "its refusal lapsed")
+	b.payDebts()
+	assertReplyKept(t, b, "REPLY THAT MAY HAVE GONE OUT")
+}
