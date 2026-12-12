@@ -271,9 +271,9 @@ func (b *Bot) sweepOrphanBots(ctx context.Context) (more bool) {
 	}
 	ahead, known := b.clockAhead()
 	if !known {
-		return false // the steward's own sweep logged why
+		return false // logged by the steward's own sweep (clockTrusted), unless its retention_days is 0
 	}
-	rows := !o.unreadable && ahead <= clockAheadBound // the host clock ahead: the steward's own sweep logged it
+	rows := !o.unreadable && ahead <= clockAheadBound // the host clock ahead: logged likewise
 	bots, err := b.botsWithRows()
 	if err != nil {
 		ErrorLogger.Printf("[%s] retention: reading which bots the database holds: %v", b.config.ID, err)

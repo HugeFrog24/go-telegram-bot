@@ -216,8 +216,9 @@ func TestOrphans_ABotNeverSeenStartsItsAbsenceNow(t *testing.T) { //NOSONAR go:S
 	requireGone(t, b, withRecord, recordless)
 }
 
-// D9: no jumped clock makes a bot look absent. The steward sweeps nothing
-// while its clock is ahead of Telegram's; and a bot whose host clock is
+// D9: no jumped clock makes a bot look absent. The steward sweeps no bot's
+// rows while its clock is ahead of Telegram's (only videos, at their own
+// expiry by the earlier clock: HC2-45); and a bot whose host clock is
 // behind records that it runs at Telegram's time (guardedNow).
 func TestOrphans_AJumpedClockMakesNoBotLookAbsent(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _ := historyTestBot(t, nil)
