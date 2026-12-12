@@ -217,7 +217,11 @@ func (b *Bot) openVideoStore(create bool) (*os.Root, string, error) {
 // the open, it would read whatever lay at the path by then, a directory
 // renamed into place among others (scoped L1). An os.Stat that follows a
 // junction has its ID from the handle it opened, and on Linux an os.Lstat
-// has its own at once: there the line does nothing.
+// has its own at once: there the line does nothing. Should that read fail
+// (the root gone from its path just after the os.Lstat), nothing is kept,
+// and the compare reads the ID by the path then: a directory renamed into
+// place by that time is taken as the root, as one renamed in before the
+// check is (openVideoStore).
 func videoStoreRootAt(resolved string) (fs.FileInfo, error) {
 	info, err := os.Lstat(resolved)
 	if err == nil && videoStoreMountPoint(info) {
@@ -470,12 +474,21 @@ const videoEvictChunk = 256
 // 3.54.1), among 100,000 live videos of the bot: 1 eviction 8-18 ms (8 in
 // memory, 18 on a WAL file), 1,000 evictions 12-24 ms, 20,000 evictions
 // 114-141 ms; among 1,000 to 5,000, 1 eviction 2-5 ms, so most of the 8-18
-// ms is the SUM, which reads every live video. 20,000 evictions cannot
-// happen: a save is at most maxVideoFileBytes (20 MiB), so it evicts at
-// most that much, and 20,000 would need videos of about 1 KiB each (1,000,
-// of about 21 KiB). And 100,000 live videos within the cap means about 21
-// KiB each on average, which only a flood of tiny clips reaches. So the
-// reads stay as they are: no index, no running total.
+// ms is the SUM, which reads every live video. A save's evictions are
+// bounded by bytes, not by count: the store is within its cap before a
+// save, as each one evicts down to it or fails and drops its video (only a
+// drop that fails too leaves an excess, for the next save to evict besides
+// its own), so the excess is at most the save's own size, at most
+// maxVideoFileBytes (20 MiB), and the last victim may take the eviction
+// past it by less than its own size: a save evicts less than its size plus
+// one video, under 40 MiB. Their count
+// is what that holds: 20,000 evictions take a 20 MiB save after about
+// 20,000 videos of about 1 KiB each, the oldest (the blind review's probe
+// evicted 20,002 so, in 126 ms under videoRefMu), and 1,000 take videos of
+// about 21 KiB; 100,000 live videos within the cap means about 21 KiB each
+// on average. Only a flood of tiny clips reaches either, and then a save
+// of that size costs what is measured above (20,000 evictions, 114-141
+// ms). So the reads stay as they are: no index, no running total.
 func (b *Bot) evictForLocked(id uint) ([]Video, error) {
 	var total int64
 	if err := b.db.Model(&Video{}).Where("bot_id = ? AND path != ''", b.botID).

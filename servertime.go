@@ -168,7 +168,8 @@ func (b *Bot) clockTrusted() (trusted, waiting bool) {
 		}
 		return false, true
 	case ahead > clockAheadBound:
-		ErrorLogger.Printf("[%s] retention sweep skipped: the host clock is %v ahead of Telegram's (more than %v); nothing is deleted until it is set right",
+		ErrorLogger.Printf("[%s] retention sweep skipped: the host clock is %v ahead of Telegram's (more than %v); no row is deleted until it is set right, "+
+			"while videos, uploads and journal entries still go, by the earlier clock",
 			b.config.ID, ahead.Round(time.Second), clockAheadBound)
 		return false, false
 	}
