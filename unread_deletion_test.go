@@ -237,9 +237,9 @@ func TestDeletionDebt_APhotoWhoseDeletionIsOwedIsNotUploaded(t *testing.T) { //N
 	}
 }
 
-// Q7 (scoped SR4-8 M2): an unread deletion owed again under the same key
-// (a deletion of the same first message) keeps the messages it owed: the
-// payment deletes them all.
+// Q7 (scoped SR4-8 M2): an unread deletion owed again (a deletion of the
+// same first message), a record of its own (HC2-49), leaves the messages
+// owed before owed: the payments delete them all.
 func TestDeletionDebt_AnUnreadDeletionOwedAgainKeepsWhatItOwed(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _ := historyTestBot(t, nil)
 	_ = captureInfo(t)
@@ -279,6 +279,38 @@ func TestDeletionDebt_AnUnreadDeletionOwedAgainKeepsTheRepliesItHides(t *testing
 	b.payDebts()
 	assert.False(t, owes(b, shopChat))
 	assert.False(t, storedAnywhere(t, b, "REPLY THAT MAY HAVE GONE OUT"))
+}
+
+// HC2-49 (blind H-B2 r5 #2, PB2): an unread deletion owed again under the
+// same first message is a record of its own, its bounds its own. The
+// deletion of 5 and 900 (900: no row) is owed before a possibly delivered
+// reply answering 100 is filed; the second deletion of 5, owed after it,
+// names no message older than 100. Neither can be that reply: no load hides
+// it, and no payment takes it. Merged, the first's 900 paired with the
+// second's bound (filedBefore) hid it, and deleted it for good.
+func TestDeletionDebt_AnUnreadDeletionOwedAgainKeepsItsOwnBounds(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	storeTgIn(t, b, shopChat, 5, "MESSAGE 5")
+	reads := failRowsRead(t, b.db, "json_each")
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 5, 900))
+	waitAllIdle(t, b)
+	reads.Store(false)
+	maybeReplyIn(t, b, 100, "QUESTION", "REPLY FILED BETWEEN THE DELETIONS")
+	reads.Store(true)
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 5))
+	waitAllIdle(t, b)
+	reads.Store(false)
+	assert.Equal(t, 2, unreadRecords(b), "a record each")
+	assert.Contains(t, memoryIn(b, shopChat), "REPLY FILED BETWEEN THE DELETIONS", "neither deletion takes it out of memory")
+	unloadShop(b)
+	assert.Contains(t, memoryIn(b, shopChat), "REPLY FILED BETWEEN THE DELETIONS", "nor hides it from a load")
+	b.payDebts()
+	assert.False(t, owes(b, shopChat))
+	assert.False(t, storedAnywhere(t, b, "MESSAGE 5"), "the deleted message goes for good")
+	assert.True(t, storedAnywhere(t, b, "REPLY FILED BETWEEN THE DELETIONS"), "neither payment takes it")
+	assert.Equal(t, []string{"QUESTION", "REPLY FILED BETWEEN THE DELETIONS"}, memoryIn(restarted(t, b), shopChat))
 }
 
 // Q7 (scoped SR4-8 M6): an unread deletion's payment counts 2 against the

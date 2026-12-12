@@ -43,12 +43,15 @@ const (
 	owedSettle
 	// owedUnread: a Business deletion whose rows could not be read (P1),
 	// by the Telegram messages it named (gone, up to deletionChunk a
-	// record, keyed by the first), and the replies that may have gone out
-	// as one of them (maybeBefore: possibly delivered replies answering a
-	// message before it, their rows below filedBefore; a record of its own,
-	// keyed by it, when the rows were read but those replies could not
-	// be): the tick reads the rows again and applies the deletion as its
-	// handler would have (payUnread).
+	// record), and the replies that may have gone out as one of them
+	// (maybeBefore: possibly delivered replies answering a message before
+	// it, their rows below filedBefore; a record of its own, naming no
+	// message, when the rows were read but those replies could not be):
+	// the tick reads the rows again and applies the deletion as its
+	// handler would have (payUnread). Each record is filed under a key of
+	// its own, the bot's next unreadSeq, not a row's id nor a message's
+	// (owe): its key's id is its place in the order the debt is paid in
+	// (debtPos), no more.
 	owedUnread
 )
 
@@ -76,7 +79,15 @@ type owedWrite struct {
 }
 
 // owe records that conversation k owes op onto the rows ids. A trim owed
-// again takes in the messages owed before.
+// again takes in the messages owed before, and a delete owed for good
+// stays so. An unread deletion (owedUnread) names no row: it is filed once
+// for each of ids, whatever their values, each under a key of its own, the
+// bot's next unreadSeq (HC2-49). So it is never merged with one owed
+// before, of the same first message or not: each keeps its own messages
+// (gone) and its own bounds (maybeBefore, filedBefore), which a merge would
+// widen, taking at its payment a possibly delivered reply that neither
+// deletion could be (one filed between them). Within a conversation, unread
+// deletions are then paid in the order they were owed.
 func (b *Bot) owe(k convKey, op owedOp, ids []uint, w owedWrite) {
 	if len(ids) == 0 {
 		return
@@ -93,9 +104,13 @@ func (b *Bot) owe(k convKey, op owedOp, ids []uint, w owedWrite) {
 	}
 	for _, id := range ids {
 		key := owedKey{id: id, op: op}
+		if op == owedUnread {
+			b.unreadSeq++
+			key.id = b.unreadSeq // a key of its own: never merged (HC2-49)
+		}
 		next := w // a record of its own for each row
 		next.gone = maps.Clone(w.gone)
-		if old := debt[key]; old != nil && (op == owedTrim || op == owedUnread) {
+		if old := debt[key]; old != nil && op == owedTrim {
 			if next.gone == nil {
 				next.gone = make(map[int]bool, len(old.gone))
 			}
@@ -103,9 +118,6 @@ func (b *Bot) owe(k convKey, op owedOp, ids []uint, w owedWrite) {
 		}
 		if old := debt[key]; old != nil && op == owedDelete {
 			next.hard = next.hard || old.hard // a delete owed for good stays so
-		}
-		if old := debt[key]; old != nil && op == owedUnread {
-			next.maybeBefore = max(next.maybeBefore, old.maybeBefore) // its bound the newer's, the wider (oweUnread)
 		}
 		debt[key] = &next
 		if op == owedDelete || op == owedPurge {
@@ -258,7 +270,8 @@ func possiblyReplying(message Message, newest int, filedBefore uint) bool {
 // oweUnread owes a Business deletion whose rows could not be read (P1): the
 // Telegram messages gone, a record per deletionChunk of them, and the
 // replies that may have gone out as one of them (maybeBefore), on each, or
-// on a record of their own for none gone. Those replies are bounded by the
+// on a record of their own for none gone, each record under a key of its
+// own (owe: never merged with another). Those replies are bounded by the
 // rows stored so far (filedBefore, the next row id, so no clock: an owe
 // made later has the wider bound): one filed later went out later, and
 // cannot be a message the deletion named; one in
@@ -276,10 +289,10 @@ func (b *Bot) oweUnread(k convKey, gone map[int]bool, maybeBefore int) {
 		for _, id := range chunk {
 			set[id] = true
 		}
-		b.owe(k, owedUnread, []uint{uint(chunk[0])}, owedWrite{gone: set, maybeBefore: maybeBefore, filedBefore: filedBefore})
+		b.owe(k, owedUnread, []uint{0}, owedWrite{gone: set, maybeBefore: maybeBefore, filedBefore: filedBefore}) // one record, under a key of its own (owe)
 	}
 	if maybeBefore > 0 && len(ids) == 0 {
-		b.owe(k, owedUnread, []uint{uint(maybeBefore)}, owedWrite{maybeBefore: maybeBefore, filedBefore: filedBefore})
+		b.owe(k, owedUnread, []uint{0}, owedWrite{maybeBefore: maybeBefore, filedBefore: filedBefore}) // one record, under a key of its own (owe)
 	}
 	b.asideCoveredSettles(k)
 	var replies []uint

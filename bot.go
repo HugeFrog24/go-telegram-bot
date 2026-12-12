@@ -118,6 +118,10 @@ type Bot struct {
 	// its rows (its debt, M2: owe, payDebts), loaded or not. Guarded by
 	// chatMemoriesMu.
 	owed map[convKey]map[owedKey]*owedWrite
+	// unreadSeq is the key of the unread deletion owed last (owedUnread):
+	// each is filed under the next, a key of its own (owe, HC2-49).
+	// Guarded by chatMemoriesMu.
+	unreadSeq uint
 	// debtResume is where the next tick's payments start, after it
 	// (debtResumed: once a tick made one); guarded by chatMemoriesMu (N3).
 	debtResume  debtPos
