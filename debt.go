@@ -63,14 +63,22 @@ type owedKey struct {
 
 // owedWrite is what an owed write needs: whether a delete is for good too
 // (hard); an album's deleted messages (gone); an unread deletion's
-// (gone, maybeBefore, filedBefore); a reply's settling (fix: whether its row is aside, and what it
+// (gone, maybeBefore, filedBefore, placed); a reply's settling (fix: whether its row is aside, and what it
 // answers; marks: the user messages it answered; reply: the reply as it was
 // filed, which a clear since may hide, settleNow).
+//
+// An unread deletion's placed is the messages of gone that a row stood for
+// when a write took them off it after the deletion was owed (placeOwed):
+// its payment counts them as placed though no row stands for them by then
+// (payUnread). It is the one field written after the record is filed,
+// under chatMemoriesMu for writing, and read under it (unplacedOf); the
+// others stay as filed.
 type owedWrite struct {
 	hard        bool
 	gone        map[int]bool
 	maybeBefore int
 	filedBefore uint
+	placed      map[int]bool
 	fix         bool
 	aside       bool
 	answers     int
@@ -267,6 +275,78 @@ func possiblyReplying(message Message, newest int, filedBefore uint) bool {
 		(filedBefore == 0 || message.ID < filedBefore)
 }
 
+// placeOwed counts items, Telegram messages of conversation k that a row
+// stands for and that a write is about to take off it, as placed in every
+// unread deletion of k owed that names one (owedWrite.placed): a message a
+// row stood for is no reply the bot is unsure it sent, so that deletion's
+// payment takes no possibly delivered reply for it, though no row stands
+// for it by then (HC2-48). Those writes are a media message's record write
+// leaving an item off its row (writeRecord: an item refused, by
+// mediaItemLive or by its video's save, or one an album does not keep), a
+// deletion's application (applyDeletionOnce: its handler's, a payment's,
+// and those by tombstones, discardIfDeleted), and the blanking of an
+// album's first item (blankDeletedArrival). Each counts them before it
+// writes: a payment that then reads no row for one reads placed after the
+// rows (payUnread), and finds it there. It takes chatMemoriesMu for
+// writing.
+func (b *Bot) placeOwed(k convKey, items ...int) {
+	if len(items) == 0 {
+		return
+	}
+	b.chatMemoriesMu.Lock()
+	defer b.chatMemoriesMu.Unlock()
+	for key, w := range b.owed[k] {
+		if key.op != owedUnread {
+			continue
+		}
+		for _, id := range items {
+			if !w.gone[id] {
+				continue
+			}
+			if w.placed == nil {
+				w.placed = make(map[int]bool)
+			}
+			w.placed[id] = true
+		}
+	}
+}
+
+// unplacedOf is ids, messages of the unread deletion w, without those
+// placed since it was owed (owedWrite.placed). It takes chatMemoriesMu for
+// reading.
+func (b *Bot) unplacedOf(w *owedWrite, ids []int) []int {
+	b.chatMemoriesMu.RLock()
+	defer b.chatMemoriesMu.RUnlock()
+	return slices.DeleteFunc(slices.Clone(ids), func(id int) bool { return w.placed[id] })
+}
+
+// leftOff is the Telegram messages row stood for (its own and its items')
+// that written, what a write makes of it, no longer stands for.
+func leftOff(row, written Message) []int {
+	var left []int
+	for _, id := range append([]int{row.TelegramMessageID}, row.TelegramMessageIDs...) {
+		if id != 0 && id != written.TelegramMessageID && !slices.Contains(written.TelegramMessageIDs, id) && !slices.Contains(left, id) {
+			left = append(left, id)
+		}
+	}
+	return left
+}
+
+// standingIn is the messages of gone that one of rows stands for (its own
+// or an item), in order.
+func standingIn(rows []Message, gone map[int]bool) []int {
+	var ids []int
+	for _, row := range rows {
+		for _, id := range append([]int{row.TelegramMessageID}, row.TelegramMessageIDs...) {
+			if id != 0 && gone[id] && !slices.Contains(ids, id) {
+				ids = append(ids, id)
+			}
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
 // oweUnread owes a Business deletion whose rows could not be read (P1): the
 // Telegram messages gone, a record per deletionChunk of them, and the
 // replies that may have gone out as one of them (maybeBefore), on each, or
@@ -312,8 +392,10 @@ func (b *Bot) oweUnread(k convKey, gone map[int]bool, maybeBefore int) {
 
 // payUnread reads again the rows of the deletion w owed (owedUnread), and
 // applies the deletion to them as its handler would have: with the
-// possibly delivered replies a message no row stands for may be, or any it
-// owed (maybeBefore), stored before it was (filedBefore); the deletion
+// possibly delivered replies a message no row stands for may be
+// (newestUnplaced, by the rows it reads now and those a write took off a
+// row since it was owed: owedWrite.placed), stored before it was
+// (filedBefore); the deletion
 // (applyDeletionOnce, its uploads to the cleanup job: queuedFiles); and the
 // restoration of what the owner's hand replies among them answered
 // (handRepliesDeletedLater). It reports whether all of it went through. A
@@ -322,17 +404,30 @@ func (b *Bot) oweUnread(k convKey, gone map[int]bool, maybeBefore int) {
 // not be stored a delete for good (payHardPart records them): the deletion
 // itself is then paid (its key, as owed), and the payment fails, which
 // ends the tick (debtTickFailures).
+//
+// Its maybeBefore, the newest message the deletion named that was not the
+// bot's own, placed or not, hides the replies until the payment, as its
+// handler could not tell which messages had rows (HC2-48); the payment
+// goes by the rows it reads, as the handler does when it reads them
+// (README: a deletion takes a possibly delivered reply only for a message
+// no row stands for), and keeps every other reply in the database. A reply
+// the hide took out of memory when it was owed (oweUnread) comes back at
+// the conversation's next load. A record of no message (its rows were
+// read, its possibly delivered replies could not be: oweUnread) has its
+// maybeBefore from the rows its handler read, and is paid by it.
 func (b *Bot) payUnread(ctx context.Context, k convKey, key owedKey, w *owedWrite) bool {
 	ids := slices.Sorted(maps.Keys(w.gone))
 	var rows []Message
 	var stored map[uint]storedJSON
+	newest := w.maybeBefore // a record of no message: its handler's newestUnplaced
 	if len(ids) > 0 {
 		var err error
 		if rows, stored, err = b.rowsOfMessages(k, ids); err != nil {
 			return false
 		}
+		newest = newestUnplaced(b.notOwn(k, b.unplacedOf(w, ids)), rows)
 	}
-	if newest := max(newestUnplaced(b.notOwn(k, ids), rows), w.maybeBefore); newest != 0 {
+	if newest != 0 {
 		maybe, err := b.possiblyDeliveredRows(k, newest, w.filedBefore)
 		if err != nil {
 			return false

@@ -973,7 +973,9 @@ func (b *Bot) storeAlbumArrival(message *models.Message, to replyTarget) (Messag
 // by the row's id alone, so the deleted item's message, caption and note
 // never stay on it (scoped Task 4 r2 #6), and returns what is left of it; a
 // read again that fails owes them (oweUnread), as no write then follows
-// that would apply them.
+// that would apply them. Before its write, its messages count as placed in
+// the unread deletions owed that name them (placeOwed, HC2-48): the row
+// stood for them.
 func (b *Bot) blankDeletedArrival(row Message) Message {
 	items := map[int]bool{row.TelegramMessageID: true}
 	for _, id := range row.TelegramMessageIDs {
@@ -981,6 +983,8 @@ func (b *Bot) blankDeletedArrival(row Message) Message {
 	}
 	notes := notesWithout(row.MediaNotes, items)
 	stored := writtenJSON(row) // the row as it stored it
+	// The row stood for them (HC2-48).
+	b.placeOwed(row.conv(), standingIn([]Message{row}, items)...)
 	result := b.db.Unscoped().Model(&Message{}).
 		Where("id = ? AND text IS ? AND telegram_message_id IS ? AND telegram_message_ids IS ? AND image_labels IS ? AND media_notes IS ?",
 			row.ID, row.Text, row.TelegramMessageID, stored.telegramMessageIDs, stored.imageLabels, stored.mediaNotes).
@@ -1262,7 +1266,9 @@ func albumOnto(cur Message, rec mediaRecord) Message {
 // written is refused (errNoteWouldNotCount), logged by the row's id alone.
 // Written only through gorm's json serializer (Message.ImageLabels,
 // Message.MediaNotes). Once written, the uploads' journal entries close. It
-// returns the row as written.
+// returns the row as written. The items the row as read stood for that a
+// write leaves off count as placed in their unread deletions owed
+// (placeOwed), before it is made: a row stood for them.
 func (b *Bot) writeRecord(row Message, onto func(cur Message) (Message, bool, error), columns ...string) (Message, bool, error) {
 	cur, stored := row, writtenJSON(row) // the row as it stored it
 	for try := range trimAttempts {
@@ -1289,6 +1295,7 @@ func (b *Bot) writeRecord(row Message, onto func(cur Message) (Message, bool, er
 				return Message{}, false, errNoteWouldNotCount
 			}
 		}
+		b.placeOwed(cur.conv(), leftOff(cur, written)...) // before the write: a payment that reads no row for them finds them placed (HC2-48)
 		result := b.db.Model(&Message{}).
 			Where("id = ? AND text IS ? AND telegram_message_id IS ? AND telegram_message_ids IS ? "+
 				"AND image_file_ids IS ? AND image_labels IS ? AND media_notes IS ?",

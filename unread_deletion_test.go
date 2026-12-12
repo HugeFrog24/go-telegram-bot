@@ -3,12 +3,15 @@ package main
 import (
 	"context"
 	"fmt"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-telegram/bot/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // Q1 (H-B2 r5, scoped SR4-1, blind r4 #1 and #3): a Business deletion whose
@@ -352,4 +355,163 @@ func TestDeletionDebt_AnUnreadDeletionOfTheQuestionLeavesItsPossiblyDeliveredRep
 	assert.False(t, owes(b, shopChat))
 	assert.False(t, storedAnywhere(t, b, "QUESTION"))
 	assert.True(t, storedAnywhere(t, b, "REPLY THAT MAY HAVE GONE OUT"))
+}
+
+// HC2-48 (blind r5 #1, PB1; H-C1 r1 F3): an unread deletion's payment goes
+// by the rows it reads, as its handler does when it reads them (README: a
+// deletion takes a possibly delivered reply only for a message no row
+// stands for), and by the messages a row stood for that a write took off
+// it since the deletion was owed (owedWrite.placed); its hide bound
+// (maybeBefore) holds only until then.
+
+// countRowsRead counts the reads of messages whose WHERE clause holds
+// want.
+func countRowsRead(t *testing.T, db *gorm.DB, want string) *atomic.Int32 {
+	t.Helper()
+	n := new(atomic.Int32)
+	name := "test:count_rows_read_" + want
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register(name, func(tx *gorm.DB) {
+		if tx.Statement.Table == "messages" && strings.Contains(fmt.Sprint(tx.Statement.Clauses["WHERE"].Expression), want) {
+			n.Add(1)
+		}
+	}))
+	t.Cleanup(func() { _ = db.Callback().Query().Remove(name) })
+	return n
+}
+
+// deleteWhileReadFails has the Business deletion of ids handled while the
+// reads of their rows fail: their tombstones laid and their deletion owed
+// unread.
+func deleteWhileReadFails(t *testing.T, b *Bot, ids ...int) {
+	t.Helper()
+	reads := failRowsRead(t, b.db, "json_each")
+	defer reads.Store(false)
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, ids...))
+	waitAllIdle(t, b)
+	require.True(t, owes(b, shopChat))
+}
+
+// assertReplyKept asserts that the debt is paid, and that the possibly
+// delivered reply text is stored still, and back in memory at a load.
+func assertReplyKept(t *testing.T, b *Bot, text string) {
+	t.Helper()
+	assert.False(t, owes(b, shopChat), "paid")
+	assert.True(t, storedAnywhere(t, b, text), "no deleted message was the reply's: a row stood for each")
+	assert.Contains(t, memoryIn(restarted(t, b), shopChat), text, "back at a load")
+}
+
+// A: message 5, which a row stands for, deleted while the rows' read
+// fails: the payment reads its row, and takes no possibly delivered reply.
+func TestDeletionDebt_AnUnreadPaymentTakesNoReplyForAMessageARowStandsFor(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	maybeReplyIn(t, b, 3, "QUESTION", "REPLY THAT MAY HAVE GONE OUT")
+	storeTgIn(t, b, shopChat, 5, "MESSAGE 5")
+	deleteWhileReadFails(t, b, 5)
+	assert.NotContains(t, memoryIn(b, shopChat), "REPLY THAT MAY HAVE GONE OUT", "hidden until the payment")
+	b.payDebts()
+	assert.False(t, storedAnywhere(t, b, "MESSAGE 5"), "the deleted message goes for good")
+	assertReplyKept(t, b, "REPLY THAT MAY HAVE GONE OUT")
+}
+
+// The pin: the payment of a deletion whose messages all have rows makes no
+// possibly delivered read; one of a message no row stands for makes one.
+func TestDeletionDebt_AnUnreadPaymentOfMessagesWithRowsReadsNoPossiblyDeliveredReply(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	storeTgIn(t, b, shopChat, 5, "MESSAGE 5")
+	storeTgIn(t, b, shopChat, 6, "MESSAGE 6")
+	deleteWhileReadFails(t, b, 5, 6)
+	maybeReads := countRowsRead(t, b.db, "possibly_delivered")
+	b.payDebts()
+	assert.False(t, owes(b, shopChat))
+	assert.Zero(t, maybeReads.Load(), "a row stands for each: no possibly delivered read")
+	deleteWhileReadFails(t, b, 900)
+	b.payDebts()
+	assert.False(t, owes(b, shopChat))
+	assert.Equal(t, int32(1), maybeReads.Load(), "900 has no row: one read")
+}
+
+// B (the setup of ...APhotoWhoseDeletionIsOwedIsNotUploaded, an album's):
+// item 56's deletion owed, the album is recorded without it (writeRecord
+// leaves it off), and the payment, reading no row for it, counts it placed.
+func TestDeletionDebt_AnAlbumItemItsRecordLeftOffTakesNoReply(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, newAnthropicStub(t, candleFarmStream()))
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	countFetches(t, b.tgBot.(*MockTelegramClient), nil)
+	maybeReplyIn(t, b, 31, "QUESTION", "REPLY THAT MAY HAVE GONE OUT")
+	items := []*models.Message{shopPhoto(55, "alb", "ALBUM"), shopPhoto(56, "alb", "")}
+	row, err := b.storeMediaArrival(items[0], shopTarget, 55, []int{55, 56})
+	require.NoError(t, err)
+	deleteWhileReadFails(t, b, 56)
+	b.handleAlbumMessage(context.Background(), items, row, shopTarget, mediaRequest(context.Background(), shopTarget, customer.ID, customer.Username, "", "", false, "", 0), nil)
+	waitAllIdle(t, b)
+	require.Equal(t, []int{55}, albumRow(t, b, row.ID).TelegramMessageIDs, "recorded without item 56")
+	b.payDebts()
+	assertReplyKept(t, b, "REPLY THAT MAY HAVE GONE OUT")
+}
+
+// An album uploaded whole, its item 56's deletion owed before its record
+// write: the write records both, and the deletion's tombstone then takes 56
+// off the row (recordMediaRow, discardIfDeleted, applyDeletionOnce).
+func TestDeletionDebt_AnAlbumItemItsTombstoneTookAfterTheRecordTakesNoReply(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	stub := newAnthropicStub(t)
+	stub.numberFiles = true
+	b, _ := historyTestBot(t, stub)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	countFetches(t, b.tgBot.(*MockTelegramClient), nil)
+	maybeReplyIn(t, b, 31, "QUESTION", "REPLY THAT MAY HAVE GONE OUT")
+	items := []*models.Message{shopPhoto(55, "alb", "ALBUM"), shopPhoto(56, "alb", "")}
+	row, err := b.storeMediaArrival(items[0], shopTarget, 55, []int{55, 56})
+	require.NoError(t, err)
+	up, err := b.uploadPhotoItems(context.Background(), items, row, shopTarget)
+	require.NoError(t, err)
+	require.Equal(t, []int{55, 56}, up.messageIDs)
+	deleteWhileReadFails(t, b, 56)
+	rec := mediaRecord{images: up.fileIDs, items: up.messageIDs, labels: up.labels, album: true, text: up.caption, own: up.captionID}
+	kept, ok := b.recordMediaRow(context.Background(), row, rec, shopTarget, "photo")
+	require.True(t, ok)
+	require.Equal(t, []int{55}, kept.TelegramMessageIDs, "56 taken after the write")
+	b.payDebts()
+	assertReplyKept(t, b, "REPLY THAT MAY HAVE GONE OUT")
+}
+
+// An album's first item deleted as its row was stored, the rows' read
+// failing: storeAlbumArrival's look after the store blanks it
+// (blankDeletedArrival), and the payment, reading no row for it, counts it
+// placed.
+func TestDeletionDebt_AnAlbumItemBlankedAsItsRowWasStoredTakesNoReply(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	maybeReplyIn(t, b, 31, "QUESTION", "REPLY THAT MAY HAVE GONE OUT")
+	row, err := b.storeMediaArrival(shopPhoto(55, "alb", "ALBUM"), shopTarget, 55, []int{55})
+	require.NoError(t, err)
+	deleteWhileReadFails(t, b, 55)
+	blanked := b.blankDeletedArrival(row)
+	require.Zero(t, blanked.TelegramMessageID)
+	require.Empty(t, albumRow(t, b, row.ID).TelegramMessageIDs, "blanked")
+	b.payDebts()
+	assertReplyKept(t, b, "REPLY THAT MAY HAVE GONE OUT")
+}
+
+// Two deletions of message 5, each owed unread (HC2-49: a record each):
+// the first's payment deletes its row, and counts it placed in the second,
+// whose payment then reads no row for it.
+func TestDeletionDebt_AMessageAnEarlierPaymentDeletedTakesNoReply(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	maybeReplyIn(t, b, 3, "QUESTION", "REPLY THAT MAY HAVE GONE OUT")
+	storeTgIn(t, b, shopChat, 5, "MESSAGE 5")
+	deleteWhileReadFails(t, b, 5)
+	deleteWhileReadFails(t, b, 5)
+	require.Equal(t, 2, unreadRecords(b))
+	b.payDebts()
+	assert.False(t, storedAnywhere(t, b, "MESSAGE 5"))
+	assertReplyKept(t, b, "REPLY THAT MAY HAVE GONE OUT")
 }
