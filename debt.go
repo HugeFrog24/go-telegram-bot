@@ -159,7 +159,8 @@ func (b *Bot) owe(k convKey, op owedOp, ids []uint, w owedWrite) {
 			// A settle of the row owed meanwhile, its retry perhaps writing it
 			// live now, is owed aside instead, a record of its own: that
 			// retry cannot take it off (settleLocked), and the same tick
-			// writes it aside (resettled, P2).
+			// writes it aside (resettled, P2), or the next when the tick's
+			// cap leaves no room.
 			if settle := debt[owedKey{id: id, op: owedSettle}]; settle != nil && !settle.aside {
 				debt[owedKey{id: id, op: owedSettle}] = asideOf(settle)
 			}
@@ -178,7 +179,7 @@ func asideOf(settle *owedWrite) *owedWrite {
 // its debt now hides (an unread deletion's, owedViewer), aside, as owe does
 // for a delete: a record of its own, which a retry writing it live
 // meanwhile cannot take off (settleLocked), and the same tick writes aside
-// (resettled, P2).
+// (resettled, P2), or the next when the tick's cap leaves no room.
 func (b *Bot) asideCoveredSettles(k convKey) {
 	b.chatMemoriesMu.Lock()
 	defer b.chatMemoriesMu.Unlock()
@@ -415,8 +416,15 @@ func possiblyReplying(message Message, newest int, filedBefore uint) bool {
 // (sweepRows), the blanking of a row kept for its uploads' cleanup
 // (keepForFileCleanup, keptRowBlank), a strip of uploads the API no longer
 // has (stripRow), a sibling's delete for good (deleteSibling, hard),
-// /clear_hard's delete for good (hardDeleteScope), and the purges (an owed
-// purge's payment, deleteForGood). A message one of them takes off between
+// /clear_hard's delete for good (hardDeleteScope), the purges (an owed
+// purge's payment, deleteForGood), and the drop of a reply's row as it is
+// filed (settleFiledRow: its filing found stale, or wanted nowhere by a
+// clear that landed as it was filed). A trim that loses its
+// compare-and-set places less than it takes off: it reads the row again
+// and takes off what of gone the row stands for then (trimAlbumRowAsRead),
+// having placed what the rows showed as first read (placedBy), so a
+// message of gone recorded onto the row between the two reads goes
+// unplaced. A message one of them takes off between
 // a deletion's owe and its payment reads as no row's then: the payment may
 // take a possibly delivered reply for it that its handler, reading the rows
 // as the deletion came, would have kept; never more than a payment took
@@ -428,7 +436,11 @@ func possiblyReplying(message Message, newest int, filedBefore uint) bool {
 // take, filed before the deletion was owed and so before the clear. It is
 // not when a customer clears only their own messages (clearOwnMessages):
 // the bot's replies stay, and the payment may take one (the blind review's
-// P10). Each counts them before it writes: a payment that then reads no row
+// P10). Under the default roles that is the only /clear_hard a Business
+// chat sees: every sender there has the user role's scopes (hasScopeIn),
+// which hold history:clear_hard:own and not :any (createDefaultScopes), so
+// the whole-chat case needs that role given more. Each counts them before
+// it writes: a payment that then reads no row
 // for one reads placed after the rows (payUnread), and finds it there. It
 // takes chatMemoriesMu for writing, and under it returns at once unless k's
 // unread index names one of items (unreadIndex); otherwise it counts each
@@ -617,17 +629,23 @@ func (b *Bot) oweBuried(k convKey, gone map[int]bool) {
 // no row stands for), and keeps every other reply in the database. A reply
 // the hide took out of memory when it was owed (oweUnread) comes back at
 // the conversation's next load, unless a settle of it was owed (its row's
-// settling write had failed): the hide puts that settle aside
-// (asideCoveredSettles as the deletion is owed; settleNow as the settle is
-// paid), and a conversation's settles are paid before its unread deletions
-// (owedSettle before owedUnread), so the reply's row is written aside, and
-// nothing writes it live again: the reply stays out of every load, a
-// restart's too, though its row is kept, and what it answered stays marked
-// answered. What the model sees is what it saw before F1a (51d5a5e), whose
-// payment deleted the reply (the blind review's F2). A record of no message
-// (its rows were read, its possibly delivered replies could not be:
-// oweUnread) has its maybeBefore from the rows its handler read, and is paid
-// by it.
+// settling write had failed) and is written aside: a settle owed before
+// the hide is put aside as the deletion is owed (asideCoveredSettles), and
+// one owed after it as it is paid while the deletion is still owed
+// (settleNow), as when the tick reaches the conversation's settles before
+// its unread deletions (owedSettle before owedUnread: a build from the
+// conversation's start). Its row written aside, nothing writes it live
+// again: the reply stays out of every load, a restart's too, though its
+// row is kept, and what it answered stays marked answered; what the model
+// sees is then what it saw before F1a (51d5a5e), whose payment deleted the
+// reply (the blind review's F2). A tick that resumes after one of the
+// conversation's unread deletions (debtResume) pays those owed after it
+// before the conversation's settles: a settle owed after the hide and paid
+// once the deletion is writes the reply live, and the reply comes back at
+// the next load too (the scoped F1a round 2 review's N1). A record of no
+// message (its rows were read, its possibly delivered replies could not
+// be: oweUnread) has its maybeBefore from the rows its handler read, and
+// is paid by it.
 func (b *Bot) payUnread(ctx context.Context, k convKey, key owedKey, w *owedWrite) bool {
 	ids := slices.Sorted(maps.Keys(w.gone))
 	var rows []Message
@@ -729,28 +747,71 @@ func (b *Bot) owesLocked(k convKey) bool {
 	return false
 }
 
-// The bounds of a tidy tick's debt payments (N3). They run after the tick's
-// in-memory sweeps (sweepStateIn), and stop at the first payment that fails
-// (debtTickFailures), so a failing database costs a tick one payment
-// whatever is owed: one failing statement; a hard part's at most seven (its
-// soft delete and read, three tries of its cleanup records 50 ms apart, its
-// blanking, the purge of its rows that hold no upload); an unread
-// deletion's at most eight for a chunk (its rows' read and its possibly
-// delivered read, its soft delete, and its delete for good's three tries,
-// blanking and purge), and one trim more per album row it cuts. The next
-// tick starts after the payment that failed (or the last one made), so one
-// that always fails keeps no other from being paid.
-// The cap, debtTickStatements, counts payments: a tick makes at most 64,
-// each counting 1, but a trim or an unread deletion (debtUnit.cost) 2.
-// What each makes (P7, scoped RP5): a batch of deletionChunk (500) rows'
-// deletes or purges, one statement (so 32,000 rows a tick, and a debt of
-// 10,000 rows owed a delete and a purge each, 40 batches, in one tick); a
-// batch owed for good (a /clear_hard's sibling) four, and one more per 100
-// uploads its rows hold (500 rows of 10 uploads each, about 55); a settle
-// one transaction of two; a trim three or four; an unread deletion its
-// reads (its rows, one per 500 ids, and its possibly delivered replies),
-// one trim per album row it cuts, its soft delete and its delete for good
-// (as a batch owed for good: about four, and one more per 100 uploads).
+// The bounds of a tidy tick's debt payments (N3; HC2-53). They run after
+// the tick's in-memory sweeps (sweepStateIn), and stop at the first payment
+// that fails (debtTickFailures), so a failing database costs a tick one
+// payment whatever is owed. A payment fails on any write of it that fails,
+// a trim's included since HC2-55 (paidUnlessBroken); at its worst its reads
+// work and its last write fails. Its statements then, for a chunk of
+// deletionChunk (500) rows or messages, with V for a bot that may hold
+// videos (mayHoldVideos: each read of a deletion's videos is 1 statement,
+// and 2 more when it finds some, their records made tombstones and their
+// conversation's older tombstones deleted) and U for one more per 100
+// uploads past the first 100 on each try of a cleanup record
+// (queueFileCleanups' batches):
+//   - a delete or a purge: 1 (a purge that goes through then reads its
+//     rows' videos: 1 to 3 more with V);
+//   - a settle: one transaction of 2;
+//   - a batch owed for good (a hard part: a /clear_hard's sibling, or rows
+//     kept for uploads whose cleanup records were lost, HC2-55): 7, its
+//     soft delete and read, three tries of its cleanup records 50 ms apart
+//     (+U), its blanking, and the purge of its rows that hold no upload;
+//     1 to 3 more with V;
+//   - a trim: 2, its row's read and its trim, 1 to 3 more with V; one that
+//     leaves its row nothing takes the row whole: 6, its read, its soft
+//     delete, three tries of its cleanup records (+U), its blanking or its
+//     purge; 2 to 6 more with V;
+//   - an unread deletion: 8 when it trims no album, its rows' read and its
+//     possibly delivered read, its soft delete, and its delete for good's
+//     three tries (+U), blanking and purge (7 for a buried deletion's
+//     record, oweBuried, which makes no possibly delivered read); once it
+//     trims A album rows, A more, and three tries of the records of the
+//     uploads those trims took out (compensatingDelete): 11 + A (10 + A
+//     for a buried one); 2 to 6 more with V.
+//
+// Each payment's cleanup records that cannot be stored pause it twice, 50
+// ms each: two pauses, four for an unread deletion whose trims took
+// uploads out too. The records of the uploads a trim took out of an album
+// do not fail its payment: those uploads are held by no row, so no row's
+// delete can be owed for them (brokenWrites). A trim that keeps its row's
+// other items, or an unread deletion that only trims, goes through with
+// its trims written and those records lost, after up to 5 statements (+U,
+// 1 to 3 more with V) and two pauses for a trim; a database that refuses
+// only those records costs a tick up to 32 such payments (the cap, by
+// their weight). A trim whose compare-and-set loses to another writer
+// reads and tries again (trimAttempts): contention, not failure. The
+// next tick starts after the payment that failed (or the last one made),
+// so one that always fails keeps no other from being paid. The
+// restorations off the tick, the one an unread deletion's payment starts
+// (handRepliesDeletedLater) and the retries of those whose reads failed
+// (retryHandReplies, handReplyRetriesPerTick conversations a tick), run on
+// background jobs, and the tick counts none of their reads, writes or
+// turns.
+// The cap, debtTickStatements, weighs payments (debtUnit.cost), not their
+// statements: a tick makes payments weighing at most 64 in all, each 1, but
+// a trim or an unread deletion 2. What each makes when it goes through (P7,
+// scoped RP5): a batch of deletionChunk rows' deletes or purges, one
+// statement (so 32,000 rows a tick, and a debt of 10,000 rows owed a delete
+// and a purge each, 40 batches, in one tick); a batch owed for good up to
+// five, its soft delete and read, the store of its cleanup records (+U),
+// its blanking and its purge (500 rows of 10 uploads each, about 55), 1 to
+// 3 more with V; a settle one transaction of two; a trim two to four, its
+// read and its trim, the record of the uploads it took out (+U), and the
+// close of their upload journal entries the bot still holds, 1 to 3 more
+// with V; an unread deletion its reads (its rows, and its possibly
+// delivered replies), one trim per album row it cuts and their uploads'
+// record, its soft delete, and its delete for good (as a batch owed for
+// good), 2 to 6 more with V.
 const (
 	debtTickFailures   = 1
 	debtTickStatements = 64
@@ -793,7 +854,11 @@ type debtUnit struct {
 	w   *owedWrite
 }
 
-// cost is how many statements u counts for against the tick's cap.
+// cost is u's weight against the tick's cap (debtTickStatements): 2 for a
+// trim or an unread deletion, which read before they write, 1 for the
+// rest. It is a weight, not the statements u makes: a payment may make
+// several times its weight (the bounds above: an unread deletion's 7 to 17
+// as it fails, A and U aside).
 func (u debtUnit) cost() int {
 	switch u.pos.op {
 	case owedTrim:

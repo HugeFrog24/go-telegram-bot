@@ -290,8 +290,12 @@ const (
 // returns the last failure, logged with their count: those deletes are then
 // recorded nowhere. A row deleted for good that keeps their uploads is owed
 // a delete for good by its caller, which the tidy tick tries again every
-// minute (deleteForGood, HC2-55); a compensating delete's uploads, held by
-// no row, are left to the reconcile (takeJournal).
+// minute (deleteForGood, HC2-55). A compensating delete's uploads are held
+// by no row: one an open upload journal entry still names (an upload whose
+// outcome the bot never recorded) is left to the reconcile (takeJournal),
+// which deletes only those; an album's photos a trim took out, whose
+// entries closed as the album was recorded (unless that close failed), are
+// deleted by nothing but their expiry, if they have one.
 func (b *Bot) recordCleanups(later []FileCleanup) error {
 	var err error
 	for attempt := range recordCleanupAttempts {

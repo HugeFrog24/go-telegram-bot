@@ -17,11 +17,13 @@ import (
 
 // N3 (H-B2 r3, blind r2 #3, scoped SR2-2): a tidy tick's debt payments are
 // bounded. They run after the in-memory sweeps; they stop at the first
-// write that fails (debtTickFailures), so a failing database costs a tick
-// one statement whatever the debt; the next tick starts after the write
-// that failed, so none starves the others; owed deletes and purges go in
-// batches of deletionChunk rows, at most debtTickStatements statements a
-// tick; and they end with the context of the tick, the bot's.
+// payment that fails (debtTickFailures), so a failing database costs a
+// tick one payment whatever the debt (an owed delete's: one statement; the
+// others' are in debt.go's bounds comment); the next tick starts after the
+// payment that failed, so none starves the others; owed deletes and purges
+// go in batches of deletionChunk rows, one statement each, payments
+// weighing at most debtTickStatements a tick (each 1); and they end with
+// the context of the tick, the bot's.
 
 // countDeletes counts, from now on, the deletes of messages, failing them
 // while fail says so, in a callback before their transactions.
@@ -62,7 +64,8 @@ func rowIDs(first, n int) []uint {
 	return ids
 }
 
-// A failing database costs a tick one statement, however much is owed.
+// A failing database costs a tick one statement when it owes deletes,
+// however many.
 func TestDebtPay_AFailingDatabaseCostsATickOneStatement(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _ := historyTestBot(t, nil)
 	_ = captureInfo(t)
@@ -94,8 +97,9 @@ func TestDebtPay_AWriteThatAlwaysFailsStarvesNoOther(t *testing.T) { //NOSONAR g
 }
 
 // Owed deletes and purges go in batches of deletionChunk rows, one
-// statement each, at most debtTickStatements a tick: a debt of 10,000 rows
-// owed a delete and a purge each is paid in one tick of 40 statements.
+// statement each, each weighing 1 against the tick's cap
+// (debtTickStatements): a debt of 10,000 rows owed a delete and a purge
+// each is paid in one tick of 40 statements.
 func TestDebtPay_DeletesAndPurgesGoInBatches(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _ := historyTestBot(t, nil)
 	_ = captureInfo(t)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -194,20 +195,32 @@ func TestDeletionDebt_AnyWriteOfAnUnreadPaymentFailingEndsTheTick(t *testing.T) 
 }
 
 // diskFull fails every write of messages and file_cleanups, as a full disk
-// would, until lift, and counts every statement from now on (stmts).
+// would, until lift, and counts every statement from now on (stmts), raw
+// ones and row reads included.
 func diskFull(t *testing.T, b *Bot) (stmts *atomic.Int32, lift func()) {
+	t.Helper()
+	return failingWrites(t, b, "messages", "file_cleanups")
+}
+
+// failingWrites fails every write of the tables named, until lift, and
+// counts every statement from now on (stmts), raw ones and row reads
+// included.
+func failingWrites(t *testing.T, b *Bot, tables ...string) (stmts *atomic.Int32, lift func()) {
 	t.Helper()
 	stmts = new(atomic.Int32)
 	fail := func(tx *gorm.DB) {
 		stmts.Add(1)
-		if tx.Statement.Table == "messages" || tx.Statement.Table == "file_cleanups" {
+		if slices.Contains(tables, tx.Statement.Table) {
 			_ = tx.AddError(errors.New("database or disk is full"))
 		}
 	}
+	count := func(*gorm.DB) { stmts.Add(1) }
 	require.NoError(t, b.db.Callback().Create().Before("gorm:begin_transaction").Register("test:disk_full_c", fail))
 	require.NoError(t, b.db.Callback().Update().Before("gorm:begin_transaction").Register("test:disk_full_u", fail))
 	require.NoError(t, b.db.Callback().Delete().Before("gorm:begin_transaction").Register("test:disk_full_d", fail))
-	require.NoError(t, b.db.Callback().Query().Before("gorm:query").Register("test:disk_full_q", func(*gorm.DB) { stmts.Add(1) }))
+	require.NoError(t, b.db.Callback().Query().Before("gorm:query").Register("test:disk_full_q", count))
+	require.NoError(t, b.db.Callback().Raw().Before("gorm:raw").Register("test:disk_full_r", count))
+	require.NoError(t, b.db.Callback().Row().Before("gorm:row").Register("test:disk_full_w", count))
 	var once sync.Once
 	lift = func() {
 		once.Do(func() {
@@ -219,6 +232,105 @@ func diskFull(t *testing.T, b *Bot) (stmts *atomic.Int32, lift func()) {
 	t.Cleanup(func() {
 		lift()
 		_ = b.db.Callback().Query().Remove("test:disk_full_q")
+		_ = b.db.Callback().Raw().Remove("test:disk_full_r")
+		_ = b.db.Callback().Row().Remove("test:disk_full_w")
 	})
 	return stmts, lift
+}
+
+// HC2-53 with HC2-32's count: the bounds the debt's comment states (the
+// bounds of a tidy tick's debt payments, debt.go; README) for a payment
+// that fails, with videos on, its reads working: V, each read of a
+// deletion's videos 1 statement and 2 more when it finds some.
+
+// videosOn turns b's video on, its store in a temp directory.
+func videosOn(t *testing.T, b *Bot) {
+	t.Helper()
+	b.videoRoot = t.TempDir()
+	cfg := VideoConfig{}.withDefaults()
+	b.video = &cfg
+	require.True(t, b.mayHoldVideos())
+}
+
+// videoOfRow saves a video in conversation k, from Telegram message tgID,
+// linked to row.
+func videoOfRow(t *testing.T, b *Bot, k convKey, tgID int, row uint) {
+	t.Helper()
+	v := saveTestVideo(t, b, k, tgID, 64)
+	require.NoError(t, b.linkVideoToMessage(v.ID, row))
+}
+
+// unreadAtItsBound owes, in conversation k, an unread deletion of an album
+// row's item 11 (its other, 10, kept: a trim that takes an upload out), a
+// photo row's 20 (taken whole, its upload with it), a text row's 21 (taken
+// whole, no upload: its purge) and 30, which no row stands for (the
+// possibly delivered read); the videos of 11 and 20 found by their
+// messages, and one of no message (0) linked to 21's row by the row alone
+// (a video's message is its row's, or 0: linkVideoToMessage).
+func unreadAtItsBound(t *testing.T, b *Bot, k convKey) {
+	t.Helper()
+	album := photoRowIn(t, b, k, "ALBUM", []int{10, 11}, fmt.Sprintf("fa10-%d", k.chatID), fmt.Sprintf("fa11-%d", k.chatID))
+	photo := photoRowIn(t, b, k, "PHOTO 20", []int{20}, fmt.Sprintf("f20-%d", k.chatID))
+	text := photoRowIn(t, b, k, "TEXT 21", []int{21})
+	videoOfRow(t, b, k, 11, album.ID)
+	videoOfRow(t, b, k, 20, photo.ID)
+	videoOfRow(t, b, k, 0, text.ID)
+	b.owe(k, owedUnread, []uint{0}, owedWrite{gone: map[int]bool{11: true, 20: true, 21: true, 30: true}})
+}
+
+// An unread deletion that trims an album row (A = 1) and takes whole a row
+// holding an upload: at most 11 + A, and 6 more for V, as the disk fills
+// or as only its cleanup records are refused (its last writes failing:
+// the bound itself); the tick ends there, the next conversation's waits.
+func TestDeletionDebt_AFailingUnreadPaymentWithVideosKeepsItsStatedBound(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const bound = 11 + 1 + 6 // 11 + A, A = 1; V: 2 to 6
+	for _, fixture := range []struct {
+		name   string
+		tables []string
+	}{
+		{"a full disk", []string{"messages", "file_cleanups"}},
+		{"its cleanup records refused", []string{"file_cleanups"}},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			b, _ := historyTestBot(t, newAnthropicStub(t))
+			_ = captureInfo(t)
+			_ = captureErrors(t)
+			videosOn(t, b)
+			first, next := convKey{businessConnectionID: "bc1", chatID: 32000}, convKey{businessConnectionID: "bc1", chatID: 32001}
+			unreadAtItsBound(t, b, first)
+			unreadAtItsBound(t, b, next)
+			stmts, _ := failingWrites(t, b, fixture.tables...)
+			assert.Zero(t, b.payDebts(), "the payment fails")
+			t.Logf("one tick: %d statements", stmts.Load())
+			assert.LessOrEqual(t, int(stmts.Load()), bound, "one payment's statements, at most its bound")
+			assert.Equal(t, 1, unreadRecords(b), "the tick ended after the first: the next waits")
+		})
+	}
+}
+
+// An owed trim that leaves its row nothing (it takes the row whole, its
+// upload with it), paid as the disk fills: at most 6, and 6 more for V; the
+// tick ends there, the next trim waits.
+func TestDebt_AFailingOwedTrimWithVideosKeepsItsStatedBound(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const bound = 6 + 6 // V: 2 to 6
+	b, _ := historyTestBot(t, newAnthropicStub(t))
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	videosOn(t, b)
+	rows := make(map[convKey]uint)
+	for c := range 2 {
+		k := convKey{businessConnectionID: "bc1", chatID: int64(33000 + c)}
+		row := photoRowIn(t, b, k, "TRIMMED", []int{19}, fmt.Sprintf("ft19-%d", c))
+		videoOfRow(t, b, k, 19, row.ID)
+		videoOfRow(t, b, k, 0, row.ID) // of no message: found by its row alone
+		b.owe(k, owedTrim, []uint{row.ID}, owedWrite{gone: map[int]bool{19: true}})
+		rows[k] = row.ID
+	}
+	stmts, _ := diskFull(t, b)
+	assert.Zero(t, b.payDebts(), "the payment fails")
+	t.Logf("one tick: %d statements", stmts.Load())
+	assert.LessOrEqual(t, int(stmts.Load()), bound, "one payment's statements, at most its bound")
+	first, next := convKey{businessConnectionID: "bc1", chatID: 33000}, convKey{businessConnectionID: "bc1", chatID: 33001}
+	assert.True(t, owedRecord(t, b, first, rows[first], owedDelete).hard, "its row's delete owed for good")
+	assert.True(t, owesOnto(b, next, rows[next], owedTrim), "the tick ended after the first: the next waits")
 }
