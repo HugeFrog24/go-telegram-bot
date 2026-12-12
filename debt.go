@@ -81,9 +81,13 @@ type owedKey struct {
 // when a write took them off it, or took the row away, after the deletion
 // was owed (placeOwed):
 // its payment counts them as placed though no row stands for them by then
-// (payUnread). It is the one field written after the record is filed,
-// under chatMemoriesMu for writing, and read under it (unplacedOf); the
-// others stay as filed.
+// (payUnread). They count as placed before the write, whether or not it
+// goes through: that is safe, as a row stood for them after the deletion
+// was owed either way. A write that fails leaves the row standing for them
+// in the database; a deletion's that fails is owed in its turn (M2), and
+// its row stands until that is paid. It is the one field written after the
+// record is filed, under chatMemoriesMu for writing, and read under it
+// (unplacedOf); the others stay as filed.
 type owedWrite struct {
 	hard        bool
 	gone        map[int]bool
@@ -107,7 +111,10 @@ type owedWrite struct {
 // (gone) and its own bounds (maybeBefore, filedBefore), which a merge would
 // widen, taking at its payment a possibly delivered reply that neither
 // deletion could be (one filed between them). Within a conversation, unread
-// deletions are then paid in the order they were owed. k's unread index
+// deletions are then paid in the order they were owed, except that a
+// payment that fails ends the tick and the next resumes after it
+// (debtResume): those owed after it are then paid first, and it again once
+// the ticks come round to it. k's unread index
 // (unreadIndex) changes with it: a record replaced goes out of it before
 // its successor goes in.
 func (b *Bot) owe(k convKey, op owedOp, ids []uint, w owedWrite) {
@@ -246,8 +253,12 @@ func (b *Bot) settleLocked(k convKey, key owedKey, w *owedWrite) bool {
 // cap. One that dropped records would break P1 (an unread deletion is
 // never dropped) and D4 (a deleted message goes for good); one that merged
 // them would widen their bounds (HC2-49). Its memory grows with the
-// messages the records name, a few tens of bytes each; what a view costs
-// does not.
+// messages the records name and with their hides: 136 bytes for a record of
+// one message with a hide, 84 for one without (the index alone, beside some
+// 800 bytes of the record itself; measured at c9ac09e on 2026-12-12 over
+// 100,000 such records). What a row's view costs does not grow with the
+// messages the records name; a possibly delivered reply's view looks at
+// every hide (hidesReply), so it grows with the records that have one.
 type unreadIndex struct {
 	names map[int][]uint
 	gone  map[int]bool
@@ -397,13 +408,31 @@ func possiblyReplying(message Message, newest int, filedBefore uint) bool {
 // deletion's application (applyDeletionOnce: its handler's, a payment's,
 // and those by tombstones, discardIfDeleted; every message of a row it
 // takes whole, placedBy), and the blanking of an album's first item
-// (blankDeletedArrival). Each counts them before it writes: a payment that
-// then reads no row for one reads placed after the rows (payUnread), and
-// finds it there. It takes chatMemoriesMu for writing, and under it
-// returns at once unless k's unread index names one of items
-// (unreadIndex); otherwise it counts each in the records that name it
-// (unreadIndex.names) and touches no other: what it costs grows with
-// items and the records that name them, not with k's debt.
+// (blankDeletedArrival). Of the writes that take a message off a row, or a
+// row away, only these place; the others do not: retention's sweep
+// (sweepRows), the blanking of a row kept for its uploads' cleanup
+// (keepForFileCleanup, keptRowBlank), a strip of uploads the API no longer
+// has (stripRow), a sibling's delete for good (deleteSibling, hard),
+// /clear_hard's delete for good (hardDeleteScope), and the purges (an owed
+// purge's payment, deleteForGood). A message one of them takes off between
+// a deletion's owe and its payment reads as no row's then: the payment may
+// take a possibly delivered reply for it that its handler, reading the rows
+// as the deletion came, would have kept; never more than a payment took
+// before F1a (51d5a5e), whose bound was every message the deletion named
+// that was not the bot's own, bar a message noted the bot's own or refused
+// only after its deletion was owed (owedWrite.own). /clear_hard is moot
+// here when it clears a Business chat whole (clearWholeChat): its reach
+// takes the possibly delivered replies too, every one the payment could
+// take, filed before the deletion was owed and so before the clear. It is
+// not when a customer clears only their own messages (clearOwnMessages):
+// the bot's replies stay, and the payment may take one (the blind review's
+// P10). Each counts them before it writes: a payment that then reads no row
+// for one reads placed after the rows (payUnread), and finds it there. It
+// takes chatMemoriesMu for writing, and under it returns at once unless k's
+// unread index names one of items (unreadIndex); otherwise it counts each
+// in the records that name it (unreadIndex.names) and touches no other:
+// what it costs grows with items and the records that name them, not with
+// k's debt.
 func (b *Bot) placeOwed(k convKey, items ...int) {
 	if len(items) == 0 {
 		return
@@ -568,9 +597,18 @@ func (b *Bot) oweBuried(k convKey, gone map[int]bool) {
 // (README: a deletion takes a possibly delivered reply only for a message
 // no row stands for), and keeps every other reply in the database. A reply
 // the hide took out of memory when it was owed (oweUnread) comes back at
-// the conversation's next load. A record of no message (its rows were
-// read, its possibly delivered replies could not be: oweUnread) has its
-// maybeBefore from the rows its handler read, and is paid by it.
+// the conversation's next load, unless a settle of it was owed (its row's
+// settling write had failed): the hide puts that settle aside
+// (asideCoveredSettles as the deletion is owed; settleNow as the settle is
+// paid), and a conversation's settles are paid before its unread deletions
+// (owedSettle before owedUnread), so the reply's row is written aside, and
+// nothing writes it live again: the reply stays out of every load, a
+// restart's too, though its row is kept, and what it answered stays marked
+// answered. What the model sees is what it saw before F1a (51d5a5e), whose
+// payment deleted the reply (the blind review's F2). A record of no message
+// (its rows were read, its possibly delivered replies could not be:
+// oweUnread) has its maybeBefore from the rows its handler read, and is paid
+// by it.
 func (b *Bot) payUnread(ctx context.Context, k convKey, key owedKey, w *owedWrite) bool {
 	ids := slices.Sorted(maps.Keys(w.gone))
 	var rows []Message
@@ -733,7 +771,10 @@ func (u debtUnit) cost() int {
 // that does not fit. It builds them one conversation at a time, in order,
 // and stops there: a tick no longer builds and sorts every record of every
 // conversation, which at 200,000 records took 10.5 to 73.9 ms under the
-// read lock (HC2-54, measured at 51d5a5e on 2026-12-12). A conversation it
+// read lock (HC2-54, measured at 51d5a5e on 2026-12-12). It still sorts the
+// keys of every conversation that owes, each tick: a debt of one record in
+// each of 200,000 conversations took 46 ms a build (the blind review's
+// measure at 6d56dae, on Linux; 133 ms at 51d5a5e). A conversation it
 // reaches it builds whole and sorts, its delete and purge batches made
 // over all its rows (convUnitsLocked), as the whole build did. The caller
 // holds chatMemoriesMu.
