@@ -158,8 +158,8 @@ func failCleanupRecords(t *testing.T, b *Bot, n int) {
 // Scoped M4 inverted: a /clear_hard whose upload delete fails records it
 // for the cleanup job, trying the store again when it fails; only when no
 // try stores it does the confirmation say no more than that the file could
-// not be deleted: nothing will retry it soon. The row keeps its id, for a
-// later sweep or clear.
+// not be deleted. The row keeps its id, and its delete for good is owed
+// (HC2-55: ...AnUnrecordedDeleteIsTriedAgainByTheTick).
 func TestClearHard_AnUnrecordedDeleteIsNotPromised(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	member := &models.User{ID: 8705, Username: "member"}
 	chat := models.Chat{ID: member.ID, Type: models.ChatTypePrivate}
@@ -191,6 +191,41 @@ func TestClearHard_AnUnrecordedDeleteIsNotPromised(t *testing.T) { //NOSONAR go:
 			assert.False(t, storedAnywhere(t, b, "a photo"))
 		})
 	}
+}
+
+// HC2-55: a /clear_hard whose upload delete fails, and whose cleanup record
+// cannot be stored either, says so as before (the confirmation is
+// unchanged), and owes the row it keeps a delete for good: the next tick,
+// the records going through, records the upload for the cleanup job. At
+// 742b9e3 nothing was owed, and nothing retried it.
+func TestClearHard_AnUnrecordedDeleteIsTriedAgainByTheTick(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	member := &models.User{ID: 8706, Username: "member"}
+	chat := models.Chat{ID: member.ID, Type: models.ChatTypePrivate}
+	stub := newAnthropicStub(t, candleFarmStream())
+	b, tg := historyTestBot(t, stub)
+	liftFilesPace(b)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	serveTelegramFiles(t, b.tgBot.(*MockTelegramClient), nil)
+	sendPhotoIn(t, b, chat, member, 10, "a photo")
+	row := storedRow(t, b, member.ID, "a photo")
+	stub.failDeletesOf("file_stub")
+	failCleanupRecords(t, b, recordCleanupAttempts)
+
+	sent := len(tg.sent())
+	b.handleUpdate(context.Background(), nil, commandUpdateIn(chat, 20, member, "/clear_hard"))
+	waitAllIdle(t, b)
+
+	assert.Equal(t, []string{clearedNotice + lostOne}, sentTexts(tg.sent)[sent:], "the confirmation as before")
+	assert.Empty(t, pendingDeletes(t, b), "not recorded yet")
+	k := chatKey(member.ID)
+	assert.True(t, owedRecord(t, b, k, row.ID, owedDelete).hard, "its delete owed for good")
+	b.payDebts()
+	assert.False(t, owes(b, k), "paid")
+	due := pendingDeletes(t, b)
+	require.Len(t, due, 1, "recorded for the cleanup job by the tick")
+	assert.Equal(t, "file_stub", due[0].FileID)
+	assert.Equal(t, row.ID, albumRow(t, b, row.ID).ID, "the row kept for it")
 }
 
 // Every step of each /clear_hard form reports its pending deletes: the

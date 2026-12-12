@@ -439,9 +439,14 @@ func keepNotes(m *Message, row Message, gone map[int]bool) (stray bool) {
 // (inlineFilesWait each, up to 10 s): the photos the trim took out, then
 // the rows it deletes whole. stored is the rows' JSON columns as read, by
 // id, for the trims' first compare (storedOrWritten): nil, or a row it
-// lacks, as the bot writes them.
+// lacks, as the bot writes them. A row kept for uploads whose cleanup
+// records could not be stored (brokenWrites.unrecorded) is owed a delete
+// for good, as the debt's payment owes it (payUnread): the tidy tick
+// records them (payHardPart), and the cleanup job then deletes the uploads
+// and the row (HC2-55). What else failed is owed in its turn.
 func (b *Bot) applyDeletion(ctx context.Context, k convKey, gone map[int]bool, rows []Message, stored map[uint]storedJSON) {
-	failed, _ := b.applyDeletionOnce(ctx, k, gone, rows, stored) // what else failed is owed in its turn, as before
+	failed, broken := b.applyDeletionOnce(ctx, k, gone, rows, stored)
+	b.owe(k, owedDelete, broken.unrecorded, owedWrite{hard: true})
 	for _, row := range failed {
 		b.reapplyTombstones(ctx, k, row)
 	}
@@ -450,7 +455,9 @@ func (b *Bot) applyDeletion(ctx context.Context, k convKey, gone map[int]bool, r
 // reapplyTombstones applies to album row, whose trim failed, the deletions
 // that left a tombstone for its messages, to the row as it is now, once, as
 // discardIfDeleted applies them to a row stored late: the deleted photos do
-// not stay because one trim gave up. A second failure is logged by ids.
+// not stay because one trim gave up. A second failure is logged by ids. A
+// row kept for uploads whose cleanup records could not be stored is owed a
+// delete for good, as applyDeletion owes it (HC2-55).
 func (b *Bot) reapplyTombstones(ctx context.Context, k convKey, row Message) {
 	now, stored, err := readStored(b.db.Unscoped().Where("id = ?", row.ID).Limit(1))
 	if err != nil {
@@ -464,7 +471,9 @@ func (b *Bot) reapplyTombstones(ctx context.Context, k convKey, row Message) {
 	if len(gone) == 0 {
 		return
 	}
-	if failed, _ := b.applyDeletionOnce(ctx, k, gone, now, stored); len(failed) > 0 {
+	failed, broken := b.applyDeletionOnce(ctx, k, gone, now, stored)
+	b.owe(k, owedDelete, broken.unrecorded, owedWrite{hard: true})
+	if len(failed) > 0 {
 		ErrorLogger.Printf("[%s] album row %d in chat %v still holds deleted messages %v", b.config.ID, row.ID, k, slices.Sorted(maps.Keys(gone)))
 	}
 }
@@ -527,9 +536,10 @@ func (b *Bot) applyDeletionOnce(ctx context.Context, k convKey, gone map[int]boo
 	b.dropVideosOfItems(k, gone, "their messages were deleted")
 	b.compensatingDelete(ctx, 0, lost) // their album's trim took them out of its row
 	// What it leaves undone is logged, and its purge owed; a lost upload
-	// record is reported (broken.unrecorded), for the debt's payment to owe
-	// (payUnread); for the other callers it is SR3-8's pre-existing part
-	// (H-C), as before.
+	// record is reported (broken.unrecorded), for its caller to owe the
+	// rows holding it a delete for good (HC2-55): applyDeletion,
+	// reapplyTombstones, and the debt's payments (payUnread, payOwed's
+	// trim).
 	undone, err := b.hardDeleteRows(ctx, whole)
 	if err != nil || len(undone.lost) > 0 || undone.unblanked {
 		broken.any = true
@@ -542,7 +552,8 @@ func (b *Bot) applyDeletionOnce(ctx context.Context, k convKey, gone map[int]boo
 // whether any did (a trim, the soft delete, the delete for good, a
 // blanking), each owed or retried in its turn, and the rows kept for
 // uploads whose cleanup records could not be stored (unrecorded), which
-// nothing owes yet. An album's photos its trim took out whose records fail
+// applyDeletionOnce does not owe: its caller owes them a delete for good
+// (HC2-55). An album's photos its trim took out whose records fail
 // are held by no row, and the reconcile finds them (unrecordedUploads).
 type brokenWrites struct {
 	any        bool
@@ -815,8 +826,10 @@ func (b *Bot) deleteFromMemory(k convKey, gone map[int]bool, wholeIDs []uint) {
 // (keepForFileCleanup), for the cleanup job to finish (FileCleanup).
 //
 // It returns what it left undone (deleteForGood's undeleted) and its
-// error, for the debt's payment (payHardPart, P5); its other callers go on
-// as before.
+// error: the debt's payment fails on a part left undone (payHardPart, P5);
+// a deletion's application (applyDeletionOnce) and deleteSibling owe a row
+// kept for an upload whose cleanup record was lost a delete for good
+// (HC2-55).
 func (b *Bot) hardDeleteRows(ctx context.Context, rows []Message) (undeleted, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), compensatingDeleteTimeout)
 	defer cancel()

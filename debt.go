@@ -656,6 +656,20 @@ func (b *Bot) payUnread(ctx context.Context, k convKey, key owedKey, w *owedWrit
 	// (handleDeletedBusinessMessages): a write that failed is owed, and
 	// does not hold the restoration back.
 	b.handRepliesDeletedLater(ctx, k, handRepliesOf(rows))
+	return b.paidUnlessBroken(k, key, w, broken)
+}
+
+// paidUnlessBroken ends the payment of w, owed onto conversation k under
+// key, by a deletion's application (payUnread, payOwed's trim), and reports
+// whether all of it went through: none of its writes failed (broken). When
+// one did, that write is owed in its turn (applyDeletionOnce), and a row
+// kept for uploads whose cleanup records could not be stored is owed a
+// delete for good (broken.unrecorded, HC2-55), which a later tick records
+// (payHardPart); w itself is then taken off k's debt unless it was owed
+// again meanwhile (settleLocked: a trim that failed owes itself again,
+// another record), so it is not paid twice, and it reports false, which
+// ends the tick (debtTickFailures).
+func (b *Bot) paidUnlessBroken(k convKey, key owedKey, w *owedWrite, broken brokenWrites) bool {
 	if !broken.any {
 		return true
 	}
@@ -1035,7 +1049,10 @@ func (b *Bot) settleUnit(u debtUnit) int {
 
 // payOwed writes the write w owed onto a row of conversation k again, and
 // reports whether it went through: a delete or a purge as a batch of one
-// (payUnit).
+// (payUnit); a trim, as an unread deletion is, only when every write of
+// its application did (paidUnlessBroken): a trim that takes its row whole
+// whose soft delete, delete for good or blanking fails, or whose uploads'
+// cleanup records cannot be stored, fails, and ends the tick (HC2-55).
 func (b *Bot) payOwed(ctx context.Context, k convKey, key owedKey, w *owedWrite) bool {
 	switch key.op {
 	case owedDelete, owedPurge:
@@ -1058,8 +1075,8 @@ func (b *Bot) payOwed(ctx context.Context, k convKey, key owedKey, w *owedWrite)
 		if len(gone) == 0 {
 			return true
 		}
-		failed, _ := b.applyDeletionOnce(queuedFiles(ctx), k, gone, rows, stored)
-		return len(failed) == 0
+		_, broken := b.applyDeletionOnce(queuedFiles(ctx), k, gone, rows, stored)
+		return b.paidUnlessBroken(k, key, w, broken) // as payUnread's: any write failing fails it (HC2-55)
 	case owedSettle:
 		return b.settleRow(ctx, k, key.id, b.settleNow(k, key.id, *w)) == nil
 	case owedUnread:

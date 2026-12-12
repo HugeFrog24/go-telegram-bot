@@ -288,7 +288,10 @@ const (
 // recordCleanups stores the deletes that failed for the cleanup job, trying
 // again, recordCleanupAttempts times in all, when the store fails. It
 // returns the last failure, logged with their count: those deletes are then
-// recorded nowhere, and nothing retries them soon.
+// recorded nowhere. A row deleted for good that keeps their uploads is owed
+// a delete for good by its caller, which the tidy tick tries again every
+// minute (deleteForGood, HC2-55); a compensating delete's uploads, held by
+// no row, are left to the reconcile (takeJournal).
 func (b *Bot) recordCleanups(later []FileCleanup) error {
 	var err error
 	for attempt := range recordCleanupAttempts {
@@ -419,7 +422,10 @@ func requestedFiles(messages []anthropic.BetaMessageParam) []string {
 // clear reaches (clearReach), rows soft-deleted before included, with their
 // Files API files. The rows are soft-deleted first, then their files
 // deleted, then the rows hard-deleted (deleteForGood). It returns the files
-// that could not be deleted yet (undeleted).
+// that could not be deleted yet (undeleted). A row kept for an upload whose
+// cleanup record could not be stored (undeleted.lost) is owed a delete for
+// good in its conversation, which the tidy tick records (payHardPart,
+// HC2-55).
 func (b *Bot) hardDeleteScope(ctx context.Context, reach clearReach, query string, args ...interface{}) (pending undeleted, err error) {
 	scope := func() *gorm.DB { return reach.rows(b.db.Where(query, args...)) }
 	var rows []Message
@@ -433,6 +439,11 @@ func (b *Bot) hardDeleteScope(ctx context.Context, reach clearReach, query strin
 		return undeleted{}, fmt.Errorf("soft delete: %w", err)
 	}
 	pending, err = b.deleteForGood(ctx, rows)
+	if len(pending.lost) > 0 {
+		for _, row := range rows {
+			b.owe(row.conv(), owedDelete, rowsHolding([]Message{row}, pending.lost), owedWrite{hard: true})
+		}
+	}
 	if err != nil {
 		return pending, fmt.Errorf("hard delete: %w", err)
 	}
@@ -448,8 +459,11 @@ func (b *Bot) hardDeleteScope(ctx context.Context, reach clearReach, query strin
 // wait, are recorded for the cleanup job, which deletes the row once its
 // uploads are gone (FileCleanup). It returns the files whose deletes are
 // pending or queued so, or lost when even their record could not be
-// stored: the row then keeps their ids all the same, for a later sweep or
-// clear to find.
+// stored: the row then keeps their ids all the same, and its caller owes
+// it a delete for good, whose payment the tidy tick tries every minute
+// until the records are stored (payHardPart; HC2-55: the debt is kept in
+// memory, so a restart before then leaves the row for a later sweep or
+// clear to find).
 //
 // The rows' videos go too, whatever becomes of their uploads (A3): a row
 // kept for its uploads is a deleted message all the same. That is best

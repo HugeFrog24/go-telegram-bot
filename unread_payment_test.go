@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -190,4 +191,34 @@ func TestDeletionDebt_AnyWriteOfAnUnreadPaymentFailingEndsTheTick(t *testing.T) 
 			assert.Zero(t, owedTotal(b))
 		})
 	}
+}
+
+// diskFull fails every write of messages and file_cleanups, as a full disk
+// would, until lift, and counts every statement from now on (stmts).
+func diskFull(t *testing.T, b *Bot) (stmts *atomic.Int32, lift func()) {
+	t.Helper()
+	stmts = new(atomic.Int32)
+	fail := func(tx *gorm.DB) {
+		stmts.Add(1)
+		if tx.Statement.Table == "messages" || tx.Statement.Table == "file_cleanups" {
+			_ = tx.AddError(errors.New("database or disk is full"))
+		}
+	}
+	require.NoError(t, b.db.Callback().Create().Before("gorm:begin_transaction").Register("test:disk_full_c", fail))
+	require.NoError(t, b.db.Callback().Update().Before("gorm:begin_transaction").Register("test:disk_full_u", fail))
+	require.NoError(t, b.db.Callback().Delete().Before("gorm:begin_transaction").Register("test:disk_full_d", fail))
+	require.NoError(t, b.db.Callback().Query().Before("gorm:query").Register("test:disk_full_q", func(*gorm.DB) { stmts.Add(1) }))
+	var once sync.Once
+	lift = func() {
+		once.Do(func() {
+			_ = b.db.Callback().Create().Remove("test:disk_full_c")
+			_ = b.db.Callback().Update().Remove("test:disk_full_u")
+			_ = b.db.Callback().Delete().Remove("test:disk_full_d")
+		})
+	}
+	t.Cleanup(func() {
+		lift()
+		_ = b.db.Callback().Query().Remove("test:disk_full_q")
+	})
+	return stmts, lift
 }

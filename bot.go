@@ -1967,7 +1967,9 @@ func (b *Bot) clearedSibling(row Message) (clearMark, bool) {
 
 // deleteSibling deletes the row of a message a /clear covered though it was
 // stored after the clear's cutoff (siblingCleared), as that clear deleted
-// the rest: soft, or for good with its uploads.
+// the rest: soft, or for good with its uploads. Kept for an upload whose
+// cleanup record could not be stored, the row is owed a delete for good,
+// which the tidy tick records (payHardPart, HC2-55).
 func (b *Bot) deleteSibling(row Message, mark clearMark) {
 	InfoLogger.Printf("[%s] message %d in chat %v was sent before the /clear %d it was handled after: it is cleared",
 		b.config.ID, row.ID, row.conv(), mark.msgID)
@@ -1978,7 +1980,8 @@ func (b *Bot) deleteSibling(row Message, mark clearMark) {
 		return
 	}
 	if mark.hard {
-		_, _ = b.hardDeleteRows(context.Background(), []Message{row}) // logged, its purge owed, as before
+		undone, _ := b.hardDeleteRows(context.Background(), []Message{row}) // logged, its purge owed
+		b.owe(row.conv(), owedDelete, rowsHolding([]Message{row}, undone.lost), owedWrite{hard: true})
 	}
 }
 

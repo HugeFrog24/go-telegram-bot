@@ -552,3 +552,142 @@ func TestDebt_APaidOwedTrimCountsOne(t *testing.T) { //NOSONAR go:S100 -- unders
 	assert.Equal(t, []int{10, 12}, albumRow(t, b, album.ID).TelegramMessageIDs, "the trim is written")
 	assert.Contains(t, info.String(), "[test_bot] 1 owed database write(s) went through")
 }
+
+// HC2-55: a row deleted for good that keeps an upload whose cleanup record
+// could not be stored (three tries: undeleted.lost) is owed a delete for
+// good by every path that deletes it so, as the debt's payment owes it
+// (payUnread): the Business deletion's handler (applyDeletion) and its
+// second pass over an album whose trim failed (reapplyTombstones), an owed
+// trim's payment (payOwed), a /clear's sibling (deleteSibling) and
+// /clear_hard (hardDeleteScope, clear_pending_test.go). The next tick, the
+// records going through, records the upload for the cleanup job. At
+// 742b9e3 nothing was owed, and nothing retried it.
+
+// photoRowIn stores, in conversation k, a photo row standing for Telegram
+// messages items (the first its own) holding the uploads files.
+func photoRowIn(t *testing.T, b *Bot, k convKey, text string, items []int, files ...string) Message {
+	t.Helper()
+	b.getOrCreateChatMemory(k)
+	m := b.createMessage(k, customer.ID, customer.Username, "user", text, true)
+	m.ImageFileIDs, m.TelegramMessageIDs, m.TelegramMessageID = files, items, items[0]
+	require.NoError(t, b.storeMessage(&m))
+	return m
+}
+
+// owesOnto reports whether conversation k owes op onto row id.
+func owesOnto(b *Bot, k convKey, id uint, op owedOp) bool {
+	b.chatMemoriesMu.RLock()
+	defer b.chatMemoriesMu.RUnlock()
+	return b.owed[k][owedKey{id: id, op: op}] != nil
+}
+
+// assertLostThenRecorded asserts that conversation k owes row a delete for
+// good, and that one tick, the records going through, pays it, recording
+// each of files for the cleanup job once.
+func assertLostThenRecorded(t *testing.T, b *Bot, k convKey, row uint, files ...string) {
+	t.Helper()
+	assert.True(t, owedRecord(t, b, k, row, owedDelete).hard, "its delete owed for good")
+	b.payDebts()
+	assert.False(t, owes(b, k), "paid")
+	for _, fid := range files {
+		var cleanups []FileCleanup
+		require.NoError(t, b.db.Where("file_id = ?", fid).Find(&cleanups).Error)
+		assert.Len(t, cleanups, 1, "%s recorded for the cleanup job", fid)
+	}
+}
+
+func TestDebt_ABusinessDeletionOwesARowWhoseCleanupRecordWasLost(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	stub := newAnthropicStub(t)
+	stub.failDeletes = true
+	b, _ := historyTestBot(t, stub)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	row := photoRowIn(t, b, shopChat, "PHOTO 40", []int{40}, "f-40")
+	failCleanupRecords(t, b, recordCleanupAttempts)
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 40))
+	waitAllIdle(t, b)
+	assertLostThenRecorded(t, b, shopChat, row.ID, "f-40")
+}
+
+// Item 41's tombstone is laid and not applied yet (its deletion owed, say):
+// 40's deletion trims the album, the trim fails, and the second pass
+// (reapplyTombstones) applies both tombstones, taking the row whole.
+func TestDebt_ATombstonesSecondPassOwesARowWhoseCleanupRecordWasLost(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	stub := newAnthropicStub(t)
+	stub.failDeletes = true
+	b, _ := historyTestBot(t, stub)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	album := photoRowIn(t, b, shopChat, "ALBUM", []int{40, 41}, "f-40", "f-41")
+	b.buryMessages(shopChat, []int{41})
+	failTrims(t, b.db)
+	failCleanupRecords(t, b, recordCleanupAttempts)
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 40))
+	waitAllIdle(t, b)
+	require.True(t, albumRow(t, b, album.ID).DeletedAt.Valid, "the second pass took the row whole")
+	assertLostThenRecorded(t, b, shopChat, album.ID, "f-40", "f-41")
+}
+
+// A trim owed onto a row of one item: its payment takes the row whole.
+func TestDebt_AnOwedTrimOwesARowWhoseCleanupRecordWasLost(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, newAnthropicStub(t))
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	row := photoRowIn(t, b, shopChat, "PHOTO 40", []int{40}, "f-40")
+	b.owe(shopChat, owedTrim, []uint{row.ID}, owedWrite{gone: map[int]bool{40: true}})
+	failCleanupRecords(t, b, recordCleanupAttempts)
+	assert.Zero(t, b.payDebts(), "its upload unrecorded: the payment fails")
+	assert.False(t, owesOnto(b, shopChat, row.ID, owedTrim), "the trim itself went through: it is not paid twice")
+	assertLostThenRecorded(t, b, shopChat, row.ID, "f-40")
+}
+
+func TestDebt_ASiblingsDeleteForGoodOwesARowWhoseCleanupRecordWasLost(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	stub := newAnthropicStub(t)
+	stub.failDeletes = true
+	b, _ := historyTestBot(t, stub)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	k := chatKey(8713)
+	photo := photoRowIn(t, b, k, "HARD-SIBLING", []int{19}, "f-sibling")
+	failCleanupRecords(t, b, recordCleanupAttempts)
+	b.deleteSibling(photo, clearMark{msgID: 20, hard: true})
+	assertLostThenRecorded(t, b, k, photo.ID, "f-sibling")
+}
+
+// HC2-55 with HC2-53 (ruling Q7): an owed trim that takes its row whole,
+// paid while reads work and every write fails (a full disk), is a failed
+// payment: the tick ends after it, and its row's delete is owed for good.
+// At 742b9e3 it reported success: the tick went on to the next payment,
+// and the delete was owed only soft.
+func TestDebt_AnOwedTrimWhoseWritesFailEndsTheTick(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, newAnthropicStub(t))
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	const n = 5
+	rows := make(map[convKey]uint, n)
+	for c := range n {
+		k := convKey{businessConnectionID: "bc1", chatID: int64(31000 + c)}
+		m := b.createMessage(k, k.chatID, "u", "user", fmt.Sprintf("TRIMMED-PHOTO-%d", c), true)
+		m.ImageFileIDs, m.TelegramMessageIDs, m.TelegramMessageID = []string{fmt.Sprintf("ft-%d", c)}, []int{19}, 19
+		require.NoError(t, b.storeMessage(&m))
+		rows[k] = m.ID
+		b.owe(k, owedTrim, []uint{m.ID}, owedWrite{gone: map[int]bool{19: true}})
+	}
+	stmts, lift := diskFull(t, b)
+	assert.Zero(t, b.payDebts())
+	t.Logf("one tick: %d statements", stmts.Load())
+	first := convKey{businessConnectionID: "bc1", chatID: 31000}
+	assert.True(t, owedRecord(t, b, first, rows[first], owedDelete).hard, "its row's delete owed for good: its upload has no cleanup record")
+	trims := 0
+	for k := range rows {
+		if owesOnto(b, k, rows[k], owedTrim) {
+			trims++
+		}
+	}
+	assert.Equal(t, n-1, trims, "the tick ended after the first: the others wait")
+	lift()
+	for range 4 {
+		b.payDebts()
+	}
+	assert.Zero(t, owedTotal(b), "all paid once writes work")
+}
