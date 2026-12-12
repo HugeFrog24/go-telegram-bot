@@ -2104,9 +2104,16 @@ func TestVideos_EveryOtherDeleteTakesThem(t *testing.T) { //NOSONAR go:S100 -- u
 
 // A3: the steward's retention sweep of a bot this process does not run
 // takes that bot's videos with its rows, beneath that bot's directory of
-// the same store, and none of the steward's own.
+// the same store, and none of the steward's own. It goes through the
+// steward's rows pass for that bot (sweepOrphanRows, R2-2, scoped M2), so
+// its stand-in may hold videos as the steward's run read it, and no video
+// pass runs to take the video in its stead.
 func TestRetention_TheStewardsSweepOfAnotherBotTakesItsVideos(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	steward, _ := businessVideoBot(t)
+	_ = captureInfo(t)
+	dir := t.TempDir()
+	writeBotConfig(t, dir, "running.json", steward.config.ID, "tok-running", true, "")
+	stewardOf(t, steward, dir)
 	other := steward.config
 	other.ID = "gone_bot"
 	gone, err := NewBot(steward.db, other, steward.clock, steward.tgBot)
@@ -2117,12 +2124,14 @@ func TestRetention_TheStewardsSweepOfAnotherBotTakesItsVideos(t *testing.T) { //
 	v := saveTestVideo(t, gone, shopChat, 10, 16)
 	require.NoError(t, gone.linkVideoToMessage(v.ID, oldRow.ID))
 	own, _ := videoRowFrom(t, steward, shopChat, customer, 10)
+	seenAgo(t, steward, gone.botID, absentBeforeSwept+10*day)
+	bots, err := steward.botsOf([]uint{gone.botID})
+	require.NoError(t, err)
+	now := wallUTC(steward.clock.Now())
 
-	orphan := steward.orphan(orphanBot{id: gone.botID, identifier: "gone_bot"}, 90)
-	orphan.videosKept.Store(steward.readVideoHolders().holds(gone.botID)) // as the steward sets it
-	swept, _ := orphan.sweepRetention(context.Background())
+	steward.sweepOrphanRows(context.Background(), bots[0], now, now, steward.readVideoHolders())
 
-	require.Equal(t, 1, swept)
+	requireGone(t, steward, oldRow)
 	requireVideoGone(t, gone, v)
 	requireVideoKept(t, steward, own)
 }
@@ -2267,6 +2276,38 @@ func TestOrphans_TheStewardLeavesTheVideosOfABotAProcessRuns(t *testing.T) { //N
 	}
 }
 
+// R2-2 (scoped M1, its probe P4): before Telegram's time is known, the
+// steward's run sweeps nothing (orphans.go sweepOrphanBots, its !known
+// return), as it cannot tell by the host clock alone which bots no process
+// runs: here a bot another process runs, its heartbeat an hour ago, while
+// the host clock has jumped 4 hours ahead, past seenElsewhere, so that by
+// the host clock alone it would look unseen. None of its videos goes, and
+// its directory no record holds (its save in flight, as far as the steward
+// can know) stays.
+func TestOrphans_BeforeTelegramsTimeTheStewardLeavesTheVideosOfABotAProcessRuns(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	steward, _ := businessVideoBot(t)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	dir := t.TempDir()
+	writeBotConfig(t, dir, "running.json", steward.config.ID, "tok-running", true, "")
+	stewardOf(t, steward, dir)
+	orphanBotRecord(t, steward, 60, "second_bot")
+	o := standIn(steward, 60, "second_bot")
+	ov := giveOrphanVideos(t, steward, o)
+	seenAgo(t, steward, 60, time.Hour)             // another process's heartbeat, an hour ago
+	steward.serverTime = &serverTime{}             // no Telegram time yet (a restart)
+	steward.clock.(*MockClock).Jump(4 * time.Hour) // past seenElsewhere by the host clock
+	_, known := steward.clockAhead()
+	require.False(t, known)
+
+	steward.sweepOrphanBots(context.Background())
+
+	requireVideoKept(t, o, ov.linked)
+	requireVideoKept(t, o, ov.unlinked)
+	_, err := os.Lstat(ov.stray)
+	assert.NoError(t, err, "its directory no record holds stays")
+}
+
 // R1 (scoped r2 I-2/SE1a, blind r2 #4a/P9): while a config file cannot be
 // read, the steward sweeps no row of a bot this process does not run and
 // records no first sight of one (it may be that file's), but still runs
@@ -2324,7 +2365,9 @@ func TestOrphans_AnUnreadableConfigStillSweepsTheVideosOfBotsNoProcessRuns(t *te
 // past retention stays; and a bot never seen is not recorded as first
 // seen, as the gate holds back first sights with the rows (the rows alone
 // would not show the gate: the stand-in's own sweep is gated by its clock
-// too).
+// too). The video pass of the bots the store alone names runs too (R2-2,
+// scoped M3): a bot with no rows, only a video, never linked and expired
+// by both clocks, loses it.
 func TestOrphans_AHostClockAheadStillSweepsTheVideosOfBotsNoProcessRuns(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	steward, _ := businessVideoBot(t)
 	_ = captureInfo(t)
@@ -2335,9 +2378,12 @@ func TestOrphans_AHostClockAheadStillSweepsTheVideosOfBotsNoProcessRuns(t *testi
 	stewardOf(t, steward, dir)
 	orphanBotRecord(t, steward, 60, "removed_bot")
 	o := standIn(steward, 60, "removed_bot")
+	orphanBotRecord(t, steward, 62, "rowless_bot")
+	rowless := standIn(steward, 62, "rowless_bot")
 	row := rowOfBot(t, steward, 60, "a video message of a bot not run here", time.Hour)
 	steward.noteServerTime(clock.Now()) // Telegram's time is the host's
 	expired := saveTestVideo(t, o, row.conv(), 10, 32)
+	onlyVideo := saveTestVideo(t, rowless, row.conv(), 12, 32)
 	clock.Advance(5 * time.Minute)
 	early := saveTestVideo(t, o, row.conv(), 11, 32)
 	for _, v := range []*Video{&expired, &early} {
@@ -2358,6 +2404,7 @@ func TestOrphans_AHostClockAheadStillSweepsTheVideosOfBotsNoProcessRuns(t *testi
 
 	requireEvicted(t, o, expired, "expired by both clocks")
 	requireVideoKept(t, o, early, "expired by the host clock alone")
+	requireVideoGone(t, rowless, onlyVideo, "a bot with no rows: expired by both clocks")
 	requireKept(t, steward, row, old, unseen)
 	assert.Nil(t, lastSeenOf(t, steward, 61), "no first sight is recorded")
 }
@@ -2367,7 +2414,10 @@ func TestOrphans_AHostClockAheadStillSweepsTheVideosOfBotsNoProcessRuns(t *testi
 // listing of the store, however many stand-ins it makes, where each
 // stand-in read its own (holdsVideos: an Lstat, and a query of the table).
 // Here three bots with rows, no config and no videos, each first seen in
-// the run, whose video pass each makes a stand-in.
+// the run, whose video pass each makes a stand-in; and one whose rows the
+// run sweeps (R2-2, scoped M2: unseen past absentBeforeSwept, a row 100
+// days old), whose rows stand-in takes what it may hold from the run's
+// read too, as its video pass's does.
 func TestOrphans_AStewardsRunReadsWhichBotsHoldVideosOnce(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	steward, _ := businessVideoBot(t)
 	_ = captureInfo(t)
@@ -2378,6 +2428,9 @@ func TestOrphans_AStewardsRunReadsWhichBotsHoldVideosOnce(t *testing.T) { //NOSO
 	for _, id := range []uint{60, 61, 62} {
 		rowOfBot(t, steward, id, "a row of a bot not run here", time.Hour)
 	}
+	orphanBotRecord(t, steward, 63, "swept_bot")
+	old := rowOfBot(t, steward, 63, "a row 100 days old", 100*day)
+	seenAgo(t, steward, 63, absentBeforeSwept+10*day)
 	steward.noteServerTime(steward.clock.Now())
 	var queries, scans, opens atomic.Int32
 	require.NoError(t, steward.db.Callback().Query().After("gorm:query").Register("test:count_video_queries", func(db *gorm.DB) {
@@ -2406,6 +2459,7 @@ func TestOrphans_AStewardsRunReadsWhichBotsHoldVideosOnce(t *testing.T) { //NOSO
 	for _, id := range []uint{60, 61, 62} {
 		require.NotNil(t, lastSeenOf(t, steward, id), "bot %d was first seen in the run, its video pass run", id)
 	}
+	requireGone(t, steward, old) // bot 63's rows stand-in made and run
 	assert.Equal(t, int32(1), scans.Load(), "one read of the bot IDs the videos table names")
 	assert.Equal(t, int32(1), opens.Load(), "one listing of the store")
 	assert.Zero(t, queries.Load(), "no stand-in reads the table")
