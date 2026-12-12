@@ -1560,6 +1560,252 @@ func TestSaveVideo_AStoreRootSwappedAsItIsOpenedIsRefused(t *testing.T) { //NOSO
 	assert.Equal(t, fmt.Sprintf("[%s] video sweep: opening the video store: %s: it changed as it was opened", b.config.ID, resolved), lines[0])
 }
 
+// makeJunction makes link a Windows junction to the directory target
+// (mklink /J, which needs no privilege).
+func makeJunction(t *testing.T, target, link string) {
+	t.Helper()
+	out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput()
+	require.NoError(t, err, "mklink /J: %s", out)
+}
+
+// swapAtStoreOpen makes each open of the store's root (openVideoStoreRoot)
+// first move the root at resolved aside, to resolved+".moved", and put
+// something in its place (place), as a swap between the check and the
+// open would; undo puts the root back once the open is done with.
+func swapAtStoreOpen(t *testing.T, resolved string, place func(p string) error) (undo func()) {
+	t.Helper()
+	open := openVideoStoreRoot
+	t.Cleanup(func() { openVideoStoreRoot = open })
+	moved := resolved + ".moved"
+	openVideoStoreRoot = func(p string) (*os.Root, error) {
+		require.NoError(t, os.Rename(p, moved))
+		require.NoError(t, place(p))
+		return os.OpenRoot(p)
+	}
+	return func() {
+		require.NoError(t, os.Remove(resolved), "what was put in the root's place goes")
+		require.NoError(t, os.Rename(moved, resolved))
+	}
+}
+
+// requireNothingStored requires that b stored no video record and that
+// each of dirs holds only what it is listed with.
+func requireNothingStored(t *testing.T, b *Bot, dirs map[string][]string) {
+	t.Helper()
+	var recorded int64
+	require.NoError(t, b.db.Unscoped().Model(&Video{}).Where("bot_id = ?", b.botID).Count(&recorded).Error)
+	assert.Zero(t, recorded, "no record is stored")
+	for dir, want := range dirs {
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		assert.Equal(t, want, names, "nothing is written into %s", dir)
+	}
+}
+
+// R2-1 (blind F1): a store root that is a Windows junction, the usual link
+// to another disk there, works as it did before HC2-42: since Go 1.23
+// filepath.EvalSymlinks leaves a junction as it is, and os.OpenRoot
+// follows it, so the check compares the root with the directory the
+// junction leads to. The store opens, a save writes its file into that
+// directory, and the sweep opens the store and has nothing to log. A
+// junction root that leads nowhere fails closed (README.md, Storage).
+func TestSaveVideo_AStoreRootThatIsAJunctionWorks(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	if !onWindows() {
+		t.Skip("Windows only: a junction (on Linux filepath.EvalSymlinks resolves every link)")
+	}
+	b, _ := businessVideoBot(t)
+	_ = captureInfo(t)
+	errs := captureErrors(t)
+	target := storeRootOf(t, b)
+	link := filepath.Join(t.TempDir(), "videos")
+	makeJunction(t, target, link)
+	b.videoRoot = link
+
+	root, resolved, err := b.openVideoStore(false)
+	require.NoError(t, err, "a junction root opens")
+	require.NoError(t, root.Close())
+	info, err := os.Lstat(resolved)
+	require.NoError(t, err)
+	assert.Equal(t, fs.ModeIrregular, info.Mode().Type(), "Go 1.27 shows a junction as ModeIrregular, no ModeDir")
+	assert.True(t, videoStoreMountPoint(info), "the root resolved is the junction itself")
+
+	v := saveTestVideo(t, b, shopChat, 21, 16)
+	rel, err := filepath.Rel(resolved, v.Path)
+	require.NoError(t, err)
+	got, err := os.ReadFile(filepath.Join(target, rel))
+	require.NoError(t, err, "the file is in the directory the junction leads to")
+	assert.Equal(t, videoBytes(16), got)
+
+	errs.Reset()
+	b.sweepVideoDirs()
+	assert.Empty(t, errs.String(), "the sweep opens the store and logs nothing")
+	requireVideoKept(t, b, v)
+
+	// One that leads nowhere fails closed, as the README says: no open, no save.
+	gone := filepath.Join(t.TempDir(), "gone")
+	require.NoError(t, os.Mkdir(gone, 0o700))
+	nowhere := filepath.Join(t.TempDir(), "videos")
+	makeJunction(t, gone, nowhere)
+	require.NoError(t, os.Remove(gone))
+	b.videoRoot = nowhere
+	_, _, err = b.openVideoStore(false)
+	require.ErrorIs(t, err, fs.ErrNotExist, "a junction that leads nowhere")
+	_, err = b.saveVideo(shopChat, 22, "video", videoBytes(16), mp4Probe())
+	require.Error(t, err, "a junction that leads nowhere")
+}
+
+// R2-1 (scoped L1): a directory renamed into the store root's place between
+// the check and the open is refused on both systems: the root's file ID is
+// read before the open, so on Windows too the root opened is compared with
+// what was checked, not with what lies at the path by then. A save under
+// the same swap writes into neither directory and stores no record.
+func TestSaveVideo_ADirectoryRenamedIntoTheStoreRootsPlaceIsRefused(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := businessVideoBot(t)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	resolved := storeRootOf(t, b)
+	other := filepath.Join(t.TempDir(), "other")
+	require.NoError(t, os.Mkdir(other, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(other, "planted"), []byte("x"), 0o600))
+	undo := swapAtStoreOpen(t, resolved, func(p string) error { return os.Rename(other, p) })
+	putBack := func() {
+		require.NoError(t, os.Rename(resolved, other), "the other directory goes back")
+		require.NoError(t, os.Mkdir(resolved, 0o700), "a stand-in for undo to remove")
+		undo()
+	}
+
+	root, _, err := b.openVideoStore(false)
+	assert.Nil(t, root)
+	require.ErrorIs(t, err, errVideoStoreChanged)
+	putBack()
+
+	_, err = b.saveVideo(shopChat, 21, "video", videoBytes(16), mp4Probe())
+	require.ErrorIs(t, err, errVideoStoreChanged)
+	putBack()
+	requireNothingStored(t, b, map[string][]string{resolved: nil, other: {"planted"}})
+}
+
+// R2-1 (scoped P2, and the junction's own check): a link put in the store
+// root's place, which os.OpenRoot follows, is refused: between the check
+// and the open (a symbolic link on Linux, a junction on Windows); between
+// the resolve and the check, a symbolic link (the check's os.Lstat sees the
+// link itself; where one can be made); and on Windows a junction root led
+// to another directory between the check and the open, as the check
+// compares the directory it led to then.
+func TestSaveVideo_ALinkPutInTheStoreRootsPlaceIsRefused(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	t.Run("between the check and the open", func(t *testing.T) {
+		b, _ := businessVideoBot(t)
+		_ = captureInfo(t)
+		_ = captureErrors(t)
+		resolved := storeRootOf(t, b)
+		other := t.TempDir()
+		undo := swapAtStoreOpen(t, resolved, func(p string) error {
+			if !dirLink(t, other, p) {
+				return errors.New("no link could be made")
+			}
+			return nil
+		})
+		_, err := b.saveVideo(shopChat, 21, "video", videoBytes(16), mp4Probe())
+		require.ErrorIs(t, err, errVideoStoreChanged)
+		undo()
+		requireNothingStored(t, b, map[string][]string{resolved: nil, other: nil})
+	})
+	t.Run("between the resolve and the check", func(t *testing.T) {
+		b, _ := businessVideoBot(t)
+		_ = captureInfo(t)
+		_ = captureErrors(t)
+		resolved := storeRootOf(t, b)
+		other := t.TempDir()
+		if err := os.Symlink(other, filepath.Join(t.TempDir(), "link")); err != nil {
+			t.Skipf("no symbolic link here (Windows without the privilege): %v", err)
+		}
+		moved := resolved + ".moved"
+		resolve := resolveVideoStoreRoot
+		t.Cleanup(func() { resolveVideoStoreRoot = resolve })
+		var resolves atomic.Int32
+		resolveVideoStoreRoot = func(p string) (string, error) {
+			resolves.Add(1)
+			r, err := filepath.EvalSymlinks(p)
+			if err == nil {
+				require.NoError(t, os.Rename(r, moved))
+				require.NoError(t, os.Symlink(other, r))
+			}
+			return r, err
+		}
+
+		root, _, err := b.openVideoStore(false)
+		assert.Nil(t, root)
+		require.ErrorIs(t, err, errVideoStoreChanged)
+		assert.Equal(t, int32(1), resolves.Load(), "the resolve went through the seam")
+		require.NoError(t, os.Remove(resolved))
+		require.NoError(t, os.Rename(moved, resolved))
+		requireNothingStored(t, b, map[string][]string{resolved: nil, other: nil})
+	})
+	t.Run("a junction root led elsewhere between the check and the open", func(t *testing.T) {
+		if !onWindows() {
+			t.Skip("Windows only: a junction")
+		}
+		b, _ := businessVideoBot(t)
+		_ = captureInfo(t)
+		_ = captureErrors(t)
+		target := storeRootOf(t, b)
+		other := t.TempDir()
+		link := filepath.Join(t.TempDir(), "videos")
+		makeJunction(t, target, link)
+		b.videoRoot = link
+		open := openVideoStoreRoot
+		t.Cleanup(func() { openVideoStoreRoot = open })
+		openVideoStoreRoot = func(p string) (*os.Root, error) {
+			require.NoError(t, os.Remove(p), "the junction itself goes")
+			makeJunction(t, other, p)
+			return os.OpenRoot(p)
+		}
+
+		_, err := b.saveVideo(shopChat, 21, "video", videoBytes(16), mp4Probe())
+		require.ErrorIs(t, err, errVideoStoreChanged)
+		requireNothingStored(t, b, map[string][]string{target: nil, other: nil})
+	})
+}
+
+// R2-1 (scoped L2, blind F2): a store root whose Stat fails once open, here
+// one its user may read but not search (Linux, mode 0600), is refused with
+// that Stat's own error, wrapped with the root's path, not as one that
+// changed as it was opened; a save stores no record, and the sweep logs the
+// Stat's error.
+func TestSaveVideo_AStoreRootThatCannotBeSearchedKeepsItsOwnError(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	if onWindows() || os.Geteuid() == 0 {
+		t.Skip("Linux, as a user the mode binds (Docker's tester)")
+	}
+	b, _ := businessVideoBot(t)
+	_ = captureInfo(t)
+	errs := captureErrors(t)
+	resolved := storeRootOf(t, b)
+	require.NoError(t, os.Chmod(resolved, 0o600))
+	t.Cleanup(func() { _ = os.Chmod(resolved, 0o700) })
+
+	root, _, err := b.openVideoStore(false)
+	assert.Nil(t, root)
+	require.ErrorIs(t, err, fs.ErrPermission)
+	assert.NotErrorIs(t, err, errVideoStoreChanged)
+	assert.Contains(t, err.Error(), resolved+": checking it as opened: ")
+	opening := err
+
+	_, err = b.saveVideo(shopChat, 21, "video", videoBytes(16), mp4Probe())
+	require.ErrorIs(t, err, fs.ErrPermission)
+	assert.NotErrorIs(t, err, errVideoStoreChanged)
+	var recorded int64
+	require.NoError(t, b.db.Unscoped().Model(&Video{}).Where("bot_id = ?", b.botID).Count(&recorded).Error)
+	assert.Zero(t, recorded, "no record is stored")
+
+	errs.Reset()
+	b.sweepVideoDirs()
+	assert.Equal(t, fmt.Sprintf("[%s] video sweep: opening the video store: %v", b.config.ID, opening), strings.TrimSpace(errs.String()))
+}
+
 // E2: a video of an item whose deletion was handled before its save, or
 // whose deletion is owed (a deletion whose rows could not be read; a trim
 // that failed), is refused the same way, with nothing left of it; another

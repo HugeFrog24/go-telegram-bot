@@ -139,3 +139,8 @@ func videoTempComponentRefused(path string, info fs.FileInfo) error {
 	}
 	return nil
 }
+
+// videoStoreMountPoint is false on Unix: filepath.EvalSymlinks resolves
+// every link of the video store's root, so its check goes by its os.Lstat
+// (videoStoreRootAt).
+func videoStoreMountPoint(fs.FileInfo) bool { return false }

@@ -22,3 +22,18 @@ func ownedVideoJobsDir(info fs.FileInfo) error {
 // path a user other than root and the bot's could change): the one
 // os.TempDir names is the user's own.
 func videoTempRefused(string) error { return nil }
+
+// videoStoreMountPoint reports whether info, an os.Lstat of the video
+// store's resolved root, is a Windows mount point, a junction above all:
+// filepath.EvalSymlinks leaves one as it is since Go 1.23, and os.OpenRoot
+// follows it, so the root's check compares what it leads to
+// (videoStoreRootAt). Go 1.27 (os/types_windows.go, fileStat.mode) gives a
+// name-surrogate reparse point other than a symbolic link neither ModeDir
+// nor ModeSymlink but ModeIrregular, and Windows keeps its
+// FILE_ATTRIBUTE_REPARSE_POINT and FILE_ATTRIBUTE_DIRECTORY; a symbolic
+// link is ModeSymlink, and EvalSymlinks has resolved it before this.
+func videoStoreMountPoint(info fs.FileInfo) bool {
+	const dirPoint = syscall.FILE_ATTRIBUTE_REPARSE_POINT | syscall.FILE_ATTRIBUTE_DIRECTORY
+	a, ok := info.Sys().(*syscall.Win32FileAttributeData)
+	return ok && info.Mode().Type() == fs.ModeIrregular && a.FileAttributes&dirPoint == dirPoint
+}
