@@ -282,3 +282,191 @@ func TestDebtPay_ASweepThatPanicsSkipsNothingElse(t *testing.T) { //NOSONAR go:S
 	delete(b.userLimiters, 424242)
 	b.userLimitersMu.Unlock()
 }
+
+// HC2-54: a tick builds its payments in debtPos order from where it
+// resumes, one conversation at a time, and only as many as its cap takes:
+// the payments the base's tick made, in its order, which built and sorted
+// every one of every conversation.
+
+// baseDebtPosBefore is debtPos.before as the base had it (51d5a5e).
+func baseDebtPosBefore(p, q debtPos) bool {
+	switch {
+	case p.k.businessConnectionID != q.k.businessConnectionID:
+		return p.k.businessConnectionID < q.k.businessConnectionID
+	case p.k.chatID != q.k.chatID:
+		return p.k.chatID < q.k.chatID
+	case p.k.threadID != q.k.threadID:
+		return p.k.threadID < q.k.threadID
+	case p.op != q.op:
+		return p.op < q.op
+	}
+	return p.id < q.id
+}
+
+// baseAllUnits is every payment b's debts make, in debtPos order, built
+// and sorted as the base's debtUnitsLocked did. The caller holds
+// chatMemoriesMu.
+func baseAllUnits(b *Bot) []debtUnit {
+	var units []debtUnit
+	for k, debt := range b.owed {
+		batches := map[owedOp][]uint{}
+		for key, w := range debt {
+			switch key.op {
+			case owedDelete, owedPurge:
+				batches[key.op] = append(batches[key.op], key.id)
+			default:
+				units = append(units, debtUnit{pos: debtPos{k: k, op: key.op, id: key.id}, w: w})
+			}
+		}
+		for op, ids := range batches {
+			slices.Sort(ids)
+			for chunk := range slices.Chunk(ids, deletionChunk) {
+				u := debtUnit{pos: debtPos{k: k, op: op, id: chunk[0]}, ids: chunk}
+				for _, id := range chunk {
+					u.ws = append(u.ws, debt[owedKey{id: id, op: op}])
+				}
+				units = append(units, u)
+			}
+		}
+	}
+	slices.SortFunc(units, func(a, c debtUnit) int {
+		switch {
+		case baseDebtPosBefore(a.pos, c.pos):
+			return -1
+		case baseDebtPosBefore(c.pos, a.pos):
+			return 1
+		}
+		return 0
+	})
+	return units
+}
+
+// baseTickUnits is the payments the base's tick (payDebtsIn at 51d5a5e)
+// went through, in its order, as far as its cap reached: every unit
+// (baseAllUnits) from the first after resume (the first, unless resumed)
+// around, until the first whose cost would pass the cap. The caller holds
+// chatMemoriesMu.
+func baseTickUnits(b *Bot, resume debtPos, resumed bool) []debtUnit {
+	units := baseAllUnits(b)
+	start := 0
+	if resumed {
+		start = len(units)
+		for i, u := range units {
+			if baseDebtPosBefore(resume, u.pos) {
+				start = i
+				break
+			}
+		}
+	}
+	var reached []debtUnit
+	spent := 0
+	for i := range units {
+		u := units[(start+i)%len(units)]
+		if spent > 0 && spent+u.cost() > debtTickStatements {
+			break
+		}
+		spent += u.cost()
+		reached = append(reached, u)
+	}
+	return reached
+}
+
+// owesUnitsMix owes, over five conversations (a private chat first, with
+// 70 settles: a tick from it fills its cap of 64 exactly), deletes and
+// purges in batches (1,200 deletes make three), trims, settles and unread
+// deletions, each costing 1 or 2.
+func owesUnitsMix(b *Bot) {
+	for id := range 70 {
+		b.owe(chatKey(81001), owedSettle, []uint{uint(9000 + id)}, owedWrite{})
+	}
+	b.owe(chatKey(81002), owedDelete, rowIDs(20000, 1200), owedWrite{})
+	b.owe(chatKey(81002), owedPurge, rowIDs(30000, 10), owedWrite{})
+	for id := range 5 {
+		b.owe(chatKey(81002), owedTrim, []uint{uint(40000 + id)}, owedWrite{gone: map[int]bool{id + 1: true}})
+	}
+	shop, topic := convKey{businessConnectionID: "bc1", chatID: 81003}, convKey{businessConnectionID: "bc1", chatID: 81003, threadID: 4}
+	for id := range 10 {
+		b.owe(shop, owedUnread, []uint{0}, owedWrite{gone: map[int]bool{100 + id: true}})
+	}
+	b.owe(shop, owedSettle, rowIDs(50000, 3), owedWrite{})
+	b.owe(shop, owedDelete, []uint{50100}, owedWrite{})
+	for id := range 3 {
+		b.owe(topic, owedTrim, []uint{uint(60000 + id)}, owedWrite{gone: map[int]bool{id + 1: true}})
+	}
+	b.owe(topic, owedUnread, []uint{0, 0}, owedWrite{gone: map[int]bool{200: true}})
+	b.owe(convKey{businessConnectionID: "bc1", chatID: 81009}, owedDelete, rowIDs(70000, 600), owedWrite{})
+}
+
+// The tick's build, from each place it may resume at (none; before every
+// payment; at a payment; within a batch of rows, between it and the next
+// payment; in a conversation that owes nothing; after every payment), is
+// the base's: the same payments, in the same order, stopping where its cap
+// does.
+func TestDebtPay_ATickBuildsThePaymentsTheBaseMadeInItsOrder(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	owesUnitsMix(b)
+	small, _ := historyTestBot(t, nil) // a debt under the cap: a tick reaches round to where it resumed
+	small.owe(chatKey(82001), owedSettle, rowIDs(100, 4), owedWrite{})
+	small.owe(chatKey(82001), owedDelete, rowIDs(200, 3), owedWrite{})
+	small.owe(chatKey(82002), owedSettle, rowIDs(300, 2), owedWrite{})
+	for _, bot := range []*Bot{b, small} {
+		bot.chatMemoriesMu.RLock()
+		all := baseAllUnits(bot)
+		require.NotEmpty(t, all)
+		batch := slices.IndexFunc(all, func(u debtUnit) bool { return len(u.ids) > 1 })
+		require.GreaterOrEqual(t, batch, 0, "a batch of rows")
+		resumes := []debtPos{{}, all[0].pos, all[len(all)/2].pos, all[len(all)-1].pos,
+			{k: all[batch].pos.k, op: all[batch].pos.op, id: all[batch].pos.id + 1}, // within a batch: between it and the next
+			{k: convKey{businessConnectionID: "bc1", chatID: 81005}},
+			{k: convKey{businessConnectionID: "zz", chatID: 1}}}
+		for i := range all {
+			if i%7 == 3 {
+				resumes = append(resumes, all[i].pos)
+			}
+		}
+		assert.Equal(t, baseTickUnits(bot, debtPos{}, false), bot.debtUnitsLocked(debtPos{}, false), "not resumed")
+		for _, resume := range resumes {
+			assert.Equal(t, baseTickUnits(bot, resume, true), bot.debtUnitsLocked(resume, true), "resumed at %+v", resume)
+		}
+		bot.chatMemoriesMu.RUnlock()
+	}
+	b.chatMemoriesMu.RLock()
+	defer b.chatMemoriesMu.RUnlock()
+	units := b.debtUnitsLocked(debtPos{}, false)
+	require.Len(t, units, debtTickStatements, "from the first conversation's 70 settles: the cap, exactly")
+}
+
+// Ticks pay the payments the base's ticks paid, in its order, across where
+// each resumes: a settle that always fails ends each tick, and the next
+// starts after it, so the rest is paid around it.
+func TestDebtPay_TicksPayWhatTheBasePaidAcrossWhereTheyResume(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	owesUnitsMix(b)
+	failing := convKey{businessConnectionID: "bc1", chatID: 81004}
+	b.owe(failing, owedSettle, []uint{555}, owedWrite{fix: true, marks: []uint{1}})
+	failSettles(t, b.db)
+	for tick := 0; owedTotal(b) > 1; tick++ {
+		require.Less(t, tick, 20, "the debt is paid around the failing settle")
+		b.chatMemoriesMu.RLock()
+		want := baseTickUnits(b, b.debtResume, b.debtResumed)
+		b.chatMemoriesMu.RUnlock()
+		paid, owed := 0, owedTotal(b)
+		last := want[len(want)-1]
+		for _, u := range want {
+			if u.pos.k == failing {
+				last = u // the tick ends with it
+				break
+			}
+			paid += max(len(u.ids), 1)
+		}
+		assert.Equal(t, paid, b.payDebts(), "tick %d", tick)
+		assert.Equal(t, owed-paid, owedTotal(b), "tick %d", tick)
+		b.chatMemoriesMu.RLock()
+		assert.Equal(t, last.pos, b.debtResume, "tick %d resumes after what it reached last", tick)
+		b.chatMemoriesMu.RUnlock()
+	}
+	assert.True(t, owes(b, failing), "only the failing settle is left")
+}

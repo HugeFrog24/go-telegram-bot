@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"maps"
 	"slices"
@@ -614,7 +615,8 @@ const (
 )
 
 // debtPos is a place in the order a tick pays a debt in: by conversation,
-// operation and first row.
+// operation and key: a payment's first row, or an unread deletion's place
+// in the order they were owed (owe).
 type debtPos struct {
 	k  convKey
 	op owedOp
@@ -624,16 +626,19 @@ type debtPos struct {
 // before reports whether p comes before q in that order.
 func (p debtPos) before(q debtPos) bool {
 	switch {
-	case p.k.businessConnectionID != q.k.businessConnectionID:
-		return p.k.businessConnectionID < q.k.businessConnectionID
-	case p.k.chatID != q.k.chatID:
-		return p.k.chatID < q.k.chatID
-	case p.k.threadID != q.k.threadID:
-		return p.k.threadID < q.k.threadID
+	case p.k != q.k:
+		return compareConvs(p.k, q.k) < 0
 	case p.op != q.op:
 		return p.op < q.op
 	}
 	return p.id < q.id
+}
+
+// compareConvs orders conversations as debtPos does: by connection, chat
+// and topic.
+func compareConvs(a, c convKey) int {
+	return cmp.Or(cmp.Compare(a.businessConnectionID, c.businessConnectionID), cmp.Compare(a.chatID, c.chatID),
+		cmp.Compare(a.threadID, c.threadID))
 }
 
 // debtUnit is one payment: a batch of up to deletionChunk rows of one
@@ -657,49 +662,104 @@ func (u debtUnit) cost() int {
 	return 1
 }
 
-// debtUnitsLocked is every payment b's debts make, in debtPos order. The
-// caller holds chatMemoriesMu.
-func (b *Bot) debtUnitsLocked() []debtUnit {
-	var units []debtUnit
-	for k, debt := range b.owed {
-		batches := map[owedOp][]uint{}
-		for key, w := range debt {
-			switch key.op {
-			case owedDelete, owedPurge:
-				batches[key.op] = append(batches[key.op], key.id)
-			default:
-				units = append(units, debtUnit{pos: debtPos{k: k, op: key.op, id: key.id}, w: w})
-			}
+// debtUnitsLocked is the payments a tick may make, in the order it makes
+// them: b's debts in debtPos order from just after resume (from the first
+// when the ticks have not resumed: resumed false), around to resume
+// itself, as many as the tick's cap takes (debtTickStatements, by their
+// costs; the first whatever its cost), as payDebtsIn stops at the first
+// that does not fit. It builds them one conversation at a time, in order,
+// and stops there: a tick no longer builds and sorts every record of every
+// conversation, which at 200,000 records took 10.5 to 73.9 ms under the
+// read lock (HC2-54, measured at 51d5a5e on 2026-12-12). A conversation it
+// reaches it builds whole and sorts, its delete and purge batches made
+// over all its rows (convUnitsLocked), as the whole build did. The caller
+// holds chatMemoriesMu.
+//
+// A batch of deletes or purges (one statement, WHERE id IN) fails whole
+// only for a database fault, never for one row of it: no foreign key
+// points at messages. The schema's only ones point from a bot's configs,
+// users and messages at their bot (models.go:34-36) and from a user at
+// its role (:400); Video.MessageID (:254) is a plain indexed column. A
+// batch's hard part (payHardPart) can fail for one row's uploads or
+// blanking; that ends the tick, and the next resumes after it
+// (debtResume), so the rest are paid. A batch is not split.
+func (b *Bot) debtUnitsLocked(resume debtPos, resumed bool) []debtUnit {
+	convs := slices.SortedFunc(maps.Keys(b.owed), compareConvs)
+	first := 0
+	if resumed {
+		first, _ = slices.BinarySearchFunc(convs, resume.k, compareConvs)
+	}
+	var units, last []debtUnit
+	spent := 0
+	add := func(u debtUnit) bool {
+		if spent > 0 && spent+u.cost() > debtTickStatements {
+			return false
 		}
-		for op, ids := range batches {
-			slices.Sort(ids)
-			for chunk := range slices.Chunk(ids, deletionChunk) {
-				u := debtUnit{pos: debtPos{k: k, op: op, id: chunk[0]}, ids: chunk}
-				for _, id := range chunk {
-					u.ws = append(u.ws, debt[owedKey{id: id, op: op}])
-				}
-				units = append(units, u)
+		spent += u.cost()
+		units = append(units, u)
+		return true
+	}
+	for i := range convs {
+		k := convs[(first+i)%len(convs)]
+		conv := b.convUnitsLocked(k)
+		if resumed && k == resume.k {
+			// Its payments after resume come first, those at or before it last.
+			at := slices.IndexFunc(conv, func(u debtUnit) bool { return resume.before(u.pos) })
+			if at < 0 {
+				at = len(conv)
+			}
+			conv, last = conv[at:], conv[:at]
+		}
+		for _, u := range conv {
+			if !add(u) {
+				return units
 			}
 		}
 	}
-	slices.SortFunc(units, func(a, c debtUnit) int {
-		switch {
-		case a.pos.before(c.pos):
-			return -1
-		case c.pos.before(a.pos):
-			return 1
+	for _, u := range last {
+		if !add(u) {
+			break
 		}
-		return 0
+	}
+	return units
+}
+
+// convUnitsLocked is every payment conversation k's debt makes, in debtPos
+// order. The caller holds chatMemoriesMu.
+func (b *Bot) convUnitsLocked(k convKey) []debtUnit {
+	debt := b.owed[k]
+	var units []debtUnit
+	batches := map[owedOp][]uint{}
+	for key, w := range debt {
+		switch key.op {
+		case owedDelete, owedPurge:
+			batches[key.op] = append(batches[key.op], key.id)
+		default:
+			units = append(units, debtUnit{pos: debtPos{k: k, op: key.op, id: key.id}, w: w})
+		}
+	}
+	for op, ids := range batches {
+		slices.Sort(ids)
+		for chunk := range slices.Chunk(ids, deletionChunk) {
+			u := debtUnit{pos: debtPos{k: k, op: op, id: chunk[0]}, ids: chunk}
+			for _, id := range chunk {
+				u.ws = append(u.ws, debt[owedKey{id: id, op: op}])
+			}
+			units = append(units, u)
+		}
+	}
+	slices.SortFunc(units, func(a, c debtUnit) int {
+		return cmp.Or(cmp.Compare(a.pos.op, c.pos.op), cmp.Compare(a.pos.id, c.pos.id))
 	})
 	return units
 }
 
-// debtUnits is debtUnitsLocked, with where the tick resumes, under
+// debtUnits is debtUnitsLocked from where the tick resumes, under
 // chatMemoriesMu, released by defer.
-func (b *Bot) debtUnits() ([]debtUnit, debtPos, bool) {
+func (b *Bot) debtUnits() []debtUnit {
 	b.chatMemoriesMu.RLock()
 	defer b.chatMemoriesMu.RUnlock()
-	return b.debtUnitsLocked(), b.debtResume, b.debtResumed
+	return b.debtUnitsLocked(b.debtResume, b.debtResumed)
 }
 
 // payDebts is payDebtsIn with no context of its own to end with.
@@ -712,22 +772,11 @@ func (b *Bot) payDebts() int { return b.payDebtsIn(context.Background()) }
 // untried (queuedFiles): a Files API that hangs never holds the tick up. It
 // returns how many owed writes were paid.
 func (b *Bot) payDebtsIn(ctx context.Context) int {
-	units, resume, resumed := b.debtUnits()
-	start := 0
-	if resumed {
-		start = len(units)
-		for i, u := range units {
-			if resume.before(u.pos) {
-				start = i
-				break
-			}
-		}
-	}
+	units := b.debtUnits() // in the order it pays them, from where it resumes
 	paid, failed, spent := 0, 0, 0
 	var last debtPos
 	attempted := false
-	for i := range units {
-		u := units[(start+i)%len(units)]
+	for _, u := range units {
 		if ctx.Err() != nil || (spent > 0 && spent+u.cost() > debtTickStatements) {
 			break
 		}
