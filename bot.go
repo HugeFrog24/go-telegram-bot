@@ -122,6 +122,10 @@ type Bot struct {
 	// each is filed under the next, a key of its own (owe, HC2-49).
 	// Guarded by chatMemoriesMu.
 	unreadSeq uint
+	// unread holds, per conversation, what its unread deletions owed hide
+	// (unreadIndex), kept beside owed as owe and settleLocked change it.
+	// Guarded by chatMemoriesMu.
+	unread map[convKey]*unreadIndex
 	// debtResume is where the next tick's payments start, after it
 	// (debtResumed: once a tick made one); guarded by chatMemoriesMu (N3).
 	debtResume  debtPos

@@ -336,8 +336,12 @@ func (b *Bot) albumsSentAfter(k convKey, msgID int) []uint {
 // deletion owed (owedItem), as mediaItemLive decides about an item; or,
 // for an album a deletion took every item of so far, whose newest item
 // was. The debt is read once for them all. The caller holds no lock: it
-// takes chatMemoriesMu (read), then tombstonesMu.
+// takes chatMemoriesMu (read), then tombstonesMu; with no albums, neither
+// (HC2-50).
 func (b *Bot) albumsLeft(k convKey, msgID int, albums []albumAfter) []uint {
+	if len(albums) == 0 {
+		return nil
+	}
 	left := make([][]int, len(albums))
 	b.chatMemoriesMu.RLock()
 	view := b.owedViewer(k)

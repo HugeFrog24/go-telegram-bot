@@ -95,7 +95,9 @@ type owedWrite struct {
 // (gone) and its own bounds (maybeBefore, filedBefore), which a merge would
 // widen, taking at its payment a possibly delivered reply that neither
 // deletion could be (one filed between them). Within a conversation, unread
-// deletions are then paid in the order they were owed.
+// deletions are then paid in the order they were owed. k's unread index
+// (unreadIndex) changes with it: a record replaced goes out of it before
+// its successor goes in.
 func (b *Bot) owe(k convKey, op owedOp, ids []uint, w owedWrite) {
 	if len(ids) == 0 {
 		return
@@ -118,6 +120,9 @@ func (b *Bot) owe(k convKey, op owedOp, ids []uint, w owedWrite) {
 		}
 		next := w // a record of its own for each row
 		next.gone = maps.Clone(w.gone)
+		if old := debt[key]; old != nil {
+			b.unindexLocked(k, key, old) // the record it replaces goes out first
+		}
 		if old := debt[key]; old != nil && op == owedTrim {
 			if next.gone == nil {
 				next.gone = make(map[int]bool, len(old.gone))
@@ -128,6 +133,7 @@ func (b *Bot) owe(k convKey, op owedOp, ids []uint, w owedWrite) {
 			next.hard = next.hard || old.hard // a delete owed for good stays so
 		}
 		debt[key] = &next
+		b.indexLocked(k, key, &next)
 		if op == owedDelete || op == owedPurge {
 			// A settle of the row owed meanwhile, its retry perhaps writing it
 			// live now, is owed aside instead, a record of its own: that
@@ -191,49 +197,131 @@ func containsAll(set, sub map[int]bool) bool {
 }
 
 // settleLocked takes write w, owed onto its row, off conversation k's debt,
-// unless it was owed again since, and reports whether it did. The caller
-// holds chatMemoriesMu.
+// and an unread deletion's out of k's unread index (unreadIndex), unless
+// it was owed again since, and reports whether it did. The caller holds
+// chatMemoriesMu for writing.
 func (b *Bot) settleLocked(k convKey, key owedKey, w *owedWrite) bool {
 	debt := b.owed[k]
 	if debt[key] != w {
 		return false
 	}
 	delete(debt, key)
+	b.unindexLocked(k, key, w)
 	if len(debt) == 0 {
 		delete(b.owed, k)
 	}
 	return true
 }
 
+// unreadIndex is what conversation k's unread deletions owed (owedUnread)
+// hide, kept as they are owed and paid, so that a view of its debt
+// (owedViewer) gathers nothing: each Telegram message the records name
+// (their gone sets), with how many name it (names) and as a set (gone,
+// what standsFor and cutRow read), an entry going once no record names it;
+// and each record's hide (hides: its maybeBefore, when it has one, and its
+// filedBefore), by its key. It changes only as a record is filed or
+// replaced (owe) and as one is taken off (settleLocked), under
+// chatMemoriesMu for writing: a record replaced goes out before its
+// successor goes in. Every reader holds chatMemoriesMu, for reading at
+// least. Filing a record and taking it off cost its own messages, once.
+//
+// It has no cap, as the debt has none: the owner ruled "no cap on pinned
+// memories for now" (L350), and a cap on unread records is that kind of
+// cap. One that dropped records would break P1 (an unread deletion is
+// never dropped) and D4 (a deleted message goes for good); one that merged
+// them would widen their bounds (HC2-49). Its memory grows with the
+// messages the records name, a few tens of bytes each; what a view costs
+// does not.
+type unreadIndex struct {
+	names map[int]int
+	gone  map[int]bool
+	hides map[owedKey]unreadHide
+}
+
+// unreadHide is an unread deletion's hide (owedWrite.maybeBefore,
+// owedWrite.filedBefore): the possibly delivered replies it may be.
+type unreadHide struct {
+	maybeBefore int
+	filedBefore uint
+}
+
+// indexLocked puts record w, owed under key onto conversation k, in k's
+// unread index, if it is an unread deletion's that hides anything. The
+// caller holds chatMemoriesMu for writing.
+func (b *Bot) indexLocked(k convKey, key owedKey, w *owedWrite) {
+	if key.op != owedUnread || (len(w.gone) == 0 && w.maybeBefore <= 0) {
+		return
+	}
+	if b.unread == nil {
+		b.unread = make(map[convKey]*unreadIndex)
+	}
+	idx := b.unread[k]
+	if idx == nil {
+		idx = &unreadIndex{names: make(map[int]int), gone: make(map[int]bool), hides: make(map[owedKey]unreadHide)}
+		b.unread[k] = idx
+	}
+	for id := range w.gone {
+		idx.names[id]++
+		idx.gone[id] = true
+	}
+	if w.maybeBefore > 0 {
+		idx.hides[key] = unreadHide{maybeBefore: w.maybeBefore, filedBefore: w.filedBefore}
+	}
+}
+
+// unindexLocked takes record w, owed under key onto conversation k, out of
+// k's unread index, if it is an unread deletion's; an index left empty
+// goes. The caller holds chatMemoriesMu for writing.
+func (b *Bot) unindexLocked(k convKey, key owedKey, w *owedWrite) {
+	idx := b.unread[k]
+	if key.op != owedUnread || idx == nil {
+		return
+	}
+	for id := range w.gone {
+		if idx.names[id]--; idx.names[id] <= 0 {
+			delete(idx.names, id)
+			delete(idx.gone, id)
+		}
+	}
+	delete(idx.hides, key)
+	if len(idx.names) == 0 && len(idx.hides) == 0 {
+		delete(b.unread, k)
+	}
+}
+
+// hidesReply reports whether one of the hides of idx takes message, a
+// possibly delivered reply (possiblyReplying).
+func (idx *unreadIndex) hidesReply(message Message) bool {
+	for _, h := range idx.hides {
+		if possiblyReplying(message, h.maybeBefore, h.filedBefore) {
+			return true
+		}
+	}
+	return false
+}
+
 // owedView is message, a row being loaded into conversation k's memory, as
 // its debt leaves it: none (false) for a row owed a delete, an album owed a
 // trim without the messages it loses, and as a deletion whose rows could
-// not be read leaves it (owedUnread). The caller holds chatMemoriesMu.
+// not be read leaves it (owedUnread). The caller holds chatMemoriesMu. It
+// costs what one row's view costs (owedViewer).
 func (b *Bot) owedView(k convKey, message Message) (Message, bool) {
 	return b.owedViewer(k)(message)
 }
 
-// owedViewer is owedView for conversation k's messages, its unread
-// deletions gathered once (for a load's many rows). The caller holds
-// chatMemoriesMu.
+// owedViewer is owedView for conversation k's messages (for a load's many
+// rows). It gathers nothing: the view reads k's debt and its unread index
+// (unreadIndex) as they stand while the caller holds chatMemoriesMu, as it
+// must for as long as it uses the view. A row's view costs a map lookup
+// for each owed op that names a row (a delete, a purge, a trim), one for
+// the index, one for each Telegram message the row stands for (the unread
+// deletions' messages), and, for a possibly delivered reply alone
+// (PossiblyDelivered, not the user's), a look at each unread deletion's
+// hide: whatever the number of messages the unread deletions name.
 func (b *Bot) owedViewer(k convKey) func(Message) (Message, bool) {
 	debt := b.owed[k]
 	if len(debt) == 0 {
 		return func(message Message) (Message, bool) { return message, true }
-	}
-	var unread map[int]bool
-	var maybe []*owedWrite
-	for key, w := range debt {
-		if key.op != owedUnread {
-			continue
-		}
-		if unread == nil {
-			unread = make(map[int]bool)
-		}
-		maps.Copy(unread, w.gone)
-		if w.maybeBefore > 0 {
-			maybe = append(maybe, w)
-		}
 	}
 	return func(message Message) (Message, bool) {
 		if debt[owedKey{id: message.ID, op: owedDelete}] != nil || debt[owedKey{id: message.ID, op: owedPurge}] != nil {
@@ -246,11 +334,15 @@ func (b *Bot) owedViewer(k convKey) func(Message) (Message, bool) {
 			}
 			message = cut
 		}
-		if slices.ContainsFunc(maybe, func(w *owedWrite) bool { return possiblyReplying(message, w.maybeBefore, w.filedBefore) }) {
+		idx := b.unread[k]
+		if idx == nil {
+			return message, true
+		}
+		if message.PossiblyDelivered && !message.IsUser && idx.hidesReply(message) {
 			return Message{}, false
 		}
-		if standsFor(message, unread) {
-			cut, _, all := cutRow(message, unread)
+		if standsFor(message, idx.gone) {
+			cut, _, all := cutRow(message, idx.gone)
 			if all {
 				return Message{}, false
 			}

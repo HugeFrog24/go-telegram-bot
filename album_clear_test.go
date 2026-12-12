@@ -345,3 +345,19 @@ func TestAlbum_AClearKeepsAnyNumberOfAlbumsInFlight(t *testing.T) { //NOSONAR go
 	require.NoError(t, b.db.Model(&Message{}).Where("text LIKE 'ROW %'").Order("id").Pluck("id", &live).Error)
 	assert.Equal(t, keep, live, "it keeps exactly the albums' rows")
 }
+
+// albumsLeft with no albums takes no lock: it returns while another holds
+// chatMemoriesMu for writing (HC2-50, blind H-C1 r2 #2).
+func TestAlbum_AlbumsLeftWithNoAlbumsTakesNoLock(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	b.chatMemoriesMu.Lock()
+	defer b.chatMemoriesMu.Unlock()
+	done := make(chan []uint, 1)
+	go func() { done <- b.albumsLeft(shopChat, 1, nil) }()
+	select {
+	case rows := <-done:
+		assert.Empty(t, rows)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "albumsLeft with no albums waited for chatMemoriesMu")
+	}
+}
