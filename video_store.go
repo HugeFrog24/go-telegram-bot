@@ -402,6 +402,17 @@ const videoEvictChunk = 256
 // directories the caller removes once videoRefMu is released; those whose
 // eviction failed are not among them, and the error is returned. The caller
 // holds videoRefMu.
+//
+// Its cost under that lock (HC2-40, measured at 9c807ec with SQLite
+// 3.54.1), among 100,000 live videos of the bot: 1 eviction 8-18 ms (8 in
+// memory, 18 on a WAL file), 1,000 evictions 12-24 ms, 20,000 evictions
+// 114-141 ms; among 1,000 to 5,000, 1 eviction 2-5 ms, so most of the 8-18
+// ms is the SUM, which reads every live video. 20,000 evictions cannot
+// happen: a save is at most maxVideoFileBytes (20 MiB), so it evicts at
+// most that much, and 20,000 would need videos of about 1 KiB each (1,000,
+// of about 21 KiB). And 100,000 live videos within the cap means about 21
+// KiB each on average, which only a flood of tiny clips reaches. So the
+// reads stay as they are: no index, no running total.
 func (b *Bot) evictForLocked(id uint) ([]Video, error) {
 	var total int64
 	if err := b.db.Model(&Video{}).Where("bot_id = ? AND path != ''", b.botID).
@@ -774,6 +785,19 @@ func (b *Bot) deleteVideoTombstonesLocked(ids []uint) (int64, error) {
 // on (errVideoExpired), then its directory goes. The record stays, linked to
 // its row, holding its ref. Expiry goes by the earlier of the bot's clock and
 // Telegram's, and waits for Telegram's (G1).
+//
+// Its read has no index on the expiry (none has julianday(expires_at) in
+// its key): with 100,000 records, all the bot's, SQLite 3.54.1 plans it as
+// a search of idx_videos_deleted_at with no statistics, and a scan of the
+// table after ANALYZE (which nothing here runs), either way reading the
+// records in id order until it has deletionChunk expired. Measured so at
+// 9c807ec (HC2-41): 1.6-2.7 ms when the oldest 500 have expired, 12-25 ms
+// when the newest have, 10-44 ms when none has (it reads to the end; 34-44
+// ms on a WAL file); a whole run of 500, their paths cleared too, 26-77 ms.
+// It runs hourly, and the read holds no lock. julianday stays: it compares
+// the instants, whatever zone each was written in, where the text would
+// not; an index on (bot_id, julianday(expires_at)) is left for a store far
+// larger than 100,000 videos.
 func (b *Bot) sweepExpiredVideos() (int, error) {
 	now, known := b.earlierNow()
 	if !known {
