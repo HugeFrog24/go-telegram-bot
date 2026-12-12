@@ -515,3 +515,67 @@ func TestDeletionDebt_AMessageAnEarlierPaymentDeletedTakesNoReply(t *testing.T) 
 	assert.False(t, storedAnywhere(t, b, "MESSAGE 5"))
 	assertReplyKept(t, b, "REPLY THAT MAY HAVE GONE OUT")
 }
+
+// R2-2 (blind F3): a row a deletion takes whole stood for every message
+// it stood for, not only those the deletion named: they count as placed
+// all (placedBy), and a deletion owed of one of them, reading no row at its
+// payment, takes no possibly delivered reply.
+
+// sentReplyIn files, in shopChat, a reply of the bot's sent as the
+// Telegram messages ids (one row standing for all of them), answering the
+// customer's message tg, question, stored first.
+func sentReplyIn(t *testing.T, b *Bot, tg int, question, text string, ids ...int) Message {
+	t.Helper()
+	storeTgIn(t, b, shopChat, tg, question)
+	turn := filingTurn(t, b, shopChat)
+	b.noteSent(turn, delivered{text: text, ids: ids})
+	reply, err := b.recordTurnReply(turn, shopChat, text)
+	require.NoError(t, err)
+	b.finishTurn(turn)
+	require.Equal(t, ids, albumRow(t, b, reply.ID).TelegramMessageIDs)
+	return reply
+}
+
+// The blind P9: a reply sent as messages 901 and 902. 902's deletion is
+// owed unread while the reply's row stands for it; 901's, handled with the
+// rows read, takes that row whole, for good, and counts 902 placed too: the
+// handler, had it read the rows when 902's deletion came, would have found
+// that row.
+func TestDeletionDebt_AMessageOfARowAnotherDeletionTookWholeTakesNoReply(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	maybeReplyIn(t, b, 3, "QUESTION", "REPLY THAT MAY HAVE GONE OUT")
+	long := sentReplyIn(t, b, 10, "SECOND QUESTION", "LONG REPLY", 901, 902)
+	deleteWhileReadFails(t, b, 902)
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 901))
+	waitAllIdle(t, b)
+	require.Zero(t, albumRow(t, b, long.ID).ID, "901's deletion took the reply's row whole, for good")
+	b.payDebts()
+	assertReplyKept(t, b, "REPLY THAT MAY HAVE GONE OUT")
+}
+
+// A row a deletion trims stands for the rest still: the trim counts only
+// what it takes off as placed. An album arriving as items 55 and 56; 56's
+// deletion owed unread; 55's, handled, trims the row to 56; then the
+// retention sweep deletes the row, a write that places nothing (placeOwed).
+// 56's payment reads no row for it, and nothing placed it: it takes the
+// possibly delivered reply, as one of a message no row stands for does.
+func TestDeletionDebt_ATrimCountsOnlyWhatItTakesOffAsPlaced(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	maybeReplyIn(t, b, 31, "QUESTION", "REPLY THAT MAY HAVE GONE OUT")
+	row, err := b.storeMediaArrival(shopPhoto(55, "alb", "ALBUM"), shopTarget, 55, []int{55, 56})
+	require.NoError(t, err)
+	deleteWhileReadFails(t, b, 56)
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 55))
+	waitAllIdle(t, b)
+	trimmed := albumRow(t, b, row.ID)
+	require.Equal(t, []int{56}, trimmed.TelegramMessageIDs, "trimmed to 56")
+	b.sweepRows([]Message{trimmed})
+	require.Zero(t, albumRow(t, b, row.ID).ID, "swept")
+	b.payDebts()
+	assert.False(t, owes(b, shopChat), "paid")
+	assert.False(t, storedAnywhere(t, b, "REPLY THAT MAY HAVE GONE OUT"), "56 was never placed: the reply goes")
+}

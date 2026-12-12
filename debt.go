@@ -69,7 +69,8 @@ type owedKey struct {
 // filed, which a clear since may hide, settleNow).
 //
 // An unread deletion's placed is the messages of gone that a row stood for
-// when a write took them off it after the deletion was owed (placeOwed):
+// when a write took them off it, or took the row away, after the deletion
+// was owed (placeOwed):
 // its payment counts them as placed though no row stands for them by then
 // (payUnread). It is the one field written after the record is filed,
 // under chatMemoriesMu for writing, and read under it (unplacedOf); the
@@ -384,14 +385,15 @@ func possiblyReplying(message Message, newest int, filedBefore uint) bool {
 // leaving an item off its row (writeRecord: an item refused, by
 // mediaItemLive or by its video's save, or one an album does not keep), a
 // deletion's application (applyDeletionOnce: its handler's, a payment's,
-// and those by tombstones, discardIfDeleted), and the blanking of an
-// album's first item (blankDeletedArrival). Each counts them before it
-// writes: a payment that then reads no row for one reads placed after the
-// rows (payUnread), and finds it there. It takes chatMemoriesMu for
-// writing, and under it returns at once unless k's unread index names one
-// of items (unreadIndex); otherwise it counts each in the records that
-// name it (unreadIndex.names) and touches no other: what it costs grows
-// with items and the records that name them, not with k's debt.
+// and those by tombstones, discardIfDeleted; every message of a row it
+// takes whole, placedBy), and the blanking of an album's first item
+// (blankDeletedArrival). Each counts them before it writes: a payment that
+// then reads no row for one reads placed after the rows (payUnread), and
+// finds it there. It takes chatMemoriesMu for writing, and under it
+// returns at once unless k's unread index names one of items
+// (unreadIndex); otherwise it counts each in the records that name it
+// (unreadIndex.names) and touches no other: what it costs grows with
+// items and the records that name them, not with k's debt.
 func (b *Bot) placeOwed(k convKey, items ...int) {
 	if len(items) == 0 {
 		return
@@ -433,6 +435,23 @@ func leftOff(row, written Message) []int {
 		}
 	}
 	return left
+}
+
+// placedBy is the messages the deletion of gone takes off rows (each one's
+// own and its items'), in order: every message of a row it takes whole
+// (cutRow), and those of gone on a row it trims, which still stands for
+// the rest.
+func placedBy(rows []Message, gone map[int]bool) []int {
+	placed := make(map[int]bool)
+	for _, row := range rows {
+		_, _, whole := cutRow(row, gone)
+		for _, id := range append([]int{row.TelegramMessageID}, row.TelegramMessageIDs...) {
+			if id != 0 && (whole || gone[id]) {
+				placed[id] = true
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(placed))
 }
 
 // standingIn is the messages of gone that one of rows stands for (its own

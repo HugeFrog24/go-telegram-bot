@@ -472,10 +472,13 @@ func (b *Bot) reapplyTombstones(ctx context.Context, k convKey, row Message) {
 // whose trim failed, having applied the rest, and what of its writes failed
 // (broken). A write that fails is owed (M2): the conversation's debt keeps
 // what it would have taken out of every load until the tidy tick writes it.
-// The messages of gone that rows stand for count as placed in the unread
-// deletions owed that name them, before any row goes (placeOwed, HC2-48).
+// Before any row goes, the messages it takes off rows count as placed in
+// the unread deletions owed that name them (placeOwed, HC2-48): every
+// message a row it takes whole stood for, not only those of gone, and the
+// messages of gone a row it trims stands for, the rest of which that row
+// stands for still (placedBy, as rows were read).
 func (b *Bot) applyDeletionOnce(ctx context.Context, k convKey, gone map[int]bool, rows []Message, stored map[uint]storedJSON) (failed []Message, broken brokenWrites) {
-	b.placeOwed(k, standingIn(rows, gone)...)
+	b.placeOwed(k, placedBy(rows, gone)...)
 	var wholeIDs []uint
 	var whole []Message
 	var lost []string
