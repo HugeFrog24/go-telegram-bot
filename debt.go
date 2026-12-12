@@ -651,6 +651,10 @@ func (b *Bot) payUnread(ctx context.Context, k convKey, key owedKey, w *owedWrit
 		return true
 	}
 	_, broken := b.applyDeletionOnce(queuedFiles(ctx), k, w.gone, rows, stored) // a trim that failed is owed in its turn
+	// What the hand replies among them answered is restored whether or not
+	// the deletion's writes went through, as the handler restores it
+	// (handleDeletedBusinessMessages): a write that failed is owed, and
+	// does not hold the restoration back.
 	b.handRepliesDeletedLater(ctx, k, handRepliesOf(rows))
 	if !broken.any {
 		return true
@@ -669,8 +673,11 @@ func (b *Bot) payUnread(ctx context.Context, k convKey, key owedKey, w *owedWrit
 // it, and stop waits for (awaitJobs). Its reads, the connection's lookup
 // (servesNow; a failure counts as not served: what it restores waits for
 // the next turn) and the turn it may start then never hold up the tick's
-// payments, bounded as they are. Its own read failing leaves what they
-// answered stood down (H-C).
+// payments, bounded as they are. Once ctx has ended (the bot stopping) it
+// starts no turn, as for a connection not served: ctx is read after the
+// lookup returns, which a cached entry answers whatever ctx says (HC2-51).
+// What it restores is written all the same, and waits for the next turn.
+// Its own read failing leaves what they answered stood down (H-C).
 func (b *Bot) handRepliesDeletedLater(ctx context.Context, k convKey, handReplies []int) {
 	if len(handReplies) == 0 {
 		return
@@ -682,7 +689,7 @@ func (b *Bot) handRepliesDeletedLater(ctx context.Context, k convKey, handReplie
 		if err != nil {
 			ErrorLogger.Printf("[%s] the owner's hand replies deleted in chat %v: the connection could not be looked up, so what they answered waits: %v", b.config.ID, k, err)
 		}
-		b.handRepliesDeleted(ctx, k, handReplies, served)
+		b.handRepliesDeleted(ctx, k, handReplies, served && ctx.Err() == nil) // read after the lookup: a stop during it counts
 	})
 }
 

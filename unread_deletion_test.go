@@ -126,6 +126,100 @@ func TestDeletionDebt_AHandReplyDeletedAsItsRowsReadFailsBringsBackTheQuestion(t
 	assert.NotNil(t, row.AnsweredOn, "by the bot now")
 }
 
+// HC2-51: the restoration a payment starts (handRepliesDeletedLater) runs
+// off the tick, and asks whether the bot serves the connection (servesNow),
+// which its cached entry answers whatever the tick's context says. Once
+// that context has ended, the bot stopping, it starts no turn: what it
+// restores is written, and waits for the next turn, as for a connection
+// not served.
+
+// handReplyDeletedUnread has the owner's hand reply 81 stand the bot down
+// on the customer's question 80, then its deletion owed unread (the rows'
+// read failing as it is handled), the connection cached.
+func handReplyDeletedUnread(t *testing.T, b *Bot) {
+	t.Helper()
+	b.config.DebounceMs = int(bufferOnly / time.Millisecond)
+	b.handleUpdate(context.Background(), nil, businessText("bc1", 80, customer, "CUSTOMER: price?"))
+	b.handleUpdate(context.Background(), nil, ownerText(81, "OWNER: wrong chat, sorry"))
+	require.False(t, b.hasPendingIntake(shopChat), "stood down")
+	_, cached := b.cachedBusinessConn("bc1", 0)
+	require.True(t, cached, "the connection cached")
+	reads := failRowsRead(t, b.db, "json_each")
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 81))
+	settle(t, b)
+	reads.Store(false)
+	require.True(t, owes(b, shopChat))
+}
+
+// assertRestoredUnanswered asserts, once the restoration has run and before
+// anything flushes (settle would), that the question is no longer stood
+// down, and that no turn was started for it: with the debounce window on,
+// a turn starts as an intake buffered for the conversation (bufferIntake),
+// which a connection not served never buffers.
+func assertRestoredUnanswered(t *testing.T, b *Bot) {
+	t.Helper()
+	assert.False(t, b.hasPendingIntake(shopChat), "no turn once the bot stops")
+	assert.Zero(t, storedRow(t, b, customer.ID, "CUSTOMER: price?").StoodDownBy, "restored all the same: its writes go")
+}
+
+// The bot stops during the payment's soft delete (a gorm callback ends the
+// tick's context there): the restoration, which runs all the same, starts
+// no turn. At 647b7b0 it started one: its intake was buffered.
+func TestDeletionDebt_AHandReplysRestorationStartsNoTurnOnceTheBotStops(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, newAnthropicStub(t, candleFarmStream()))
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	handReplyDeletedUnread(t, b)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const name = "test:stop_at_the_soft_delete"
+	require.NoError(t, b.db.Callback().Delete().Before("gorm:begin_transaction").Register(name, func(tx *gorm.DB) {
+		if tx.Statement.Table == "messages" && !tx.Statement.Unscoped {
+			cancel()
+		}
+	}))
+	t.Cleanup(func() { _ = b.db.Callback().Delete().Remove(name) })
+	b.payDebtsIn(ctx)
+	b.maintaining.Wait() // the hand replies' step, off the tick
+	assertRestoredUnanswered(t, b)
+	settle(t, b)
+}
+
+// The bot stops while the restoration's lookup waits (here for the cache's
+// lock, held by the test until the restoration holds the conversation):
+// the lookup answers from the cache, served, but the context is read after
+// it, and no turn starts.
+func TestDeletionDebt_AHandReplysRestorationReadsTheStopAfterItsLookup(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, newAnthropicStub(t, candleFarmStream()))
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	handReplyDeletedUnread(t, b)
+	holds := func() int {
+		b.holdsMu.Lock()
+		defer b.holdsMu.Unlock()
+		return b.holds[shopChat]
+	}
+	require.Zero(t, holds())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b.businessConnsMu.Lock() // the restoration's lookup waits for it
+	locked := true
+	defer func() {
+		if locked {
+			b.businessConnsMu.Unlock()
+		}
+	}()
+	b.payDebtsIn(ctx)
+	require.Eventually(t, func() bool { return holds() > 0 }, 5*time.Second, time.Millisecond, "the restoration holds the conversation, its lookup waiting")
+	cancel() // the bot stops during the lookup
+	b.businessConnsMu.Unlock()
+	locked = false
+	b.maintaining.Wait()
+	assert.False(t, owes(b, shopChat), "paid")
+	assertRestoredUnanswered(t, b)
+	settle(t, b)
+}
+
 // Blind r4 #3 (BP8), inverted: a possibly delivered reply filed after a
 // deletion whose lookup failed cannot be the message it deleted: neither
 // the debt's hide (as it joins, on a load) nor its payment takes it, while
