@@ -176,9 +176,10 @@ func TestDeletionDebt_AfterARestartAnUnreadDeletionReachesTheRepliesFiledBefore(
 
 // The payment does the handler's possibly delivered step on the rows it
 // reads (newestUnplaced): a record of message 900 alone, owed with no
-// possibly delivered replies of its own (as for a message the bot refused
-// as the deletion came) and no bound on them, takes the reply 900 may be,
-// as no row stands for it.
+// possibly delivered replies of its own and no bound on them, and 900 not
+// the bot's own on it (owedWrite.own: a message the bot refused as the
+// deletion came is, and takes none), takes the reply 900 may be, as no row
+// stands for it.
 func TestDeletionDebt_ThePaymentTakesTheRepliesAMessageNoRowStandsForMayBe(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _ := historyTestBot(t, nil)
 	_ = captureInfo(t)
