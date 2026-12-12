@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-telegram/bot"
@@ -550,6 +552,13 @@ func (b *Bot) standDownTurnLocked(k convKey, mem *ChatMemory, running *chatTurn)
 // connection; the bot answers it now only through a connection it knows it
 // serves (served: the deletion's own lookup, or servesNow), never through
 // one it could not look up or no longer serves (blind r3 F3).
+//
+// When either of its reads fails (the hand replies kept, or the messages
+// the deleted ones answered), it changes nothing, and keeps handReplies
+// for the tidy tick to try again (handReplyRetries, retryHandReplies),
+// which runs all of this again, both reads included (HC2-57). That is kept
+// in memory only: a restart before the retry leaves what they answered
+// stood down.
 func (b *Bot) handRepliesDeleted(ctx context.Context, k convKey, handReplies []int, served bool) {
 	if len(handReplies) == 0 {
 		return
@@ -563,6 +572,7 @@ func (b *Bot) handRepliesDeleted(ctx context.Context, k convKey, handReplies []i
 	if err := b.db.Model(&Message{}).Where(scope, args...).Where("hand_reply = ?", true).
 		Pluck("telegram_message_id", &kept).Error; err != nil {
 		ErrorLogger.Printf("[%s] reading the owner's hand replies in chat %v: %v", b.config.ID, k, err)
+		b.handReplyRetries.add(k, handReplies) // the tidy tick tries again (HC2-57)
 		return
 	}
 	kept = slices.DeleteFunc(kept, func(id int) bool { return gone[id] || b.buried(k, id) })
@@ -579,6 +589,7 @@ func (b *Bot) handRepliesDeleted(ctx context.Context, k convKey, handReplies []i
 		var found []Message
 		if err := b.db.Where(scope, args...).Where("stood_down_by IN ?", chunk).Find(&found).Error; err != nil {
 			ErrorLogger.Printf("[%s] reading the messages the owner's deleted hand reply answered in chat %v: %v", b.config.ID, k, err)
+			b.handReplyRetries.add(k, handReplies) // the tidy tick tries again (HC2-57)
 			return
 		}
 		rows = append(rows, found...)
@@ -627,6 +638,92 @@ func (b *Bot) handRepliesDeleted(ctx context.Context, k convKey, handReplies []i
 	// deleted reply (r5 stress finding).
 	for by := range covers {
 		b.restoreIfHandReplyGone(ctx, k, by)
+	}
+}
+
+// handReplyRetriesPerTick is how many conversations' restorations a tidy
+// tick tries again at most (retryHandReplies). Each runs off the tick, on a
+// background job of its own (handRepliesDeletedLater): its two reads, its
+// writes, and perhaps a turn, a model request. Eight is a quarter of the
+// restorations a tick's unread payments may start (the cap, 64, over their
+// weight, 2: 32), so the retries add at most a quarter to the turns a tick
+// may start, and still try 480 conversations an hour (a tick a minute).
+const handReplyRetriesPerTick = 8
+
+// handReplyRetries is, by conversation, the owner's deleted hand replies
+// whose restoration (handRepliesDeleted) could not read what it needs,
+// until a tidy tick tries them again (retryHandReplies), a conversation's
+// merged into one entry, with no cap: they arise only from failed reads.
+// In memory only: a restart drops them, and what they answered stays
+// stood down (HC2-57). Guarded by mu, a leaf. after is the conversation a
+// tick tried last, so the next goes on from the one after it
+// (compareConvs order, around), and none waits behind others whose reads
+// keep failing.
+type handReplyRetries struct {
+	mu    sync.Mutex
+	ids   map[convKey]map[int]bool
+	after convKey
+}
+
+// handReplyRetry is one conversation's hand replies a tick tries again.
+type handReplyRetry struct {
+	k           convKey
+	handReplies []int
+}
+
+// add keeps conversation k's hand replies handReplies to try again.
+func (r *handReplyRetries) add(k convKey, handReplies []int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ids == nil {
+		r.ids = make(map[convKey]map[int]bool)
+	}
+	if r.ids[k] == nil {
+		r.ids[k] = make(map[int]bool, len(handReplies))
+	}
+	for _, id := range handReplies {
+		r.ids[k][id] = true
+	}
+}
+
+// take takes out of r at most n conversations' hand replies: the first in
+// compareConvs order after the last taken before, going around.
+func (r *handReplyRetries) take(n int) []handReplyRetry {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	keys := slices.SortedFunc(maps.Keys(r.ids), compareConvs)
+	start, found := slices.BinarySearchFunc(keys, r.after, compareConvs)
+	if found {
+		start++
+	}
+	var taken []handReplyRetry
+	for i := range min(n, len(keys)) {
+		k := keys[(start+i)%len(keys)]
+		taken = append(taken, handReplyRetry{k: k, handReplies: slices.Sorted(maps.Keys(r.ids[k]))})
+		delete(r.ids, k)
+		r.after = k
+	}
+	return taken
+}
+
+// retryHandReplies tries again, a tick's worth (handReplyRetriesPerTick),
+// the restorations whose reads failed (handReplyRetries), each as a debt
+// payment's is made (handRepliesDeletedLater): off the tick, reading the
+// hand replies kept again, and starting no turn once ctx has ended. One
+// whose read fails again is kept again (handRepliesDeleted), for a later
+// tick. A tick whose ctx has ended (the bot stopping) tries none.
+func (b *Bot) retryHandReplies(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	taken := b.handReplyRetries.take(handReplyRetriesPerTick)
+	if len(taken) == 0 {
+		return
+	}
+	InfoLogger.Printf("[%s] trying again what the owner's deleted hand replies answered in %d chat(s), whose reads had failed",
+		b.config.ID, len(taken))
+	for _, r := range taken {
+		b.handRepliesDeletedLater(ctx, r.k, r.handReplies)
 	}
 }
 

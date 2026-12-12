@@ -691,7 +691,8 @@ func (b *Bot) paidUnlessBroken(k convKey, key owedKey, w *owedWrite, broken brok
 // starts no turn, as for a connection not served: ctx is read after the
 // lookup returns, which a cached entry answers whatever ctx says (HC2-51).
 // What it restores is written all the same, and waits for the next turn.
-// Its own read failing leaves what they answered stood down (H-C).
+// Its own read failing keeps them for the tidy tick to try again
+// (handRepliesDeleted, retryHandReplies; HC2-57), which runs this again.
 func (b *Bot) handRepliesDeletedLater(ctx context.Context, k convKey, handReplies []int) {
 	if len(handReplies) == 0 {
 		return

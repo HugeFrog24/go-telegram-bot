@@ -26,7 +26,7 @@ import (
 // turnsMu; the peer registry's mu under businessConnsMu; userLimitersMu
 // under albumBuffersMu. holdsMu is a leaf, and a hold's release takes no
 // other lock (M1), so both run under any of them; tombstonesMu, connWorkMu,
-// journalMu and videoRefMu are leaves too.
+// journalMu, videoRefMu and handReplyRetries' mu are leaves too.
 type Bot struct {
 	tgBot           TelegramClient
 	db              *gorm.DB
@@ -291,6 +291,12 @@ type Bot struct {
 	businessRefused   map[string]bool
 	businessStrangers []string
 	businessConnsMu   sync.Mutex
+
+	// handReplyRetries is the owner's deleted hand replies whose
+	// restoration could not read what it needs (handRepliesDeleted), which
+	// the tidy tick tries again (retryHandReplies, HC2-57). Its own lock
+	// guards it.
+	handReplyRetries handReplyRetries
 
 	// peers is the registry of the connections the bots of the process
 	// serve (peerBusiness, L6): the process's own, which main shares between

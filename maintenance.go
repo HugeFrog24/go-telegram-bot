@@ -127,12 +127,14 @@ func (b *Bot) sweepState() { b.sweepStateIn(context.Background()) }
 // settle's statements take it, so a stop ends them; a trim's, an unread
 // deletion's and a hard part's writes do not take it, the hard part's
 // compensation running to its own timeout so its uploads are recorded
-// whatever: at most one such payment runs on past a stop), the rows whose
-// blanking failed with no cleanup record to find
-// them by (reblankFailed), and last the truncation of the database's log,
-// once a tick for all the bots sharing it (checkpointErased), here so a
-// Files API that hangs, holding the cleanup job up, never delays it (blind
-// H-B1 r5b #4).
+// whatever: at most one such payment runs on past a stop), the
+// restorations of what the owner's deleted hand replies answered whose
+// reads failed, a few conversations a tick (retryHandReplies, HC2-57: off
+// the tick, as a payment's restoration is), the rows whose blanking failed
+// with no cleanup record to find them by (reblankFailed), and last the
+// truncation of the database's log, once a tick for all the bots sharing it
+// (checkpointErased), here so a Files API that hangs, holding the cleanup
+// job up, never delays it (blind H-B1 r5b #4).
 func (b *Bot) sweepStateIn(ctx context.Context) {
 	// Each on its own: one that panics skips none of the others (SR3-7).
 	b.maintenanceStep("idle memories", func() { b.sweepIdleMemories() })
@@ -141,6 +143,7 @@ func (b *Bot) sweepStateIn(ctx context.Context) {
 	b.maintenanceStep("limiters", func() { b.sweepLimiters() })
 	b.maintenanceStep("restart budgets", b.sweepRestartBudgets)
 	b.maintenanceStep("owed writes", func() { b.payDebtsIn(ctx) })
+	b.maintenanceStep("hand replies again", func() { b.retryHandReplies(ctx) })
 	b.maintenanceStep("blankings again", b.reblankFailed)
 	b.maintenanceStep("log truncation", b.checkpointErased)
 }
