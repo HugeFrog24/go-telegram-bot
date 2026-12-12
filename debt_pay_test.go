@@ -481,7 +481,8 @@ func TestDebtPay_TicksPayWhatTheBasePaidAcrossWhereTheyResume(t *testing.T) { //
 // 40 payments: the first and last, each conversation's first and last, and
 // 30 at random), each one's id one less and one more, each conversation's
 // start and end, conversations owing nothing (between, before every one,
-// after every one), and the zero place resumed. The seed is logged.
+// after every one), and the zero place resumed. The seed is logged. A fixed
+// case comes first (N3, below).
 func TestDebtPay_ATickBuildsTheBasesPaymentsFromEveryPlaceItResumesAt(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	seed := uint64(time.Now().UnixNano())
 	t.Logf("seed %d", seed)
@@ -498,6 +499,24 @@ func TestDebtPay_ATickBuildsTheBasesPaymentsFromEveryPlaceItResumesAt(t *testing
 			}
 		}
 	}
+	// N3 (the scoped F1a round 2 review): a fixed case first, that a build
+	// going on past a payment of the resume conversation's own part that
+	// does not fit (s54_last_skips_on) fails on every run. Resumed at A's
+	// settle, the tick builds C's 63 settles (63), then A's part at or
+	// before it: its trim (2) does not fit, and the build stops there,
+	// though A's settle (1) would.
+	a, c := convKey{chatID: 5}, convKey{chatID: 81001}
+	b.owe(a, owedTrim, []uint{1}, owedWrite{gone: map[int]bool{1: true}})
+	b.owe(a, owedSettle, []uint{1}, owedWrite{})
+	for id := range debtTickStatements - 1 {
+		b.owe(c, owedSettle, []uint{uint(1 + id)}, owedWrite{})
+	}
+	b.chatMemoriesMu.RLock()
+	resume := debtPos{k: a, op: owedSettle, id: 1}
+	want, got := baseTickUnits(b, resume, true), b.debtUnitsLocked(resume, true)
+	b.chatMemoriesMu.RUnlock()
+	require.Len(t, want, debtTickStatements-1, "C's settles: A's trim does not fit after them")
+	require.Equal(t, want, got, "the fixed case")
 	randomIDs := func(n int) []uint {
 		ids := make([]uint, rng.IntN(1+n))
 		for i := range ids {

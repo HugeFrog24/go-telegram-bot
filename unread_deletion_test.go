@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -218,6 +219,54 @@ func TestDeletionDebt_AHandReplysRestorationReadsTheStopAfterItsLookup(t *testin
 	assert.False(t, owes(b, shopChat), "paid")
 	assertRestoredUnanswered(t, b)
 	settle(t, b)
+}
+
+// HC2-52: a payment's restoration through a connection the bot cannot tell
+// it serves restores the question and starts no turn: its own lookup holds
+// the turn back (answerRestored, which logs so), as in the handler (blind
+// r3 F3). The connection is either disabled by the business before the
+// payment, its cached entry saying so, where the intake would refuse the
+// turn as well (bufferIntake), so the log tells which held it back; or no
+// longer to be looked up (no entry cached, the lookup failing), where no
+// other check stands in the way. A pin, green at its parent: the served
+// check inverted fails it.
+func TestDeletionDebt_AHandReplysRestorationStartsNoTurnThroughAConnectionNotServed(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, notServed := range []struct {
+		name string
+		make func(t *testing.T, b *Bot)
+	}{
+		{"disabled", func(t *testing.T, b *Bot) {
+			b.handleUpdate(context.Background(), nil, connectionUpdate("bc1", testShopID, false))
+			waitAllIdle(t, b)
+			conn, cached := b.cachedBusinessConn("bc1", 0)
+			require.True(t, cached && !conn.enabled, "disabled, and cached so")
+		}},
+		{"not looked up", func(t *testing.T, b *Bot) {
+			b.businessConnsMu.Lock()
+			b.businessConns = map[string]businessConn{}
+			b.businessConnsMu.Unlock()
+			b.tgBot.(*MockTelegramClient).GetBusinessConnectionFunc = func(context.Context, *bot.GetBusinessConnectionParams) (*models.BusinessConnection, error) {
+				return nil, errors.New("telegram: 502 bad gateway")
+			}
+		}},
+	} {
+		t.Run(notServed.name, func(t *testing.T) {
+			stub := newAnthropicStub(t, candleFarmStream())
+			b, _ := historyTestBot(t, stub)
+			logged := captureInfoLocked(t)
+			_ = captureErrorsLocked(t)
+			handReplyDeletedUnread(t, b)
+			notServed.make(t, b)
+			require.True(t, owes(b, shopChat), "the deletion still owed")
+			b.payDebts()
+			b.maintaining.Wait()
+			assert.False(t, owes(b, shopChat), "paid")
+			assertRestoredUnanswered(t, b)
+			assert.Contains(t, logged.String(), "is not one the bot can tell it serves now", "held back by the restoration's own lookup")
+			settle(t, b)
+			assert.Empty(t, stub.requestBetas(), "no request")
+		})
+	}
 }
 
 // Blind r4 #3 (BP8), inverted: a possibly delivered reply filed after a
@@ -710,7 +759,9 @@ func TestDeletionDebt_ARefusedMessagesDeletionIsPaidAsItWasOwed(t *testing.T) { 
 // other's was owed with the row standing for its message (both owed, or
 // the second handled): there the twin is both at once, "H {10,11}", as the
 // deletion applied counts both messages placed (placedBy, R2-2; at 6d56dae
-// those four took the reply, as "H 11; H 10" and "H 10; H 11" do).
+// those four took the reply, as "H 11; H 10" and "H 10; H 11" do). Each
+// subtest runs its twin itself, on a bot of its own (the scoped F1a round 2
+// review's N2), so a run of any one subtest alone checks it too.
 func TestDeletionDebt_ARowThatGoesWholeKeepsTheReplyAsItsHandlerWould(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	type step struct {
 		owed bool
@@ -736,31 +787,40 @@ func TestDeletionDebt_ARowThatGoesWholeKeepsTheReplyAsItsHandlerWould(t *testing
 		{"F 10; H 11", "H {10,11}", []step{f(10), h(11)}, true},
 		{"F 10; F 11", "H {10,11}", []step{f(10), f(11)}, true},
 	}
-	kept := map[string]bool{}
+	stepsOf := make(map[string][]step, len(scenarios))
+	for _, sc := range scenarios {
+		stepsOf[sc.name] = sc.steps
+	}
+	// keeps runs steps on a bot of its own, and reports whether the
+	// possibly delivered reply is kept.
+	keeps := func(t *testing.T, steps []step) bool {
+		t.Helper()
+		b, _ := historyTestBot(t, nil)
+		maybeReplyIn(t, b, 3, "QUESTION", "REPLY THAT MAY HAVE GONE OUT")
+		sentReplyIn(t, b, 7, "SECOND QUESTION", "BOT REPLY IN TWO PARTS", 10, 11)
+		for _, s := range steps {
+			if s.owed {
+				deleteWhileReadFails(t, b, s.ids...)
+				continue
+			}
+			b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, s.ids...))
+			waitAllIdle(t, b)
+		}
+		for range 3 {
+			b.payDebts()
+		}
+		require.False(t, owes(b, shopChat), "paid")
+		require.False(t, storedAnywhere(t, b, "BOT REPLY IN TWO PARTS"), "the row went whole")
+		return storedAnywhere(t, b, "REPLY THAT MAY HAVE GONE OUT")
+	}
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {
-			b, _ := historyTestBot(t, nil)
 			_ = captureInfo(t)
 			_ = captureErrors(t)
-			maybeReplyIn(t, b, 3, "QUESTION", "REPLY THAT MAY HAVE GONE OUT")
-			sentReplyIn(t, b, 7, "SECOND QUESTION", "BOT REPLY IN TWO PARTS", 10, 11)
-			for _, s := range sc.steps {
-				if s.owed {
-					deleteWhileReadFails(t, b, s.ids...)
-					continue
-				}
-				b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, s.ids...))
-				waitAllIdle(t, b)
-			}
-			for range 3 {
-				b.payDebts()
-			}
-			require.False(t, owes(b, shopChat), "paid")
-			require.False(t, storedAnywhere(t, b, "BOT REPLY IN TWO PARTS"), "the row went whole")
-			kept[sc.name] = storedAnywhere(t, b, "REPLY THAT MAY HAVE GONE OUT")
-			assert.Equal(t, sc.kept, kept[sc.name], "the possibly delivered reply kept")
+			kept := keeps(t, sc.steps)
+			assert.Equal(t, sc.kept, kept, "the possibly delivered reply kept")
 			if sc.twin != "" {
-				assert.Equal(t, kept[sc.twin], kept[sc.name], "as %s keeps it", sc.twin)
+				assert.Equal(t, keeps(t, stepsOf[sc.twin]), kept, "as %s keeps it, run here", sc.twin)
 			}
 		})
 	}

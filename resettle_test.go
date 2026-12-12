@@ -22,6 +22,24 @@ import (
 // failFollowUp. It returns the reply and the count of settle writes.
 func settleRetryOwingDelete(t *testing.T, b *Bot, failFollowUp bool) (Message, *atomic.Int32) {
 	t.Helper()
+	reply := replySettleOwed(t, b)
+	writes := countSettles(t, b, func(n int32, tx *gorm.DB) {
+		switch n {
+		case 1:
+			b.owe(shopChat, owedDelete, []uint{reply.ID}, owedWrite{})
+		case 2:
+			if failFollowUp {
+				_ = tx.AddError(errors.New("disk I/O error"))
+			}
+		}
+	})
+	return reply, writes
+}
+
+// replySettleOwed files a reply in shopChat, sent as 901, whose settle is
+// owed live (its settling write failed), and returns it.
+func replySettleOwed(t *testing.T, b *Bot) Message {
+	t.Helper()
 	storeTgIn(t, b, shopChat, 31, "QUESTION")
 	turn := filingTurn(t, b, shopChat)
 	b.noteSent(turn, delivered{text: "REPLY", ids: []int{901}})
@@ -31,24 +49,27 @@ func settleRetryOwingDelete(t *testing.T, b *Bot, failFollowUp bool) (Message, *
 	b.finishTurn(turn)
 	require.True(t, owes(b, shopChat))
 	settles.Store(false)
+	return reply
+}
+
+// countSettles counts the reply rows' settling writes from now on, and
+// has during (when given) see the nth as it goes to the database.
+func countSettles(t *testing.T, b *Bot, during func(n int32, tx *gorm.DB)) *atomic.Int32 {
+	t.Helper()
 	writes := new(atomic.Int32)
-	name := "test:retry_owes_delete"
+	name := "test:count_settles"
 	require.NoError(t, b.db.Callback().Update().Before("gorm:begin_transaction").Register(name, func(tx *gorm.DB) {
 		if set, ok := tx.Statement.Dest.(map[string]any); ok {
 			if _, settling := set["answers_telegram_id"]; settling {
-				switch writes.Add(1) {
-				case 1:
-					b.owe(shopChat, owedDelete, []uint{reply.ID}, owedWrite{})
-				case 2:
-					if failFollowUp {
-						_ = tx.AddError(errors.New("disk I/O error"))
-					}
+				n := writes.Add(1)
+				if during != nil {
+					during(n, tx)
 				}
 			}
 		}
 	}))
 	t.Cleanup(func() { _ = b.db.Callback().Update().Remove(name) })
-	return reply, writes
+	return writes
 }
 
 // otherDeletes owes, in n conversations of connection conn, a delete of a
@@ -98,6 +119,91 @@ func TestDebtPay_AResettleThatDoesNotFitStartsTheNextTick(t *testing.T) { //NOSO
 	assert.True(t, row.DeletedAt.Valid, "its delete paid first")
 	assert.False(t, owes(b, shopChat))
 	assert.Equal(t, []string{"QUESTION"}, memoryIn(restarted(t, b), shopChat))
+}
+
+// HC2-52: the follow-up that fits the tick's cap exactly (62 deletes, the
+// retry and it: 64) is made in the same tick, and nothing after it: the
+// cap is a bound it may reach. A cap checked with >= (the round-5 survivor)
+// leaves it to the next tick.
+func TestDebtPay_AResettleThatFitsTheCapExactlyIsMadeInTheSameTick(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	reply, writes := settleRetryOwingDelete(t, b, false)
+	for c := range debtTickStatements - 2 { // paid before shopChat's settle
+		b.owe(chatKey(int64(60000+c)), owedDelete, []uint{uint(900000 + c)}, owedWrite{})
+	}
+	after := otherDeletes(b, "bc9", 1) // after it in the tick's order
+	b.payDebts()
+	assert.Equal(t, int32(2), writes.Load(), "the retry and its follow-up, the cap reached exactly")
+	assert.False(t, owesOnto(b, shopChat, reply.ID, owedSettle), "the follow-up paid: its record taken off")
+	assert.True(t, owes(b, after[0]), "the cap spent: nothing after it")
+}
+
+// HC2-52's fresh pass (asideCoveredSettles, resettled): what puts a settle
+// aside, and what follows a payment up, touches settles alone.
+
+// A settle already aside, whose reply an unread deletion owed as it is paid
+// covers, is not put aside again (a record of its own that its payment
+// could not take off, and that the same tick would write once more): it is
+// written once, and taken off.
+func TestSettleDebt_ASettleAsideIsNotPutAsideAgainAsItIsPaid(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	reply := replySettleOwed(t, b)
+	b.owe(shopChat, owedDelete, []uint{reply.ID}, owedWrite{}) // puts the settle aside (P2)
+	require.True(t, owedRecord(t, b, shopChat, reply.ID, owedSettle).aside)
+	writes := countSettles(t, b, func(n int32, _ *gorm.DB) {
+		if n == 1 { // the customer deletes the reply, its rows unread, as it is written
+			b.oweUnread(shopChat, map[int]bool{901: true}, nil, 0)
+		}
+	})
+	b.payDebts()
+	assert.Equal(t, int32(1), writes.Load(), "written once")
+	assert.False(t, owesOnto(b, shopChat, reply.ID, owedSettle), "paid: taken off")
+}
+
+// A delete whose payment an unread deletion owed in its conversation meets
+// is taken off as paid: putting settles aside leaves every other record as
+// it is.
+func TestDebtPay_ADeletePaidAsAnUnreadDeletionIsOwedIsTakenOff(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	k := chatKey(8602)
+	b.owe(k, owedDelete, []uint{7}, owedWrite{})
+	var once atomic.Bool
+	name := "test:unread_owed_as_paid"
+	require.NoError(t, b.db.Callback().Delete().Before("gorm:begin_transaction").Register(name, func(tx *gorm.DB) {
+		if tx.Statement.Table == "messages" && once.CompareAndSwap(false, true) {
+			b.oweUnread(k, map[int]bool{70: true}, nil, 0)
+		}
+	}))
+	t.Cleanup(func() { _ = b.db.Callback().Delete().Remove(name) })
+	assert.Equal(t, 1, b.payDebts())
+	assert.False(t, owesOnto(b, k, 7, owedDelete), "paid: taken off")
+}
+
+// A row's delete, paid before the settle owed aside of the same row (by
+// op), makes no follow-up (resettled follows up a settle's payment alone):
+// one there would be a payment of nothing, its place the delete's, that
+// spends the tick's cap. With the tick filled to exactly 64 by them, the
+// settle is still paid in it, and written once.
+func TestDebtPay_ARowsDeleteMakesNoFollowUpOfItsSettle(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	reply := replySettleOwed(t, b)
+	b.owe(shopChat, owedDelete, []uint{reply.ID}, owedWrite{}) // puts the settle aside (P2)
+	require.True(t, owedRecord(t, b, shopChat, reply.ID, owedSettle).aside)
+	for c := range debtTickStatements - 2 { // paid before shopChat's delete and settle
+		b.owe(chatKey(int64(60000+c)), owedDelete, []uint{uint(900000 + c)}, owedWrite{})
+	}
+	writes := countSettles(t, b, nil)
+	assert.Equal(t, debtTickStatements, b.payDebts(), "every payment, the cap reached exactly")
+	assert.Equal(t, int32(1), writes.Load(), "the settle written once")
+	assert.False(t, owes(b, shopChat))
 }
 
 // The retry whose record was replaced meanwhile (owed aside) is not
