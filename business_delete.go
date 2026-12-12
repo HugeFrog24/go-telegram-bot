@@ -88,6 +88,20 @@ func (b *Bot) handleDeletedBusinessMessages(ctx context.Context, deleted *models
 		// the replies any of them may be (ruling R-f, which lets it take a
 		// reply it did not name), noted on the running turn first, as
 		// below.
+		//
+		// That holds for a connection the bot does not serve (served
+		// false) too (HC2-56): with the rows unread, it cannot tell a
+		// stranger's conversation, which holds no row, from one of a
+		// connection it served once, disabled or taken off the allowlist
+		// since, whose rows the deletion must still reach (README: a
+		// deletion reaches that conversation's own rows also once the bot
+		// no longer serves the connection). Such a record costs its own
+		// conversation alone (the views of its rows, owedView, and its
+		// memory, which is not unloaded while it owes: evictableLocked)
+		// and a share of the tidy tick's bounded payments
+		// (debtTickStatements: 2, as any unread deletion's): a
+		// stranger's payment, its reads working, finds no row and writes
+		// nothing.
 		ErrorLogger.Printf("[%s] reading the messages deleted in chat %v, owed: %v", b.config.ID, k, err)
 		notOwn := b.notOwn(k, ids)
 		newest := 0
