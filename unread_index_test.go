@@ -135,8 +135,10 @@ func checkPlaced(t *testing.T, b *Bot, k convKey, item int, before map[*owedWrit
 
 // indexProbes is rows of every shape a view meets, of row ids 1 to 20 and
 // Telegram messages 1 to 12: a user's message, an album recorded and one
-// still arriving (its items alone), a reply, and a possibly delivered one
-// answering a message or none.
+// still arriving (its items alone), a reply, one of the bot's sent as
+// several messages, an album of the business owner's, and a possibly
+// delivered reply answering a message or none, alone or carrying the
+// messages it went out as (R2-4).
 func indexProbes(rng *rand.Rand) []Message {
 	var probes []Message
 	tg := func() int { return 1 + rng.IntN(12) }
@@ -154,7 +156,10 @@ func indexProbes(rng *rand.Rand) []Message {
 		}
 		probes = append(probes,
 			Message{ID: id, IsUser: true, Text: "ALBUM", TelegramMessageID: items[0], TelegramMessageIDs: items, ImageFileIDs: files},
-			Message{ID: id, IsUser: true, Text: "ARRIVING", TelegramMessageID: items[0], TelegramMessageIDs: items})
+			Message{ID: id, IsUser: true, Text: "ARRIVING", TelegramMessageID: items[0], TelegramMessageIDs: items},
+			Message{ID: id, IsUser: false, Text: "REPLY IN PARTS", TelegramMessageID: items[0], TelegramMessageIDs: items, AnswersTelegramID: tg()},
+			Message{ID: id, IsUser: false, UserRole: roleBusinessOwner, Text: "OWNER ALBUM", TelegramMessageID: items[0], TelegramMessageIDs: items, ImageFileIDs: files},
+			Message{ID: id, IsUser: false, Text: "MAYBE IN PARTS", PossiblyDelivered: true, TelegramMessageID: items[0], TelegramMessageIDs: items, AnswersTelegramID: rng.IntN(14)})
 	}
 	return probes
 }

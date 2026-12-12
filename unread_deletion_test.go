@@ -599,3 +599,123 @@ func TestDeletionDebt_ARefusedMessagesDeletionIsPaidAsItWasOwed(t *testing.T) { 
 	b.payDebts()
 	assertReplyKept(t, b, "REPLY THAT MAY HAVE GONE OUT")
 }
+
+// R2-4 (the scoped reviewer's P1 and P4, in the suite).
+
+// P1: a reply of the bot's sent as two messages, 10 and 11, whose row a
+// deletion of either takes whole (cutRow), and a possibly delivered reply
+// answering message 3. Each scenario's deletions come in turn, handled (H:
+// the rows read) or owed unread while the rows' read fails and paid after
+// (F); the possibly delivered reply is kept as the handler keeps it reading
+// the rows as each deletion comes: taken when no row stood for a message
+// deleted then. Each owed scenario ends as its twin, handled: every F an H,
+// except where the deletion applied first took the row whole while the
+// other's was owed with the row standing for its message (both owed, or
+// the second handled): there the twin is both at once, "H {10,11}", as the
+// deletion applied counts both messages placed (placedBy, R2-2; at 6d56dae
+// those four took the reply, as "H 11; H 10" and "H 10; H 11" do).
+func TestDeletionDebt_ARowThatGoesWholeKeepsTheReplyAsItsHandlerWould(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	type step struct {
+		owed bool
+		ids  []int
+	}
+	h := func(ids ...int) step { return step{ids: ids} }
+	f := func(ids ...int) step { return step{owed: true, ids: ids} }
+	scenarios := []struct {
+		name, twin string
+		steps      []step
+		kept       bool
+	}{
+		{"H 11", "", []step{h(11)}, true},
+		{"F 11", "H 11", []step{f(11)}, true},
+		{"H 10", "", []step{h(10)}, true},
+		{"F 10", "H 10", []step{f(10)}, true},
+		{"H {10,11}", "", []step{h(10, 11)}, true},
+		{"F {10,11}", "H {10,11}", []step{f(10, 11)}, true},
+		{"H 11; H 10", "", []step{h(11), h(10)}, false}, // 10's deletion came with the row gone
+		{"F 11; H 10", "H {10,11}", []step{f(11), h(10)}, true},
+		{"F 11; F 10", "H {10,11}", []step{f(11), f(10)}, true},
+		{"H 10; H 11", "", []step{h(10), h(11)}, false},
+		{"F 10; H 11", "H {10,11}", []step{f(10), h(11)}, true},
+		{"F 10; F 11", "H {10,11}", []step{f(10), f(11)}, true},
+	}
+	kept := map[string]bool{}
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			b, _ := historyTestBot(t, nil)
+			_ = captureInfo(t)
+			_ = captureErrors(t)
+			maybeReplyIn(t, b, 3, "QUESTION", "REPLY THAT MAY HAVE GONE OUT")
+			sentReplyIn(t, b, 7, "SECOND QUESTION", "BOT REPLY IN TWO PARTS", 10, 11)
+			for _, s := range sc.steps {
+				if s.owed {
+					deleteWhileReadFails(t, b, s.ids...)
+					continue
+				}
+				b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, s.ids...))
+				waitAllIdle(t, b)
+			}
+			for range 3 {
+				b.payDebts()
+			}
+			require.False(t, owes(b, shopChat), "paid")
+			require.False(t, storedAnywhere(t, b, "BOT REPLY IN TWO PARTS"), "the row went whole")
+			kept[sc.name] = storedAnywhere(t, b, "REPLY THAT MAY HAVE GONE OUT")
+			assert.Equal(t, sc.kept, kept[sc.name], "the possibly delivered reply kept")
+			if sc.twin != "" {
+				assert.Equal(t, kept[sc.twin], kept[sc.name], "as %s keeps it", sc.twin)
+			}
+		})
+	}
+}
+
+// P4: the deletion of a message of the bot's own (one it deleted itself:
+// noteOwnMessages) or of one it refused (noteRefused), which no row stands
+// for, takes no possibly delivered reply: handled, or owed unread and paid,
+// and paid after the bot counts it its own no longer (pushed off
+// ownMessagesPerChat; the refusal past tombstoneTTL): as the deletion was
+// owed (owedWrite.own, R2-3).
+func TestDeletionDebt_TheBotsOwnOrRefusedMessageTakesNoReply(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, c := range []struct {
+		name                  string
+		refused, owed, lapsed bool
+	}{
+		{"own, handled", false, false, false},
+		{"own, owed", false, true, false},
+		{"own, owed, pushed off before its payment", false, true, true},
+		{"refused, handled", true, false, false},
+		{"refused, owed", true, true, false},
+		{"refused, owed, lapsed before its payment", true, true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b, _ := historyTestBot(t, nil)
+			_ = captureInfo(t)
+			_ = captureErrors(t)
+			maybeReplyIn(t, b, 3, "QUESTION", "REPLY THAT MAY HAVE GONE OUT")
+			if c.refused {
+				b.noteRefused(shopTarget, 50)
+			} else {
+				b.noteOwnMessages(shopTarget, 50)
+			}
+			require.Empty(t, b.notOwn(shopChat, []int{50}), "the bot's")
+			if c.owed {
+				deleteWhileReadFails(t, b, 50)
+			} else {
+				b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 50))
+				waitAllIdle(t, b)
+			}
+			if c.lapsed {
+				if c.refused {
+					advance(b, tombstoneTTL+time.Second)
+				} else {
+					for id := range ownMessagesPerChat {
+						b.noteOwnMessages(shopTarget, 1000+id)
+					}
+				}
+				require.Equal(t, []int{50}, b.notOwn(shopChat, []int{50}), "the bot's no longer")
+			}
+			b.payDebts()
+			assertReplyKept(t, b, "REPLY THAT MAY HAVE GONE OUT")
+		})
+	}
+}

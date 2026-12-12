@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -469,4 +470,110 @@ func TestDebtPay_TicksPayWhatTheBasePaidAcrossWhereTheyResume(t *testing.T) { //
 		b.chatMemoriesMu.RUnlock()
 	}
 	assert.True(t, owes(b, failing), "only the failing settle is left")
+}
+
+// R2-4 (the scoped reviewer's P3, in the suite): the build against the
+// base's (baseTickUnits) over random debts, from every kind of place a tick
+// may resume at. Each round owes, over up to 12 conversations (private
+// chats, groups, topics, two connections), random settles, deletes and
+// purges (past 500, in batches), trims and unread deletions, a quarter of
+// the rounds up to 40 times as many; the places: none, every payment's (past
+// 40 payments: the first and last, each conversation's first and last, and
+// 30 at random), each one's id one less and one more, each conversation's
+// start and end, conversations owing nothing (between, before every one,
+// after every one), and the zero place resumed. The seed is logged.
+func TestDebtPay_ATickBuildsTheBasesPaymentsFromEveryPlaceItResumesAt(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	seed := uint64(time.Now().UnixNano())
+	t.Logf("seed %d", seed)
+	rng := rand.New(rand.NewPCG(seed, 0x54)) //nolint:gosec // G404: a test's sequence, not a secret
+	b, _ := historyTestBot(t, nil)
+	_ = captureInfo(t)
+	var pool []convKey
+	for _, conn := range []string{"", "bc1", "bc2"} {
+		for _, chat := range []int64{-1001, -7, 5, 81001, 81002} {
+			for _, thread := range []int{0, 4} {
+				if conn == "" || chat > 0 {
+					pool = append(pool, convKey{businessConnectionID: conn, chatID: chat, threadID: thread})
+				}
+			}
+		}
+	}
+	randomIDs := func(n int) []uint {
+		ids := make([]uint, rng.IntN(1+n))
+		for i := range ids {
+			ids[i] = uint(1 + rng.IntN(3000))
+		}
+		return ids
+	}
+	for round := range 60 {
+		b.chatMemoriesMu.Lock()
+		b.owed, b.unread, b.unreadSeq = nil, nil, 0
+		b.chatMemoriesMu.Unlock()
+		convs := slices.Clone(pool)
+		rng.Shuffle(len(convs), func(i, j int) { convs[i], convs[j] = convs[j], convs[i] })
+		scale := 1
+		if rng.IntN(4) == 0 {
+			scale = 40
+		}
+		for _, k := range convs[:1+rng.IntN(12)] {
+			n := 1 + rng.IntN(scale)
+			for range rng.IntN(1 + 3*n) {
+				b.owe(k, owedSettle, []uint{uint(1 + rng.IntN(3000))}, owedWrite{})
+			}
+			if rng.IntN(2) == 0 {
+				b.owe(k, owedDelete, randomIDs(60*n), owedWrite{hard: rng.IntN(2) == 0})
+			}
+			if rng.IntN(3) == 0 {
+				b.owe(k, owedPurge, randomIDs(30*n), owedWrite{})
+			}
+			for range rng.IntN(1 + 2*n) {
+				b.owe(k, owedTrim, []uint{uint(1 + rng.IntN(3000))}, owedWrite{gone: map[int]bool{1 + rng.IntN(50): true}})
+			}
+			for range rng.IntN(1 + 3*n) {
+				b.owe(k, owedUnread, []uint{0}, owedWrite{gone: map[int]bool{1 + rng.IntN(50): true}, maybeBefore: rng.IntN(3)})
+			}
+		}
+		b.chatMemoriesMu.RLock()
+		all := baseAllUnits(b)
+		picked := all
+		if len(all) > 40 {
+			picked = []debtUnit{all[0], all[len(all)-1]}
+			for i := 1; i < len(all); i++ {
+				if all[i].pos.k != all[i-1].pos.k {
+					picked = append(picked, all[i-1], all[i])
+				}
+			}
+			for range 30 {
+				picked = append(picked, all[rng.IntN(len(all))])
+			}
+		}
+		resumes := []debtPos{{}, {k: convKey{businessConnectionID: "zzz", chatID: 1}}, {k: convKey{chatID: -999999}}}
+		for _, u := range picked {
+			resumes = append(resumes, u.pos, debtPos{k: u.pos.k, op: u.pos.op, id: u.pos.id + 1})
+			if u.pos.id > 0 {
+				resumes = append(resumes, debtPos{k: u.pos.k, op: u.pos.op, id: u.pos.id - 1})
+			}
+		}
+		for _, k := range pool {
+			resumes = append(resumes, debtPos{k: k}, debtPos{k: k, op: owedUnread + 1}, debtPos{k: k, op: owedUnread, id: 1 << 30})
+		}
+		same := func(resume debtPos, resumed bool) bool { // none built is none, nil or empty
+			want, got := baseTickUnits(b, resume, resumed), b.debtUnitsLocked(resume, resumed)
+			if len(want) == 0 && len(got) == 0 {
+				return true
+			}
+			return assert.Equal(t, want, got, "seed %d, round %d: resumed (%v) at %+v", seed, round, resumed, resume)
+		}
+		ok := same(debtPos{}, false)
+		for _, resume := range resumes {
+			if !ok {
+				break
+			}
+			ok = same(resume, true)
+		}
+		b.chatMemoriesMu.RUnlock()
+		if !ok {
+			return
+		}
+	}
 }
