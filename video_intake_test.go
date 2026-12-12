@@ -1229,6 +1229,7 @@ func TestVideoJob_ADeletionDuringItsSaveStopsItWithNoNote(t *testing.T) { //NOSO
 			assert.Zero(t, notedRows(t, b), "no note, before the debt is paid as after")
 			assert.Contains(t, logged.String(), "not watched: it was deleted as it was saved")
 			assert.NotContains(t, logged.String(), "its save failed")
+			assert.NotContains(t, logged.String(), "its save had failed too", "R2-3: its save had not failed")
 			assert.Empty(t, stub.requestBetas(), "nothing is asked of the model")
 			assert.Zero(t, stub.uploadCount(), "nothing is uploaded")
 			b.payDebts()
@@ -1242,9 +1243,9 @@ func TestVideoJob_ADeletionDuringItsSaveStopsItWithNoNote(t *testing.T) { //NOSO
 // HC2-44: a video whose message's deletion lands just before the save
 // writes its file (the deletion's tombstone, then its drop of the message's
 // videos, which takes the record and removes the video's directory, so the
-// write fails) is logged as deleted as it was saved, with the bot's prefix,
-// never as a save that failed; it is stopped, with no note, and nothing of
-// it is kept.
+// write fails) is logged as deleted as it was saved, with the bot's prefix
+// (the failed write's error carried in its text: R2-3), never as a save
+// that failed; it is stopped, with no note, and nothing of it is kept.
 func TestVideoJob_ADeletionJustBeforeItsFileIsWrittenIsLoggedAsOne(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, stub, _, files := videoTurnBot(t)
 	logged := captureInfo(t)
@@ -1275,6 +1276,55 @@ func TestVideoJob_ADeletionJustBeforeItsFileIsWrittenIsLoggedAsOne(t *testing.T)
 	require.NotZero(t, rowID.Load())
 	assert.Contains(t, logged.String(), fmt.Sprintf("[%s] video message %d in chat %v not watched: it was deleted as it was saved", b.config.ID, rowID.Load(), shopChat))
 	assert.NotContains(t, logged.String(), "its save failed")
+	assert.Zero(t, notedRows(t, b), "no note")
+	assert.Empty(t, stub.requestBetas(), "nothing is asked of the model")
+	assert.Empty(t, liveVideos(t, b, shopChat), "nothing of it is kept")
+	requireJobsFree(t, b)
+}
+
+// R2-3 (blind F5): a save that fails for its own reason (here its write,
+// on a full disk) as its message's deletion lands is still the deletion's,
+// and carries that failure too: the job's log line, IDs and the error's
+// text alone, shows both. It is stopped, with no note, and nothing of it is
+// kept.
+func TestVideoJob_ASaveThatFailsAsItsMessageIsDeletedLogsItsOwnFailureToo(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, stub, _, files := videoTurnBot(t)
+	logged := captureInfo(t)
+	_ = captureErrors(t)
+	standInVideoTools(t)
+	files.put("v93", standInClip)
+	b.getOrCreateChatMemory(shopChat)
+	write := writeStoredVideo
+	t.Cleanup(func() { writeStoredVideo = write })
+	full := errors.New("no space left on the device (test)")
+	var landed atomic.Bool
+	var rowID atomic.Uint64
+	writeStoredVideo = func(*os.Root, string, []byte) error {
+		if landed.CompareAndSwap(false, true) {
+			var row Message
+			if b.db.Where("telegram_message_id = ?", 93).Limit(1).Find(&row).Error == nil {
+				rowID.Store(uint64(row.ID))
+			}
+			b.buryMessages(shopChat, []int{93})
+			b.dropVideosOfItems(shopChat, map[int]bool{93: true}, "its message was deleted")
+		}
+		return full // its own failure: nothing written
+	}
+
+	b.handleUpdate(context.Background(), nil, shopVideo(93, "SECRET caption", models.Video{Duration: 5}))
+	waitAllIdle(t, b)
+
+	require.True(t, landed.Load(), "the deletion landed as the save failed")
+	require.NotZero(t, rowID.Load())
+	var line string
+	for l := range strings.SplitSeq(logged.String(), "\n") {
+		if strings.Contains(l, "not watched: it was deleted as it was saved") {
+			line = l
+		}
+	}
+	assert.True(t, strings.HasPrefix(line, fmt.Sprintf("[%s] video message %d in chat %v not watched: it was deleted as it was saved: ", b.config.ID, rowID.Load(), shopChat)), line)
+	assert.True(t, strings.HasSuffix(line, errItemDeleted.Error()+"; its save had failed too: "+full.Error()), line)
+	assert.NotContains(t, logged.String(), "SECRET")
 	assert.Zero(t, notedRows(t, b), "no note")
 	assert.Empty(t, stub.requestBetas(), "nothing is asked of the model")
 	assert.Empty(t, liveVideos(t, b, shopChat), "nothing of it is kept")

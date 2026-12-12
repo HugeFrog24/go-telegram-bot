@@ -1474,8 +1474,9 @@ func TestSaveVideo_AVideoAndItsItemsDeletionInEitherOrder(t *testing.T) { //NOSO
 // (the record read by its drop), and the write fails: on Windows the
 // directory, which the save holds open, is pending deletion ("Access is
 // denied"), on Linux it is gone. The save looks again all the same, so
-// its error is the deletion's (errItemDeleted), not a failed write's, and
-// nothing of the video is left: no record, no directory. The second case of
+// its error is the deletion's (errItemDeleted), not a failed write's alone
+// (the write's failure is carried with it: R2-3, blind F5), and nothing of
+// the video is left: no record, no directory. The second case of
 // TestSaveVideo_AVideoAndItsItemsDeletionInEitherOrder met this by chance,
 // about once in 100 runs on Windows; the seam makes it happen every time.
 func TestSaveVideo_ADeletionJustBeforeItsFileIsWrittenIsTheDeletions(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
@@ -1507,7 +1508,7 @@ func TestSaveVideo_ADeletionJustBeforeItsFileIsWrittenIsTheDeletions(t *testing.
 	require.Error(t, wrote, "the write into the removed directory fails")
 	t.Logf("the write's error: %v", wrote)
 	require.ErrorIs(t, err, errItemDeleted)
-	assert.NotErrorIs(t, err, wrote, "the error is the deletion's, not the write's")
+	assert.ErrorIs(t, err, wrote, "R2-3: the write's failure is carried with the deletion")
 	assert.Zero(t, storedItemVideos(t, b, shopChat, 21), "no record is left")
 	var recorded []Video
 	require.NoError(t, b.db.Unscoped().Where("bot_id = ? AND path != ''", b.botID).Find(&recorded).Error)

@@ -2173,7 +2173,7 @@ func (b *Bot) keepVideo(ctx context.Context, job *videoJob, row Message, item in
 	v, err := b.saveVideo(row.conv(), item, w.Kind, data, probe)
 	switch {
 	case errors.Is(err, errItemDeleted):
-		InfoLogger.Printf("[%s] video message %d in chat %v not watched: it was deleted as it was saved", b.config.ID, row.ID, row.conv())
+		InfoLogger.Printf("[%s] video message %d in chat %v not watched: it was deleted as it was saved: %v", b.config.ID, row.ID, row.conv(), err)
 		return videoPrep{stopped: errItemDeleted}, false
 	case err != nil:
 		b.notWatched(row, "its save failed: "+err.Error())

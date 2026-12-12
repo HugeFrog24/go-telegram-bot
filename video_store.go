@@ -327,8 +327,11 @@ func finiteVideo(p mediaProbe) bool {
 // the deletion removed the video's directory just before it (HC2-44: on
 // Windows the directory, which the save holds open, is pending deletion,
 // "Access is denied"; on Linux it is gone), so the error is the
-// deletion's, never a failed save's, and keepVideo logs the video as
-// deleted as it was saved. Its record comes first, and a deletion lays its
+// deletion's, never a failed save's alone: a failure that came first, the
+// save's own (a full disk, an eviction's, a directory's) or the deletion's
+// doing (that write's), is carried with it (blind F5), and keepVideo logs
+// the video as deleted as it was saved, with the error's text
+// (deletedAsSaved). Its record comes first, and a deletion lays its
 // tombstones (and owes what it could not apply) before its drop of the
 // messages' videos reads the store (dropVideosOfItems): so either that drop
 // reads the record, and deletes the video, or the second look sees the
@@ -374,7 +377,7 @@ func (b *Bot) saveVideo(k convKey, tgMessageID int, kind string, data []byte, pr
 		_ = dir.Close()
 	}
 	if reserved && b.itemDeleted(k, tgMessageID) {
-		err, why = errItemDeleted, "its message was deleted as it was saved"
+		err, why = deletedAsSaved(err), "its message was deleted as it was saved"
 	}
 	if err != nil {
 		if reserved {
@@ -383,6 +386,16 @@ func (b *Bot) saveVideo(k convKey, tgMessageID int, kind string, data []byte, pr
 		return Video{}, fmt.Errorf("saving video %s of chat %v: %w", v.Ref, k, err)
 	}
 	return v, nil
+}
+
+// deletedAsSaved is the error of a save whose second look found its
+// message deleted (saveVideo): errItemDeleted, with failed, the failure
+// that came first, carried too where there was one (blind F5).
+func deletedAsSaved(failed error) error {
+	if failed == nil {
+		return errItemDeleted
+	}
+	return fmt.Errorf("%w; its save had failed too: %w", errItemDeleted, failed)
 }
 
 // writeVideoFile writes data as a new file name in dir, mode 0600: one that
