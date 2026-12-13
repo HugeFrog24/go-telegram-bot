@@ -177,3 +177,32 @@ func journalPhotoBot(t *testing.T) (*Bot, *anthropicStub, telegramRecord) {
 	b.getOrCreateChatMemory(shopChat)
 	return b, stub, tg
 }
+
+// R2-3 (the scoped F2 reviewer's sc_photo_live_no_ctx): an album photo
+// whose album's context ends (the album failed, or was cleared) as its
+// upload's journal entry is written, the photo itself still live: it is
+// not uploaded (an upload started then would only be deleted again), and
+// its entry is closed. uploadPhotoFromItem's check after the entry asks
+// the album's context as well as mediaItemLive.
+func TestJournal_AnItemWhoseAlbumEndsAsItsEntryIsWrittenIsNotUploaded(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	stub := newAnthropicStub(t)
+	b, tg := historyTestBot(t, stub)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	serveTelegramFiles(t, b.tgBot.(*MockTelegramClient), nil)
+	b.getOrCreateChatMemory(shopChat)
+	items := []*models.Message{shopPhoto(55, "alb", "ALBUM"), shopPhoto(56, "alb", "")}
+	row, err := b.storeMediaArrival(items[0], shopTarget, 55, []int{55, 56})
+	require.NoError(t, err)
+	album, end := context.WithCancel(context.Background())
+	defer end()
+	onJournalEntry(t, b, "-56-", end)
+
+	_, err = b.uploadPhotoFromItem(album, items[1], row)
+
+	assert.ErrorIs(t, err, context.Canceled, "its album's end")
+	assert.Zero(t, stub.uploadCount(), "not uploaded")
+	assert.Empty(t, stub.deletedFiles(), "so nothing to delete again")
+	assert.Zero(t, openEntries(t, b), "its entry closed")
+	assert.Empty(t, sentTexts(tg.sent), "nothing said")
+}

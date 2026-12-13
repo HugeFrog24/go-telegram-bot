@@ -2,8 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -318,4 +322,102 @@ func holdMediaJoin(t *testing.T, b *Bot) (joining, join chan struct{}) {
 	}))
 	t.Cleanup(func() { _ = b.db.Callback().Query().Remove(name) })
 	return joining, join
+}
+
+// R2-3 (the scoped F2 reviewer's sc_hardfor_no_carry): the bot-wide held
+// cutoffs carry a /clear_hard's hardness under a later /clear from the same
+// source, as the memory's own cutoff does (clearedHard,
+// TestClear_AHardCutoffStaysHardUnderALaterSoftClear): an admin's clear of
+// the sender in the chat (chatCutoffs), in every chat (allChatsCutoffs), or
+// of the whole private chat, the topic unloaded (chatClears). The
+// /clear_hard's delete fails, then the /clear's: the row both reached goes
+// at its join for good, its upload with it, as the /clear_hard deleted.
+func TestClear_AHeldHardCutoffStaysHardUnderALaterSoftClear(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const user = int64(559)
+	for _, src := range clearSources {
+		if held, _, _ := strings.Cut(src.name, ":"); held != "chatCutoffs" && held != "allChatsCutoffs" && held != "chatClears" {
+			continue
+		}
+		t.Run(src.name, func(t *testing.T) {
+			stub := newAnthropicStub(t)
+			b, _ := historyTestBot(t, stub)
+			_ = captureInfo(t)
+			_ = captureErrors(t)
+			k := src.k(user)
+			row := photoAside(t, b, k, user, "PHOTO-SECRET: before both held clears", "f-held")
+			arm := failAllDeletes(t, b.db)
+			arm.Store(true)
+			require.Error(t, src.clear(b, k, user, true))
+			require.Error(t, src.clear(b, k, user, false))
+			arm.Store(false)
+
+			_, ok := b.joinConversation(row)
+
+			require.False(t, ok)
+			stored, live := rowExists(t, b, row.ID)
+			assert.False(t, live)
+			assert.False(t, stored, "for good, as the /clear_hard deleted")
+			assert.Equal(t, 1, filesDeleted(stub, "f-held"), "its upload with it")
+		})
+	}
+}
+
+// failReReadAfterSoftDelete fails the first Unscoped read of message rows
+// after a soft delete of row id took it: deleteAsCleared's re-read of the
+// row, to delete it for good by the row as the database then holds it.
+func failReReadAfterSoftDelete(t *testing.T, b *Bot, id uint) {
+	t.Helper()
+	var armed atomic.Bool
+	deleted, read := "test:arm_reread_failure", "test:fail_reread"
+	require.NoError(t, b.db.Callback().Delete().After("gorm:delete").Register(deleted, func(db *gorm.DB) {
+		if db.Error == nil && !db.Statement.Unscoped && db.Statement.Table == "messages" && db.RowsAffected == 1 &&
+			slices.ContainsFunc(db.Statement.Vars, func(v any) bool { return fmt.Sprint(v) == fmt.Sprint(id) }) {
+			armed.Store(true)
+		}
+	}))
+	require.NoError(t, b.db.Callback().Query().Before("gorm:query").Register(read, func(db *gorm.DB) {
+		if _, ok := db.Statement.Dest.(*[]Message); ok && db.Statement.Unscoped && armed.CompareAndSwap(true, false) {
+			_ = db.AddError(errors.New("test: the row's re-read fails"))
+		}
+	}))
+	t.Cleanup(func() {
+		_ = b.db.Callback().Delete().Remove(deleted)
+		_ = b.db.Callback().Query().Remove(read)
+	})
+}
+
+// R2-3 (the scoped F2 reviewer's sc_reread_owe_soft): a join a /clear_hard
+// refused (its delete failed, so the row was left), whose own soft delete
+// takes the row, and whose re-read of it, to delete it for good, fails:
+// that delete is owed for good, and the tidy tick pays it so: it hands the
+// row's upload to the cleanup job (payHardPart), which deletes the upload
+// and then the row.
+func TestClear_ARefusedJoinsFailedReReadOwesItsRowForGood(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const user = int64(560)
+	stub := newAnthropicStub(t)
+	b, _ := historyTestBot(t, stub)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	k := chatKey(user)
+	row := photoAside(t, b, k, user, "PHOTO-SECRET: its re-read fails", "f-reread")
+	arm := failAllDeletes(t, b.db)
+	arm.Store(true)
+	require.Error(t, clearSources[1].clear(b, k, user, true), "the /clear_hard's delete failed: its row is left")
+	arm.Store(false)
+	failReReadAfterSoftDelete(t, b, row.ID)
+
+	_, ok := b.joinConversation(row)
+
+	require.False(t, ok)
+	_, live := rowExists(t, b, row.ID)
+	assert.False(t, live, "the join's soft delete took it")
+	assert.True(t, owedRecord(t, b, k, row.ID, owedDelete).hard, "its delete for good owed")
+	b.sweepState()
+	assert.False(t, owes(b, k), "paid")
+	done, _ := b.runFileCleanup(context.Background())
+	assert.Equal(t, 1, done, "its upload handed to the cleanup job")
+	stored, _ := rowExists(t, b, row.ID)
+	assert.False(t, stored, "for good")
+	assert.Equal(t, 1, filesDeleted(stub, "f-reread"), "its upload with it")
+	assert.False(t, storedAnywhere(t, b, "PHOTO-SECRET: its re-read fails"))
 }
