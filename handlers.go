@@ -2121,9 +2121,15 @@ func countedNote(files []string, one, many string) string {
 //
 // msgID is the /clear command's Telegram message, in the conversation it
 // clears: a message of the senders it covers sent before it but handled
-// after it is cleared too (siblingCleared, R1). An admin's form that names
-// another chat has no such message there; it covers only rows stored before
-// its cutoff.
+// after it is cleared too (siblingCleared, R1). An admin's /clear <user_id>
+// form sent in a group keeps what the user sent after it in every
+// conversation of that group (clearSent, HC2-63), as any clear sent there;
+// in the chats it is not sent in it has no such message, and covers only
+// rows stored before its cutoff. Sent in a private chat it keeps nothing
+// there: a private chat holds no one's messages but its own user's, and the
+// forms clear the user's own private chat only when it is not the chat they
+// are sent in (the user's /clear there is their own: the first branch
+// below).
 func (b *Bot) clearChatHistory(ctx context.Context, to replyTarget, from profile, targetUserID int64, targetChatID int64, hardDelete bool, msgID int) {
 	currentUserID := from.id
 	mark := clearMark{msgID: msgID, hard: hardDelete}
@@ -2176,7 +2182,11 @@ func (b *Bot) clearChatHistory(ctx context.Context, to replyTarget, from profile
 		cutoff, pending, err = b.clearDirectChat(ctx, hardDelete, targetUserID)
 	}
 	if err == nil {
-		cutoff, more, err = b.clearUserMessages(ctx, hardDelete, userClear{userID: targetUserID, chatID: targetChatID})
+		var sentIn clearSent
+		if to.shared { // a group: the forms never run in a Business chat
+			sentIn = clearSent{chat: chatConn{conn: to.businessConnectionID, chatID: to.chatID}, msgID: msgID}
+		}
+		cutoff, more, err = b.clearUserMessages(ctx, hardDelete, userClear{userID: targetUserID, chatID: targetChatID, sentIn: sentIn})
 		pending = pending.with(more)
 	}
 	if !b.clearSucceeded(ctx, to, err) {
@@ -2319,10 +2329,13 @@ func (b *Bot) clearOwnMessages(ctx context.Context, to replyTarget, userID int64
 // cutoff beginUserClear takes. In that same step a running turn and a
 // waiting batch that hold their messages are dealt with
 // (stopForRemovalLocked): one answering only their messages, or their own
-// media message, ends silently; one that also answers others restarts
-// without them if it has shown nothing, or else finishes with its reply
-// stored aside; a waiting batch of theirs alone is dropped. pending are the
-// files that could not be deleted yet.
+// media message, ends silently; one that also answers others, or that read
+// one of their messages, restarts without them if it has shown nothing, or
+// else finishes with its reply stored aside; a waiting batch of theirs alone
+// is dropped. An admin's form leaves the rows the user sent after it in the
+// chat it was sent in (clearSent: its own delete there), and deletes the
+// rest up to the cutoff. pending are the files that could not be deleted
+// yet.
 func (b *Bot) clearUserMessages(ctx context.Context, hardDelete bool, c userClear) (cutoff uint, pending undeleted, err error) {
 	c.hard = hardDelete
 	cutoff, err = b.beginUserClear(c)
@@ -2333,7 +2346,22 @@ func (b *Bot) clearUserMessages(ctx context.Context, hardDelete bool, c userClea
 	if c.conv != nil {
 		query, args = b.leavingAlbums(*c.conv, c.mark.msgID, query, args)
 	}
-	pending, err = b.deleteClearedRows(ctx, hardDelete, clearReach{through: cutoff, msgID: c.mark.msgID}, query, args...)
+	if s := c.sentIn; s.msgID != 0 && (c.chatID == 0 || c.chatID == s.chat.chatID) {
+		// The chat it was sent in, every conversation of it, keeps what was
+		// sent after it; the rest, legacy rows (no connection) included, goes
+		// by the cutoff alone.
+		here, hereArgs := query+" AND business_connection_id = ? AND chat_id = ?", append(slices.Clone(args), s.chat.conn, s.chat.chatID)
+		for _, k := range b.albumConvs(s) {
+			here, hereArgs = b.leavingAlbums(k, s.msgID, here, hereArgs)
+		}
+		pending, err = b.deleteClearedRows(ctx, hardDelete, clearReach{through: cutoff, msgID: s.msgID}, here, hereArgs...)
+		query, args = query+" AND NOT (business_connection_id IS ? AND chat_id = ?)", append(slices.Clone(args), s.chat.conn, s.chat.chatID)
+	}
+	if err == nil {
+		var more undeleted
+		more, err = b.deleteClearedRows(ctx, hardDelete, clearReach{through: cutoff, msgID: c.mark.msgID}, query, args...)
+		pending = pending.with(more)
+	}
 	if err != nil {
 		b.userClearFailed(c, cutoff) // its cutoff kept for the process's life (L1)
 		return 0, pending, err

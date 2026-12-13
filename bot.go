@@ -89,7 +89,9 @@ type Bot struct {
 	// allChatsCutoffs holds, per user, the newest cutoff of an admin's
 	// /clear of their messages in every chat (beginUserClear with chat 0):
 	// a message of theirs at or below it was deleted, and never joins or
-	// loads, in any chat, including one whose memory was not loaded then.
+	// loads, in any chat, including one whose memory was not loaded then;
+	// but for one sent after the clear's command in the chat it was sent in
+	// (heldCutoff.sent, HC2-63).
 	// One entry per user so cleared, for clearKeep after that clear, or for
 	// the process's life once its delete failed (sweepClears); guarded by
 	// chatMemoriesMu.
@@ -1902,7 +1904,7 @@ func (c clearMarks) hardBefore(m Message) bool {
 // time it ran (through, its cutoff), but none sent after its own command
 // (msgID, its Telegram message in the conversation it clears; V1): a clear
 // handled late, after messages sent after it, leaves them. A clear with no
-// message in that conversation (an admin's form naming another chat, msgID
+// message in that conversation (an admin's form sent in another chat, msgID
 // 0), and a row that knows no Telegram message of its own, go by the cutoff
 // alone; but the row of an album still in flight goes by its items, as the
 // album knows them, before its row names them (albumsSentAfter).
@@ -2126,8 +2128,10 @@ func (b *Bot) keepJoined(chatMemory *ChatMemory, held Message, result *gorm.DB) 
 // whole conversation sent in it, a clear of its sender's messages in this
 // conversation, in every conversation with its chat ID, or in every chat,
 // an admin's clear of its whole chat (chatClears), up to that clear's
-// cutoff; a clear sent in this conversation never deletes a message sent
-// after it (clearReach). The caller holds chatMemoriesMu.
+// cutoff; a clear sent in this conversation, or an admin's clear of its
+// sender sent in any conversation of its chat, never deletes a message sent
+// after it (clearReach, heldCutoff.reaches). The caller holds
+// chatMemoriesMu.
 func (b *Bot) deletedByClear(chatMemory *ChatMemory, message Message) bool {
 	return message.ID != 0 && (message.ID <= chatMemory.clearedThrough || chatMemory.sentClear.reaches(message) ||
 		chatMemory.userCutoffs[message.UserID].reaches(message) || b.deletedEverywhere(message) ||
@@ -2142,13 +2146,14 @@ func (b *Bot) deletedByClear(chatMemory *ChatMemory, message Message) bool {
 // mark covers it; or one whose cutoff covers it and which kept no mark here:
 // one that created this memory or one it replaced (clearedHard), one of its
 // sender's messages in every conversation with its chat ID or in every
-// chat (chatCutoffs, allChatsCutoffs), or one of its whole private chat
-// (chatClears). The caller holds chatMemoriesMu.
+// chat (chatCutoffs, allChatsCutoffs: but for a message sent after the
+// newest such /clear_hard in the chat it was sent in, reachesHard), or one
+// of its whole private chat (chatClears). The caller holds chatMemoriesMu.
 func (b *Bot) deletedHard(chatMemory *ChatMemory, message Message) bool {
 	return chatMemory.clearedBefore.hardBefore(message) || chatMemory.userClearedBefore[message.UserID].hardBefore(message) ||
 		message.ID <= chatMemory.clearedHard ||
-		message.ID <= b.allChatsCutoffs[message.UserID].hard ||
-		message.ID <= b.chatCutoffs[chatUser{chatID: message.ChatID, userID: message.UserID}].hard ||
+		b.allChatsCutoffs[message.UserID].reachesHard(message) ||
+		b.chatCutoffs[chatUser{chatID: message.ChatID, userID: message.UserID}].reachesHard(message) ||
 		message.ID <= b.chatClears[chatConn{conn: message.BusinessConnectionID, chatID: message.ChatID}].hard
 }
 
@@ -2157,6 +2162,28 @@ func (b *Bot) deletedHard(chatMemory *ChatMemory, message Message) bool {
 type chatConn struct {
 	conn   string
 	chatID int64
+}
+
+// clearSent is the command of an admin's clear of a user's messages
+// (/clear <user_id> [chat_id]): the chat it was sent in (every conversation
+// of it: a chat's topics share one run of Telegram message ids) and its
+// message there; none (msgID 0) for a clear with no command. In that chat
+// the clear never deletes a message sent after it, as any clear sent there
+// (V1, HC2-63); elsewhere it goes by its cutoff alone.
+type clearSent struct {
+	chat  chatConn
+	msgID int
+}
+
+// in reports whether conversation k is of the chat s was sent in.
+func (s clearSent) in(k convKey) bool {
+	return s.msgID != 0 && s.chat == chatConn{conn: k.businessConnectionID, chatID: k.chatID}
+}
+
+// after reports whether m is a message of the chat s was sent in, sent
+// after it (sentAfter).
+func (s clearSent) after(m Message) bool {
+	return s.in(m.conv()) && sentAfter(m, s.msgID)
 }
 
 // unseenThread is a thread ID no topic has: a clear whose match takes a
@@ -2173,10 +2200,12 @@ func everyTopic(match func(convKey) bool, k convKey) bool {
 
 // deletedEverywhere reports whether an admin's clear of its sender's
 // messages, in every chat or in every conversation with its chat ID, deleted
-// message. The caller holds chatMemoriesMu.
+// message: the newest of each, up to its cutoff, but for a message sent
+// after its command in the chat it was sent in (heldCutoff.reaches,
+// HC2-63). The caller holds chatMemoriesMu.
 func (b *Bot) deletedEverywhere(message Message) bool {
-	return message.ID != 0 && (message.ID <= b.allChatsCutoffs[message.UserID].cutoff ||
-		message.ID <= b.chatCutoffs[chatUser{chatID: message.ChatID, userID: message.UserID}].cutoff)
+	return b.allChatsCutoffs[message.UserID].reaches(message) ||
+		b.chatCutoffs[chatUser{chatID: message.ChatID, userID: message.UserID}].reaches(message)
 }
 
 // chatUser is one user in every conversation with one chat ID.
@@ -3003,6 +3032,9 @@ type userClear struct {
 	// mark is the own /clear command sent in conv, if it was
 	// (siblingCleared).
 	mark clearMark
+	// sentIn is an admin's form's command: in the conversations of the chat
+	// it was sent in, nothing of the user's sent after it goes (HC2-63).
+	sentIn clearSent
 	// hard is whether it deletes for good (/clear_hard), which its cutoff
 	// kept bot-wide says (heldCutoff.hard, deletedHard).
 	hard bool
@@ -3049,7 +3081,8 @@ func (c userClear) rows(b *Bot) (string, []any) {
 // (ChatMemory.userCutoffs), the newest per sender, which is loaded first for
 // that; an admin's is kept bot-wide, one per user and chat ID (chatCutoffs)
 // or one per user for every chat (allChatsCutoffs), as it also covers
-// conversations not loaded yet. A failed delete leaves nothing to undo: the
+// conversations not loaded yet, with its command (c.sentIn): in the chat it
+// was sent in, it leaves what the user sent after it (HC2-63). A failed delete leaves nothing to undo: the
 // rows it missed stay out of memory.
 func (b *Bot) beginUserClear(c userClear) (uint, error) {
 	if c.conv != nil {
@@ -3069,18 +3102,21 @@ func (b *Bot) beginUserClear(c userClear) (uint, error) {
 			b.chatCutoffs = make(map[chatUser]heldCutoff)
 		}
 		cu := chatUser{chatID: c.chatID, userID: c.userID}
-		b.chatCutoffs[cu] = heldCutoff{cutoff: cutoff, at: now, hard: b.chatCutoffs[cu].hardFor(cutoff, c.hard)}
+		b.chatCutoffs[cu] = b.chatCutoffs[cu].heldAfter(cutoff, now, c.hard, c.sentIn)
 	default:
 		if b.allChatsCutoffs == nil {
 			b.allChatsCutoffs = make(map[int64]heldCutoff)
 		}
-		b.allChatsCutoffs[c.userID] = heldCutoff{cutoff: cutoff, at: now, hard: b.allChatsCutoffs[c.userID].hardFor(cutoff, c.hard)}
+		b.allChatsCutoffs[c.userID] = b.allChatsCutoffs[c.userID].heldAfter(cutoff, now, c.hard, c.sentIn)
 	}
 	for k, chatMemory := range b.chatMemories {
 		if !c.covers(k) {
 			continue
 		}
 		reach := clearReach{through: cutoff}
+		if c.sentIn.in(k) {
+			reach.msgID = c.sentIn.msgID // an admin's form: nothing of theirs sent after it in this chat goes (V1, HC2-63)
+		}
 		if c.conv != nil {
 			reach.msgID = c.mark.msgID // nothing of theirs sent after it goes (V1)
 			if chatMemory.userCutoffs == nil {

@@ -314,11 +314,42 @@ func (b *Bot) keptClearsLocked(k convKey, now time.Duration) *convClears {
 // (chatClears): the clear's cutoff, when it was taken, and whether its
 // delete failed (never expired then); hard is the highest cutoff among
 // those of its clears that were /clear_hard, 0 for none (deletedHard).
+// sent is the newest clear's command, and hardSent the newest /clear_hard's:
+// the chat it was sent in and its message there, in which that clear never
+// deleted a message sent after it (clearSent, HC2-63); none for a whole
+// private chat's (chatClears).
 type heldCutoff struct {
-	cutoff uint
-	at     time.Duration
-	failed bool
-	hard   uint
+	cutoff   uint
+	at       time.Duration
+	failed   bool
+	hard     uint
+	sent     clearSent
+	hardSent clearSent
+}
+
+// heldAfter is h once a clear of a user's messages whose cutoff is cutoff,
+// taken at at, sent as sent, and which deletes for good when hard is set, is
+// added to it: the newest clear's cutoff and command, and the newest
+// /clear_hard's (hardFor).
+func (h heldCutoff) heldAfter(cutoff uint, at time.Duration, hard bool, sent clearSent) heldCutoff {
+	next := heldCutoff{cutoff: cutoff, at: at, sent: sent, hard: h.hardFor(cutoff, hard), hardSent: h.hardSent}
+	if hard {
+		next.hardSent = sent
+	}
+	return next
+}
+
+// reaches reports whether the newest clear h holds deleted m: m is at or
+// below its cutoff, and not sent after its command in the chat it was sent
+// in.
+func (h heldCutoff) reaches(m Message) bool {
+	return m.ID != 0 && m.ID <= h.cutoff && !h.sent.after(m)
+}
+
+// reachesHard is reaches for the newest /clear_hard h holds (hard,
+// hardSent).
+func (h heldCutoff) reachesHard(m Message) bool {
+	return m.ID != 0 && m.ID <= h.hard && !h.hardSent.after(m)
 }
 
 // hardFor is h's hard cutoff once a clear whose cutoff is cutoff, and which

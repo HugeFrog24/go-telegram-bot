@@ -398,6 +398,22 @@ func (b *Bot) albumRowsSentAfter(k convKey, msgID int) (albums []albumAfter, sto
 	return albums, nil
 }
 
+// albumConvs is the conversations of the chat an admin's clear was sent in
+// (clearSent) that have an album in flight: in each, the clear leaves the
+// albums sent after it (leavingAlbums), as one sent there does.
+func (b *Bot) albumConvs(s clearSent) []convKey {
+	b.albumBuffersMu.Lock()
+	defer b.albumBuffersMu.Unlock()
+	var convs []convKey
+	b.albumsInFlight.Range(func(key, _ any) bool {
+		if k := key.(*pendingAlbum).to.conv(); s.in(k) && !slices.Contains(convs, k) {
+			convs = append(convs, k)
+		}
+		return true
+	})
+	return convs
+}
+
 func (b *Bot) flushAlbum(ctx context.Context, key albumKey) {
 	b.flushAlbumIf(ctx, key, 0)
 }
