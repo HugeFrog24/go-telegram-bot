@@ -558,8 +558,10 @@ func TestDebt_APaidOwedTrimCountsOne(t *testing.T) { //NOSONAR go:S100 -- unders
 // good by every path that deletes it so, as the debt's payment owes it
 // (payUnread): the Business deletion's handler (applyDeletion) and its
 // second pass over an album whose trim failed (reapplyTombstones), an owed
-// trim's payment (payOwed), a /clear's sibling (deleteSibling) and
-// /clear_hard (hardDeleteScope, clear_pending_test.go). The next tick, the
+// trim's payment (payOwed), a /clear's sibling (deleteSibling), which
+// shares its delete for good with a join a /clear_hard refused
+// (deleteAsCleared, deleteCleared, HC2-59), and /clear_hard
+// (hardDeleteScope, clear_pending_test.go). The next tick, the
 // records going through, records the upload for the cleanup job. At
 // 742b9e3 nothing was owed, and nothing retried it.
 

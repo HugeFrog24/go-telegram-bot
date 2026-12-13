@@ -33,7 +33,9 @@ type owedOp int
 const (
 	// owedDelete: the row of a deleted message leaves the history (a soft
 	// delete), and goes for good with its uploads too when hard (a
-	// /clear_hard's sibling, N5).
+	// /clear_hard's sibling, N5, or a join it refused, deleteCleared,
+	// HC2-59; a row kept for uploads whose cleanup records were lost,
+	// HC2-55).
 	owedDelete owedOp = iota + 1
 	// owedPurge: a row deleted, its uploads gone, goes for good.
 	owedPurge
@@ -415,8 +417,9 @@ func possiblyReplying(message Message, newest int, filedBefore uint) bool {
 // row away, only these place; the others do not: retention's sweep
 // (sweepRows), the blanking of a row kept for its uploads' cleanup
 // (keepForFileCleanup, keptRowBlank), a strip of uploads the API no longer
-// has (stripRow), a sibling's delete for good (deleteSibling, hard),
-// /clear_hard's delete for good (hardDeleteScope), the purges (an owed
+// has (stripRow), a sibling's or a refused join's delete for good
+// (deleteSibling, deleteCleared: deleteAsCleared, hard), /clear_hard's
+// delete for good (hardDeleteScope), the purges (an owed
 // purge's payment, deleteForGood), and the drop of a reply's row as it is
 // filed (settleFiledRow: its filing found stale, or wanted nowhere by a
 // clear that landed as it was filed). A trim that loses its
@@ -783,8 +786,9 @@ func (b *Bot) owesLocked(k convKey) bool {
 //   - a delete or a purge: 1 (a purge that goes through then reads its
 //     rows' videos: 1 to 3 more with V);
 //   - a settle: one transaction of 2;
-//   - a batch owed for good (a hard part: a /clear_hard's sibling, or rows
-//     kept for uploads whose cleanup records were lost, HC2-55): 7, its
+//   - a batch owed for good (a hard part: a /clear_hard's sibling, a row a
+//     /clear_hard deleted before it could join (deleteCleared, HC2-59), or
+//     rows kept for uploads whose cleanup records were lost, HC2-55): 7, its
 //     soft delete and read, three tries of its cleanup records 50 ms apart
 //     (+U), its blanking, and the purge of its rows that hold no upload;
 //     1 to 3 more with V;

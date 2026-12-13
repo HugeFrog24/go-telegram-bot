@@ -265,9 +265,10 @@ func (b *Bot) sweepIdleChunk(keys []convKey, idle time.Duration) int {
 
 // convClears is what a memory holds of its clears, apart from it while it
 // is unloaded (keptClears): the row cutoffs of the clear that created it and
-// of the clears sent in it, its senders' own clears' cutoffs, and the marks
-// of its clears (siblingCleared); when the newest of them was taken, and
-// whether one's delete failed.
+// of the clears sent in it, the highest of those a /clear_hard set
+// (clearedHard), its senders' own clears' cutoffs, and the marks of its
+// clears (siblingCleared); when the newest of them was taken, and whether
+// one's delete failed.
 type convClears struct {
 	clearedThrough    uint
 	clearedHard       uint

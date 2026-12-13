@@ -850,9 +850,10 @@ func (b *Bot) deleteFromMemory(k convKey, gone map[int]bool, wholeIDs []uint) {
 //
 // It returns what it left undone (deleteForGood's undeleted) and its
 // error: the debt's payment fails on a part left undone (payHardPart, P5);
-// a deletion's application (applyDeletionOnce's callers) and deleteSibling
-// owe a row kept for an upload whose cleanup record was lost a delete for
-// good (HC2-55).
+// a deletion's application (applyDeletionOnce's callers) and deleteAsCleared
+// (deleteSibling's, and deleteCleared's for a join a clear refused) owe a
+// row kept for an upload whose cleanup record was lost a delete for good
+// (HC2-55).
 func (b *Bot) hardDeleteRows(ctx context.Context, rows []Message) (undeleted, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), compensatingDeleteTimeout)
 	defer cancel()

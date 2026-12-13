@@ -10,7 +10,9 @@ import (
 // bot may never learn (user decision D10): an entry is committed before the
 // upload's request is sent (openJournal), and removed once its outcome is
 // known (closeJournal): its file ID recorded on its row, or deleted by a
-// compensation, or that delete handed to the cleanup job. An upload that
+// compensation, or that delete handed to the cleanup job; or at once, with
+// no upload made, when its item was taken while the entry was written
+// (uploadItemImage's live, HC2-60). An upload that
 // timed out, or was in flight when the process stopped, keeps its entry.
 // The reconcile deletes a listed file only while an open entry of its bot's
 // names it (reconcileUploads), so it never takes an upload its own database

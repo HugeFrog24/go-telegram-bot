@@ -61,9 +61,10 @@ func (b *Bot) handleVoiceMessage(ctx context.Context, message *models.Message, u
 		return // disabled while the note was transcribed
 	}
 	if err := b.mediaItemLive(userMsg, message.ID, beforeUpload); err != nil {
-		// Cleared or deleted while its audio downloaded (none of it was
-		// sent), or while it was transcribed: its transcript is not stored,
-		// no turn starts for it, and nothing is said.
+		// Cleared or deleted while its audio downloaded or while its request
+		// to ElevenLabs connected (none of it was sent), or while it was
+		// transcribed: its transcript is not stored, no turn starts for it,
+		// and nothing is said.
 		InfoLogger.Printf("[%s] voice note %d in chat %v dropped: %v", b.config.ID, userMsg.ID, to.conv(), err)
 		return
 	}
@@ -587,8 +588,10 @@ func (b *Bot) answerMedia(ctx context.Context, row Message, to replyTarget, req 
 			joined = outcome == joinOK
 		}
 		if !joined {
-			// Its row stays aside, and its uploads go; but a photo the
-			// business owner's hand reply answered keeps them with its row:
+			// Its row stays aside, unless a clear refused it, which deleted
+			// it as it deleted the rest (deleteCleared, deleteSibling), and
+			// its uploads go; but a photo the business owner's hand reply
+			// answered keeps them with its row:
 			// if that reply is deleted, the photo is answered after all (D5),
 			// and if the photo is deleted, or cleared for good, they go with
 			// its row.
