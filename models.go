@@ -296,6 +296,11 @@ type ChatMemory struct {
 	// below it predates the clear and never joins.
 	clearedThrough uint
 
+	// clearedHard is the highest cutoff among the /clear_hard commands that
+	// set or raised clearedThrough, 0 for none: a message at or below it that
+	// never joined goes for good (deletedHard).
+	clearedHard uint
+
 	// sentClear is what the newest clear of the whole conversation sent in
 	// it (handled last, whatever its message) reaches (beginClearWhere): a
 	// message it reaches was deleted, and never joins; one sent after it

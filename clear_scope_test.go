@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -174,12 +175,16 @@ func TestClear_OwnMessageJoiningBeforeTheDeleteStaysOut(t *testing.T) { //NOSONA
 	recordSends(tg)
 	storeTextFrom(t, b, groupChatID, alice, "where is the farm tab?")
 	late := storeAside(t, b, groupChatID, mallory, "my number is 555-0199")
-	var once sync.Once
+	var once atomic.Bool
 	joined := true
 	// Before the delete's transaction takes the one connection, which the
-	// join's own write needs.
+	// join's own write needs. Once only, and never waiting on itself: the
+	// refused join's own delete of the row (deleteCleared, HC2-59) comes
+	// through this callback too.
 	require.NoError(t, b.db.Callback().Delete().Before("gorm:begin_transaction").Register("test:late_join", func(*gorm.DB) {
-		once.Do(func() { _, joined = b.joinConversation(late) })
+		if once.CompareAndSwap(false, true) {
+			_, joined = b.joinConversation(late)
+		}
 	}))
 
 	b.handleUpdate(context.Background(), nil, commandUpdate(groupChatID, 13, mallory, "/clear"))

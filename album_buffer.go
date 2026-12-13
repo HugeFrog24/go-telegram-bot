@@ -310,8 +310,11 @@ var errAlbumRowUnstored = errors.New("the album's first row was not stored")
 // before it arrived or since, is on neither the row nor memory, so the
 // album goes by its newest item no deletion took: one whose only items
 // sent after the clear were deleted goes with it, in the database as in
-// memory (blind H-C1 #3). Only while a deletion took every item it has so
-// far (its first one, its later ones still to come) does it go by those.
+// memory (blind H-C1 #3), by the clear's own delete, or, when those items
+// are deleted only after the clear left the album, by its join, which the
+// clear then refuses (deleteCleared, HC2-59). Only while a deletion took
+// every item it has so far (its first one, its later ones still to come)
+// does it go by those.
 // An album whose row is still being stored is waited for, outside the
 // lock: its row is in the database before its id is known here. A clear
 // with no message of its own there (msgID 0) goes by its cutoff alone,

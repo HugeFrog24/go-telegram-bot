@@ -1703,6 +1703,8 @@ func (b *Bot) join(message Message, place func(*ChatMemory) (at int, seq uint64)
 		InfoLogger.Printf("[%s] message %d in chat %v did not join: %s", b.config.ID, message.ID, message.conv(), outcome)
 		switch {
 		case message.ID == 0:
+		case why.cleared:
+			b.deleteCleared(message, why.clearedHard)
 		case why.sibling.msgID != 0:
 			b.deleteSibling(message, why.sibling)
 		case why.handReply != 0:
@@ -1757,7 +1759,7 @@ func (b *Bot) placeJoining(message Message, place func(*ChatMemory) (at int, seq
 	defer b.chatMemoriesMu.Unlock()
 	chatMemory := b.chatMemories[message.conv()]
 	if b.deletedByClear(chatMemory, message) {
-		return nil, Message{}, joinCleared, refusal{}
+		return nil, Message{}, joinCleared, refusal{cleared: true, clearedHard: b.deletedHard(chatMemory, message)}
 	}
 	// A deletion of the message whose write failed is owed (M2, N1): as on a
 	// load, the message, or the album's photos the deletion took, never
@@ -1811,11 +1813,15 @@ func (b *Bot) placeJoining(message Message, place func(*ChatMemory) (at int, seq
 }
 
 // refusal is why placeJoining refused a message, where its row needs more
-// than staying aside: the /clear that covers it (siblingCleared), or the
-// business owner's hand reply that answered it (answeredByHand).
+// than staying aside: a clear deleted it before it could join
+// (deletedByClear; clearedHard, with a /clear_hard among those clears:
+// deletedHard), the /clear that covers it (siblingCleared), or the business
+// owner's hand reply that answered it (answeredByHand).
 type refusal struct {
-	sibling   clearMark
-	handReply int
+	cleared     bool
+	clearedHard bool
+	sibling     clearMark
+	handReply   int
 }
 
 // answeredByHand is the Telegram message id of the business owner's hand
@@ -1871,6 +1877,13 @@ func (c clearMarks) covering(sent int) (clearMark, bool) {
 		return clearMark{msgID: c.newest}, true
 	}
 	return clearMark{}, false
+}
+
+// hardBefore reports whether the newest /clear_hard of c was sent after m,
+// by every Telegram message m stands for (sentAfter): it deletes m for good,
+// by its cutoff, or as its sibling handled after it.
+func (c clearMarks) hardBefore(m Message) bool {
+	return c.hard != 0 && !sentAfter(m, c.hard)
 }
 
 // clearReach is what a clear deletes of its scope: the rows stored by the
@@ -2001,16 +2014,56 @@ func (b *Bot) clearedSibling(row Message) (clearMark, bool) {
 func (b *Bot) deleteSibling(row Message, mark clearMark) {
 	InfoLogger.Printf("[%s] message %d in chat %v was sent before the /clear %d it was handled after: it is cleared",
 		b.config.ID, row.ID, row.conv(), mark.msgID)
-	if err := b.db.Delete(&Message{}, row.ID).Error; err != nil {
+	b.deleteAsCleared(row, mark.hard, false)
+}
+
+// deleteCleared deletes the row of a message a clear deleted before it
+// could join (placeJoining's deletedByClear), as that clear deleted the
+// rest (HC2-59): soft, or for good with its uploads when a /clear_hard was
+// among those clears (hard: deletedHard). Such a row is still there, aside,
+// when that clear left it: an album stored before the clear with an item
+// sent after it, which a deletion took before the album joined
+// (albumsSentAfter), or a clear whose delete failed or is still to run. A
+// row another delete took first, the clear's own above all, is left as
+// that delete left it (soft-deleted, kept for its uploads' cleanup, or
+// gone): it is not deleted twice.
+func (b *Bot) deleteCleared(row Message, hard bool) {
+	InfoLogger.Printf("[%s] message %d in chat %v was cleared before it joined (hard=%v): its row goes as the clear's did",
+		b.config.ID, row.ID, row.conv(), hard)
+	b.deleteAsCleared(row, hard, true)
+}
+
+// deleteAsCleared deletes row as a clear deletes: soft, and for good with
+// its uploads when hard, by row as held; with own set, only a row this
+// soft delete took goes for good, by the row as the database then holds
+// it. A failed soft delete is owed, for good too when hard (N5); a row kept
+// for an upload whose cleanup record could not be stored is owed a delete
+// for good, which the tidy tick records (payHardPart, HC2-55).
+func (b *Bot) deleteAsCleared(row Message, hard, own bool) {
+	deleted := b.db.Delete(&Message{}, row.ID)
+	if err := deleted.Error; err != nil {
 		ErrorLogger.Printf("[%s] clearing message row %d: %v", b.config.ID, row.ID, err)
 		// Owed, its delete for good too for a /clear_hard's (N5).
-		b.owe(row.conv(), owedDelete, []uint{row.ID}, owedWrite{hard: mark.hard})
+		b.owe(row.conv(), owedDelete, []uint{row.ID}, owedWrite{hard: hard})
 		return
 	}
-	if mark.hard {
-		undone, _ := b.hardDeleteRows(context.Background(), []Message{row}) // logged, its purge owed
-		b.owe(row.conv(), owedDelete, rowsHolding([]Message{row}, undone.lost), owedWrite{hard: true})
+	if !hard || own && deleted.RowsAffected == 0 {
+		return
 	}
+	rows := []Message{row}
+	if own {
+		rows = nil
+		if err := b.db.Unscoped().Where("id = ?", row.ID).Find(&rows).Error; err != nil {
+			ErrorLogger.Printf("[%s] reading message row %d to delete it for good: %v", b.config.ID, row.ID, err)
+			b.owe(row.conv(), owedDelete, []uint{row.ID}, owedWrite{hard: true})
+			return
+		}
+		if len(rows) == 0 {
+			return // gone for good meanwhile
+		}
+	}
+	undone, _ := b.hardDeleteRows(context.Background(), rows) // logged, its purge owed
+	b.owe(row.conv(), owedDelete, rowsHolding(rows, undone.lost), owedWrite{hard: true})
 }
 
 // keepJoined is join's second step, under the memory lock again, once the
@@ -2054,6 +2107,24 @@ func (b *Bot) deletedByClear(chatMemory *ChatMemory, message Message) bool {
 	return message.ID != 0 && (message.ID <= chatMemory.clearedThrough || chatMemory.sentClear.reaches(message) ||
 		chatMemory.userCutoffs[message.UserID].reaches(message) || b.deletedEverywhere(message) ||
 		message.ID <= b.chatClears[chatConn{conn: message.BusinessConnectionID, chatID: message.ChatID}].cutoff)
+}
+
+// deletedHard reports whether a /clear_hard is among the clears that
+// deleted message before it could join chatMemory (deletedByClear), so its
+// row goes for good, as theirs did (deleteCleared): one of the whole
+// conversation, or of its sender's own messages here, sent after it
+// (clearedBefore, userClearedBefore: hardBefore), whether its cutoff or its
+// mark covers it; or one whose cutoff covers it and which kept no mark here:
+// one that created this memory or one it replaced (clearedHard), one of its
+// sender's messages in every conversation with its chat ID or in every
+// chat (chatCutoffs, allChatsCutoffs), or one of its whole private chat
+// (chatClears). The caller holds chatMemoriesMu.
+func (b *Bot) deletedHard(chatMemory *ChatMemory, message Message) bool {
+	return chatMemory.clearedBefore.hardBefore(message) || chatMemory.userClearedBefore[message.UserID].hardBefore(message) ||
+		message.ID <= chatMemory.clearedHard ||
+		message.ID <= b.allChatsCutoffs[message.UserID].hard ||
+		message.ID <= b.chatCutoffs[chatUser{chatID: message.ChatID, userID: message.UserID}].hard ||
+		message.ID <= b.chatClears[chatConn{conn: message.BusinessConnectionID, chatID: message.ChatID}].hard
 }
 
 // chatConn is every conversation of one chat ID through one connection
@@ -2725,6 +2796,9 @@ func (b *Bot) beginClearHolding(match func(convKey) bool, k convKey, mark clearM
 	for unloaded, kept := range b.keptClears {
 		if unloaded != k && match(unloaded) {
 			kept.clearedThrough, kept.at = max(kept.clearedThrough, cutoff), now
+			if mark.hard {
+				kept.clearedHard = max(kept.clearedHard, cutoff)
+			}
 			raised = append(raised, unloaded)
 		}
 	}
@@ -2744,6 +2818,7 @@ func (b *Bot) beginClearHolding(match func(convKey) bool, k convKey, mark clearM
 		}
 		if old != nil {
 			fresh.clearedBefore, fresh.userClearedBefore = old.clearedBefore, old.userClearedBefore
+			fresh.clearedHard = old.clearedHard // what a /clear_hard reached of it still goes for good
 		}
 		if key == k && mark.msgID != 0 {
 			// A message sent after the clear, still on its way, joins (V1):
@@ -2752,6 +2827,8 @@ func (b *Bot) beginClearHolding(match func(convKey) bool, k convKey, mark clearM
 			if old != nil {
 				fresh.clearedThrough = old.clearedThrough
 			}
+		} else if mark.hard {
+			fresh.clearedHard = max(fresh.clearedHard, cutoff)
 		}
 		b.chatMemories[key] = fresh
 	}
@@ -2764,7 +2841,8 @@ func (b *Bot) beginClearHolding(match func(convKey) bool, k convKey, mark clearM
 		if b.chatClears == nil {
 			b.chatClears = make(map[chatConn]heldCutoff)
 		}
-		b.chatClears[whole] = heldCutoff{cutoff: max(cutoff, b.chatClears[whole].cutoff), at: now, failed: b.chatClears[whole].failed}
+		prev := b.chatClears[whole]
+		b.chatClears[whole] = heldCutoff{cutoff: max(cutoff, prev.cutoff), at: now, failed: prev.failed, hard: prev.hardFor(cutoff, mark.hard)}
 		held := release
 		release = func(deleted bool) {
 			if !deleted {
@@ -2900,6 +2978,9 @@ type userClear struct {
 	// mark is the own /clear command sent in conv, if it was
 	// (siblingCleared).
 	mark clearMark
+	// hard is whether it deletes for good (/clear_hard), which its cutoff
+	// kept bot-wide says (heldCutoff.hard, deletedHard).
+	hard bool
 }
 
 // covers reports whether the clear reaches conversation k.
@@ -2962,12 +3043,13 @@ func (b *Bot) beginUserClear(c userClear) (uint, error) {
 		if b.chatCutoffs == nil {
 			b.chatCutoffs = make(map[chatUser]heldCutoff)
 		}
-		b.chatCutoffs[chatUser{chatID: c.chatID, userID: c.userID}] = heldCutoff{cutoff: cutoff, at: now}
+		cu := chatUser{chatID: c.chatID, userID: c.userID}
+		b.chatCutoffs[cu] = heldCutoff{cutoff: cutoff, at: now, hard: b.chatCutoffs[cu].hardFor(cutoff, c.hard)}
 	default:
 		if b.allChatsCutoffs == nil {
 			b.allChatsCutoffs = make(map[int64]heldCutoff)
 		}
-		b.allChatsCutoffs[c.userID] = heldCutoff{cutoff: cutoff, at: now}
+		b.allChatsCutoffs[c.userID] = heldCutoff{cutoff: cutoff, at: now, hard: b.allChatsCutoffs[c.userID].hardFor(cutoff, c.hard)}
 	}
 	for k, chatMemory := range b.chatMemories {
 		if !c.covers(k) {

@@ -270,6 +270,7 @@ func (b *Bot) sweepIdleChunk(keys []convKey, idle time.Duration) int {
 // whether one's delete failed.
 type convClears struct {
 	clearedThrough    uint
+	clearedHard       uint
 	sentClear         clearReach
 	userCutoffs       map[int64]clearReach
 	clearedBefore     clearMarks
@@ -284,13 +285,13 @@ func clearsOf(mem *ChatMemory) *convClears {
 		mem.clearedBefore == (clearMarks{}) && len(mem.userClearedBefore) == 0 {
 		return nil
 	}
-	return &convClears{clearedThrough: mem.clearedThrough, sentClear: mem.sentClear, userCutoffs: mem.userCutoffs,
+	return &convClears{clearedThrough: mem.clearedThrough, clearedHard: mem.clearedHard, sentClear: mem.sentClear, userCutoffs: mem.userCutoffs,
 		clearedBefore: mem.clearedBefore, userClearedBefore: mem.userClearedBefore, at: mem.clearedAt, failed: mem.clearFailed}
 }
 
 // restore puts c back on mem, a memory being loaded.
 func (c *convClears) restore(mem *ChatMemory) {
-	mem.clearedThrough, mem.sentClear, mem.userCutoffs = c.clearedThrough, c.sentClear, c.userCutoffs
+	mem.clearedThrough, mem.clearedHard, mem.sentClear, mem.userCutoffs = c.clearedThrough, c.clearedHard, c.sentClear, c.userCutoffs
 	mem.clearedBefore, mem.userClearedBefore = c.clearedBefore, c.userClearedBefore
 	mem.clearedAt, mem.clearFailed = c.at, c.failed
 }
@@ -310,11 +311,22 @@ func (b *Bot) keptClearsLocked(k convKey, now time.Duration) *convClears {
 // heldCutoff is a bot-wide cutoff of an admin's clear of a user's messages
 // (allChatsCutoffs, chatCutoffs) or of their whole private chat
 // (chatClears): the clear's cutoff, when it was taken, and whether its
-// delete failed (never expired then).
+// delete failed (never expired then); hard is the highest cutoff among
+// those of its clears that were /clear_hard, 0 for none (deletedHard).
 type heldCutoff struct {
 	cutoff uint
 	at     time.Duration
 	failed bool
+	hard   uint
+}
+
+// hardFor is h's hard cutoff once a clear whose cutoff is cutoff, and which
+// deletes for good when hard is set, is added to it.
+func (h heldCutoff) hardFor(cutoff uint, hard bool) uint {
+	if hard {
+		return max(h.hard, cutoff)
+	}
+	return h.hard
 }
 
 // sweepClears drops the clear state kept apart for unloaded memories, and

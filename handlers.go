@@ -2233,7 +2233,7 @@ func (b *Bot) leavingAlbums(k convKey, msgID int, query string, args []any) (str
 // files that could not be deleted yet.
 func (b *Bot) clearDirectChat(ctx context.Context, hardDelete bool, user int64) (cutoff uint, pending undeleted, err error) {
 	inChat := func(k convKey) bool { return k.businessConnectionID == "" && k.chatID == user }
-	cutoff, release, err := b.beginClearHolding(inChat, convKey{chatID: user}, clearMark{})
+	cutoff, release, err := b.beginClearHolding(inChat, convKey{chatID: user}, clearMark{hard: hardDelete})
 	if err != nil {
 		return 0, undeleted{}, err
 	}
@@ -2302,6 +2302,7 @@ func (b *Bot) clearOwnMessages(ctx context.Context, to replyTarget, userID int64
 // stored aside; a waiting batch of theirs alone is dropped. pending are the
 // files that could not be deleted yet.
 func (b *Bot) clearUserMessages(ctx context.Context, hardDelete bool, c userClear) (cutoff uint, pending undeleted, err error) {
+	c.hard = hardDelete
 	cutoff, err = b.beginUserClear(c)
 	if err != nil {
 		return 0, undeleted{}, err

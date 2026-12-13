@@ -26,17 +26,19 @@ func TestClear_JoinBetweenSwapAndDeleteStaysOut(t *testing.T) { //NOSONAR go:S10
 	oneConnection(t, b)
 	recordSends(tg)
 	early := storeAside(t, b, ownerChat, owner, "sent before the clear")
-	var once sync.Once
+	var once atomic.Bool
 	var joined bool
+	// Once only, and never waiting on itself: the refused join's own delete
+	// of the row (deleteCleared, HC2-59) comes through this callback too.
 	require.NoError(t, b.db.Callback().Delete().Before("gorm:begin_transaction").Register("test:join_before_delete", func(db *gorm.DB) {
 		if _, isMsg := db.Statement.Model.(*Message); !isMsg {
 			return
 		}
-		once.Do(func() {
+		if once.CompareAndSwap(false, true) {
 			done := make(chan struct{})
 			go func() { defer close(done); _, joined = b.joinConversation(early) }()
 			<-done
-		})
+		}
 	}))
 
 	clearOwnChat(b, ownerChat, false)
