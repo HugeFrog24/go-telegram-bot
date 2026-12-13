@@ -297,10 +297,10 @@ const (
 // only those; an album's photos a trim took out, whose entries closed as
 // the album was recorded (unless that close failed), are deleted by
 // nothing but their expiry, if they have one. One that names its row (a
-// photo or a sticker the bot does not get to answer: answerMedia,
-// dropStickerSheet) leaves that row the ids whose delete and record both
-// failed, as forgetUploads takes off only those deleted, for a later sweep
-// or clear of the row to delete.
+// photo, a video's sheet or a sticker the bot does not get to answer:
+// answerMedia, dropStickerSheet) leaves that row the ids whose delete and
+// record both failed, as forgetUploads takes off only those deleted, for a
+// later sweep or clear of the row to delete.
 func (b *Bot) recordCleanups(later []FileCleanup) error {
 	var err error
 	for attempt := range recordCleanupAttempts {

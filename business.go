@@ -425,8 +425,10 @@ func (b *Bot) ownerAnswered(ctx context.Context, k convKey, handReply int) {
 // were marked, and found none to restore (scoped r3 F1). The reply is gone
 // when a deletion left its tombstone, or its row is no longer there, which
 // holds too once its tombstone expired, or when no tombstone was laid.
-// Its lookup (servesNow) reads no ctx: a stop is read where the turn would
-// start (answerRestored), so none starts once ctx has ended. ctx is its
+// Its lookup (servesNow) answers from a cached entry whatever ctx says, and
+// one that ctx ends (no entry cached, the bot stopping) counts as not
+// served; either way a stop is read where the turn would start
+// (answerRestored), so none starts once ctx has ended. ctx is its
 // caller's: an update's (ownerAnswered), the restoration's whose cover was
 // deleted meanwhile (handRepliesDeleted: the tick's or an update's), or
 // the bot's run (join: runContext), each of which ends as the bot stops.
@@ -809,8 +811,9 @@ func (b *Bot) restoreStoodDown(k convKey, gone map[int]bool, kept *[]int, cover 
 // read here, where the turn would start, for every caller, so a stop that
 // lands during the restoration's reads and writes holds the turn back too
 // (the blind F1b review's P4), and so does one before a cover's
-// restoration (restoreIfHandReplyGone), whose lookup reads no ctx (scoped
-// F1b S1). Each caller's ctx ends only as the bot stops: the tick's, for a
+// restoration (restoreIfHandReplyGone), whose lookup answers from a cached
+// entry whatever ctx says (scoped F1b S1), and counts one that ctx ends as
+// not served. Each caller's ctx ends only as the bot stops: the tick's, for a
 // payment's restoration and its retry (handRepliesDeletedLater), and an
 // update's, for the Business deletion's handler and an owner's hand reply
 // (ownerAnswered), are both Start's, which go-telegram hands every handler
