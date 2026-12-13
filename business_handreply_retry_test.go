@@ -159,6 +159,46 @@ func TestHandReply_ARetryTheBotStopsDuringItsReadsStartsNoTurn(t *testing.T) { /
 	assert.Empty(t, stub.requestBetas(), "no request")
 }
 
+// The scoped F1b round 2 review's P6: answerRestored rejoins what it
+// restored before its two gates (!served, then the stop), so a
+// restoration the stop holds back still joins a question that never
+// joined (handled after the owner's hand reply: aside): live, unanswered,
+// it waits for the next turn. A check moved above the rejoin
+// (sc_r2_check_before_rejoin) leaves it aside, where no load or turn
+// reads it, its stand-down already written off.
+func TestHandReply_ARestorationTheStopHoldsBackStillJoinsWhatItRestores(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	stub := newAnthropicStub(t, candleFarmStream())
+	b, _ := historyTestBot(t, stub)
+	info := captureInfoLocked(t)
+	logged := captureErrorsLocked(t)
+	b.config.DebounceMs = int(bufferOnly / time.Millisecond)
+	b.handleUpdate(context.Background(), nil, ownerText(81, "OWNER: it's $5"))
+	b.handleUpdate(context.Background(), nil, businessText("bc1", 80, customer, "CUSTOMER: price?"))
+	settle(t, b)
+	require.True(t, storedRow(t, b, customer.ID, "CUSTOMER: price?").Aside, "handled after the reply: aside")
+	deleteHandReplyWhileAReadFails(t, b, logged, "hand_reply = ?", "reading the owner's hand replies in chat")
+	require.Equal(t, 1, retriesPending(b))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const name = "test:stop_at_the_answered_read_aside"
+	require.NoError(t, b.db.Callback().Query().Before("gorm:query").Register(name, func(tx *gorm.DB) {
+		if tx.Statement.Table == "messages" && strings.Contains(fmt.Sprint(tx.Statement.Clauses["WHERE"].Expression), "stood_down_by IN") {
+			cancel() // the bot stops here, during the restoration's reads
+		}
+	}))
+	t.Cleanup(func() { _ = b.db.Callback().Query().Remove(name) })
+	b.retryHandReplies(ctx)
+	b.maintaining.Wait()
+	require.Error(t, ctx.Err(), "the bot stopped during the read")
+	assert.False(t, b.hasPendingIntake(shopChat), "no turn once the bot stops")
+	row := storedRow(t, b, customer.ID, "CUSTOMER: price?")
+	assert.Zero(t, row.StoodDownBy, "restored")
+	assert.False(t, row.Aside, "joined all the same: it waits for the next turn")
+	assert.Contains(t, info.String(), "the bot is stopping, so it starts no turn", "held back by the stop check")
+	settle(t, b)
+	assert.Empty(t, stub.requestBetas(), "no request")
+}
+
 // A tick tries handReplyRetriesPerTick conversations at most, going on from
 // the one after the last it tried: with one more than that whose reads keep
 // failing, the first tick tries that many, each kept again, and the second
