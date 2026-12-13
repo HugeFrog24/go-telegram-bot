@@ -758,14 +758,18 @@ func (b *Bot) owesLocked(k convKey) bool {
 // the tick's in-memory sweeps (sweepStateIn), and stop at the first payment
 // that fails (debtTickFailures), so a failing database costs a tick one
 // payment whatever is owed. A payment fails on any write of it that fails,
-// a trim's included since HC2-55 (paidUnlessBroken); at its worst its reads
-// work and its last write fails. Its statements then, for a chunk of
-// deletionChunk (500) rows or messages, with V for a bot that may hold
-// videos (mayHoldVideos: each read of a deletion's videos is 1 statement,
-// and 2 more when it finds some, their records made tombstones and their
-// conversation's older tombstones deleted) and U for one more per 100
-// uploads past the first 100 on each try of a cleanup record
-// (queueFileCleanups' batches):
+// a trim's included since HC2-55 (paidUnlessBroken), but for those it
+// leaves to others, each only logged: its videos' deletes (dropVideosOf,
+// dropVideosOfItems, and tombstoneVideos under them, left to the sweep:
+// A4), the close of its uploads' journal entries (closeJournalEntries),
+// and the records of the uploads a trim took out of an album (below). At
+// its worst its reads work and its last write fails. Its statements then,
+// for a chunk of deletionChunk (500) rows or messages, with V for a bot
+// that may hold videos (mayHoldVideos: each read of a deletion's videos is
+// 1 statement, and 2 more when it finds some, their records made
+// tombstones and their conversation's older tombstones deleted) and U for
+// one more per 100 uploads past the first 100 on each try of a cleanup
+// record (queueFileCleanups' batches):
 //   - a delete or a purge: 1 (a purge that goes through then reads its
 //     rows' videos: 1 to 3 more with V);
 //   - a settle: one transaction of 2;
@@ -1123,9 +1127,11 @@ func (b *Bot) settleUnit(u debtUnit) int {
 // payOwed writes the write w owed onto a row of conversation k again, and
 // reports whether it went through: a delete or a purge as a batch of one
 // (payUnit); a trim, as an unread deletion is, only when every write of
-// its application did (paidUnlessBroken): a trim that takes its row whole
-// whose soft delete, delete for good or blanking fails, or whose uploads'
-// cleanup records cannot be stored, fails, and ends the tick (HC2-55).
+// its application did, but for those the debt's bounds name as left to
+// others (paidUnlessBroken; debtTickStatements): a trim that takes its
+// row whole whose soft delete, delete for good or blanking fails, or whose
+// uploads' cleanup records cannot be stored, fails, and ends the tick
+// (HC2-55).
 func (b *Bot) payOwed(ctx context.Context, k convKey, key owedKey, w *owedWrite) bool {
 	switch key.op {
 	case owedDelete, owedPurge:
@@ -1149,7 +1155,7 @@ func (b *Bot) payOwed(ctx context.Context, k convKey, key owedKey, w *owedWrite)
 			return true
 		}
 		_, broken := b.applyDeletionOnce(queuedFiles(ctx), k, gone, rows, stored)
-		return b.paidUnlessBroken(k, key, w, broken) // as payUnread's: any write failing fails it (HC2-55)
+		return b.paidUnlessBroken(k, key, w, broken) // fails as payUnread's does (HC2-55)
 	case owedSettle:
 		return b.settleRow(ctx, k, key.id, b.settleNow(k, key.id, *w)) == nil
 	case owedUnread:

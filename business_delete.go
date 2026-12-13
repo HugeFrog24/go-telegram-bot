@@ -101,7 +101,13 @@ func (b *Bot) handleDeletedBusinessMessages(ctx context.Context, deleted *models
 		// and a share of the tidy tick's bounded payments
 		// (debtTickStatements: 2, as any unread deletion's): a
 		// stranger's payment, its reads working, finds no row and writes
-		// nothing.
+		// nothing. That share can be the whole cap, tick after tick: such
+		// records are never merged (HC2-49) nor capped, so N of them, filed
+		// while the rows' read fails, hold up the payments of every
+		// conversation the tick reaches after them for about 2N/64 ticks
+		// once reads work (the blind F1b review's P5: 320 records delayed a
+		// served conversation's delete by 11 ticks). That predates F1b; the
+		// order and the cap are as they were.
 		ErrorLogger.Printf("[%s] reading the messages deleted in chat %v, owed: %v", b.config.ID, k, err)
 		notOwn := b.notOwn(k, ids)
 		newest := 0
