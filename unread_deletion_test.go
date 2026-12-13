@@ -223,10 +223,11 @@ func TestDeletionDebt_AHandReplysRestorationReadsTheStopAfterItsLookup(t *testin
 
 // Scoped F1b S1: a restoration whose cover is deleted meanwhile restores
 // what that cover answers too (restoreIfHandReplyGone, from
-// handRepliesDeleted's covers loop), and that lookup reads no ctx. Here the
-// cover is the owner's later hand reply 82: its deletion lands (its
-// tombstone laid) and the bot stops as the restoration marks the question
-// answered by it. The cover's restoration, run on the ended context,
+// handRepliesDeleted's covers loop), whose lookup the connection's cached
+// entry answers whatever ctx says, as here. Here the cover is the owner's
+// later hand reply 82: its deletion lands (its tombstone laid) and the bot
+// stops as the restoration marks the question answered by it. The
+// cover's restoration, run on the ended context,
 // restores the question and starts no turn, for a payment's restoration as
 // for a retry's. At c7dbda1 it started one: its intake was buffered.
 func TestDeletionDebt_ACoverDeletedAsTheBotStopsStartsNoTurn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
