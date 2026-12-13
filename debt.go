@@ -615,11 +615,16 @@ func (b *Bot) oweBuried(k convKey, gone map[int]bool) {
 // (applyDeletionOnce, its uploads to the cleanup job: queuedFiles); and the
 // restoration of what the owner's hand replies among them answered
 // (handRepliesDeletedLater), which runs off the tick and never fails the
-// payment: its writes back are only logged, and its reads that fail are
-// kept for the tick to try again (HC2-57). It reports whether its reads
-// and the deletion's writes went through. A read that fails leaves it owed
-// whole. A write of the deletion that fails is owed in its turn, a row
-// holding uploads whose cleanup records could not be stored a delete for
+// payment: its writes back are only logged; its reads of the hand replies
+// kept and of what the deleted ones answered, when one fails, keep them for
+// the tick to try again (handRepliesDeleted, HC2-57); its connection's
+// lookup (servesNow), when it fails, is not tried again: what it restores
+// waits, as for a connection not served; and a cover's check that its
+// reply is gone (handReplyGone), when it fails, counts the reply as there.
+// It reports whether its own reads and the deletion's writes went through.
+// A read that fails leaves it owed whole. A write of the deletion that
+// fails is owed in its turn, a row holding uploads whose cleanup records
+// could not be stored a delete for
 // good (payHardPart records them): the deletion itself is then paid (its
 // key, as owed), and the payment fails, which ends the tick
 // (debtTickFailures).

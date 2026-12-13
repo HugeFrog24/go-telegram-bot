@@ -426,9 +426,11 @@ func (b *Bot) ownerAnswered(ctx context.Context, k convKey, handReply int) {
 // when a deletion left its tombstone, or its row is no longer there, which
 // holds too once its tombstone expired, or when no tombstone was laid.
 // Its lookup (servesNow) answers from a cached entry whatever ctx says, and
-// one that ctx ends (no entry cached, the bot stopping) counts as not
-// served; either way a stop is read where the turn would start
-// (answerRestored), so none starts once ctx has ended. ctx is its
+// one that ctx ends (no entry cached, the bot stopping) may count as not
+// served, or, its answer ready as ctx ends, answer all the same
+// (businessConnection's select takes either); either way a stop is read
+// where the turn would start (answerRestored), so none starts once ctx has
+// ended. ctx is its
 // caller's: an update's (ownerAnswered), the restoration's whose cover was
 // deleted meanwhile (handRepliesDeleted: the tick's or an update's), or
 // the bot's run (join: runContext), each of which ends as the bot stops.
@@ -547,7 +549,11 @@ func (b *Bot) standDownTurnLocked(k convKey, mem *ChatMemory, running *chatTurn)
 // unanswered again, in memory and in their rows, and the bot answers them.
 // A message a hand reply still there answers too (one sent after it) stays
 // answered, by that reply now. A message a reply of the bot's answered is no
-// stood-down message any more (fileReply): nothing is answered twice (I3).
+// stood-down message any more (fileReply): nothing is answered twice (I3),
+// but for a reply of the bot's that went out and was not recorded (its
+// record's write failing, or the bot exiting as it went out), which marks
+// nothing: a message it answered that stood down stays so, and is answered
+// again here.
 // One no reply of the bot's answered, though one came after it (a turn that
 // read it as answered by hand), joins again after that reply, as one
 // handled after the hand reply does (D5, strict reading). A message handled
@@ -812,10 +818,12 @@ func (b *Bot) restoreStoodDown(k convKey, gone map[int]bool, kept *[]int, cover 
 // lands during the restoration's reads and writes holds the turn back too
 // (the blind F1b review's P4), and so does one before a cover's
 // restoration (restoreIfHandReplyGone), whose lookup answers from a cached
-// entry whatever ctx says (scoped F1b S1), and counts one that ctx ends as
-// not served. Each caller's ctx ends only as the bot stops: the tick's, for a
-// payment's restoration and its retry (handRepliesDeletedLater), and an
-// update's, for the Business deletion's handler and an owner's hand reply
+// entry whatever ctx says (scoped F1b S1), and may count one that ctx ends
+// as not served, or answer it all the same (businessConnection: the blind
+// F1b round 3 review's I1). Each caller's ctx ends only as the bot stops:
+// the tick's, for a payment's restoration and its retry
+// (handRepliesDeletedLater), and an update's, for the Business deletion's
+// handler and an owner's hand reply
 // (ownerAnswered), are both Start's, which go-telegram hands every handler
 // as it is; and a join a hand reply refuses restores what that reply
 // answered, if it is gone, on the bot's run, Start's context too (join:
