@@ -351,6 +351,49 @@ func TestClear_AMediaReplyAWholeClearCatchesBeingWrittenIsFiledNowhere(t *testin
 	assert.Equal(t, []string{"Q103: sent after the clear"}, memoryIn(b, k))
 }
 
+// HC2-68 (the digest's M1): in a group, a committed turn answers member A's
+// and member B's messages (14, 15), having read A's older message (5) and
+// the bot's answer to it. An admin's late whole /clear (10) runs in place, as
+// 14 and 15 were sent after it, and wants the turn's reply nowhere; A's own
+// /clear (16) then lands and sets the reply aside again, wanting it nowhere
+// no more than an own clear does: the reply, written from what the whole
+// clear took, is still filed nowhere, not even aside.
+func TestClear_AnOwnClearAfterAWholeOneLeavesItsReplyFiledNowhere(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	stub := newAnthropicStub(t)
+	b, _ := historyTestBot(t, stub)
+	k := chatKey(groupChatID)
+	admin := createUserWithRole(t, b, 301, "groupadmin", "admin")
+	memberA := createUserWithRole(t, b, 7001, "membera", "user")
+	memberB := createUserWithRole(t, b, 7002, "memberb", "user")
+	joinedQuestion(t, b, k, memberA, 5, "A5: SECRET-A5 of member A")
+	answerInTurn(t, b, groupChatID, "R5: the answer to SECRET-A5")
+	joinedQuestion(t, b, k, memberA, 14, "A14: member A, after the admin's clear")
+	joinedQuestion(t, b, k, memberB, 15, "B15: member B, after the admin's clear")
+	turn, _, ok := b.beginTextTurn(textReq(groupChatID), b.newestAnswerableSeqInChat(k))
+	require.True(t, ok)
+	b.snapshotForTurn(turn, b.getOrCreateChatMemory(k))
+	b.markCommitted(turn) // its draft is on screen
+
+	b.handleUpdate(context.Background(), nil, commandUpdate(groupChatID, 10, admin, "/clear"))
+	require.Equal(t, []string{"A14: member A, after the admin's clear", "B15: member B, after the admin's clear"},
+		memoryIn(b, k), "the whole clear ran in place")
+	b.turnsMu.Lock()
+	nowhere := turn.replyAside && turn.replyNowhere
+	b.turnsMu.Unlock()
+	require.True(t, nowhere, "the whole clear wants the reply nowhere")
+	b.handleUpdate(context.Background(), nil, commandUpdate(groupChatID, 16, memberA, "/clear"))
+	_, err := b.recordTurnReply(turn, k, "REPLY-G: SECRET-A5 noted, and the rest")
+	require.NoError(t, err)
+	b.finishTurn(turn)
+	waitAllIdle(t, b)
+
+	assert.False(t, liveRow(t, b, "A5: SECRET-A5 of member A"))
+	assert.False(t, storedAnywhere(t, b, "REPLY-G: SECRET-A5 noted, and the rest"), "the reply is filed nowhere, not even aside")
+	assert.Equal(t, []string{"B15: member B, after the admin's clear"}, memoryIn(b, k))
+	assert.True(t, answeredRow(t, b, "B15: member B, after the admin's clear"), "B's message counts as answered")
+	assert.Empty(t, stub.requestBetas(), "and is not answered again")
+}
+
 // D7, a reply filed aside before the clear: a reply stored aside (a clear
 // of one sender's messages set it aside), to the question 100, which went
 // out as 104, after a late /clear_hard (102), goes for good with the clear,
