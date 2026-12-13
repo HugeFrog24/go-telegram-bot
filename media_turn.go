@@ -499,6 +499,6 @@ func (b *Bot) readUpTo(turn *chatTurn, chatMemory *ChatMemory, seq uint64) ([]Me
 		return nil, false
 	}
 	upTo := slices.Clone(chatMemory.Messages[:end+1])
-	b.markContext(turn, upTo, seq, chatMemory.generation) // chatMemoriesMu, then turnsMu
+	b.markContext(turn, upTo, seq, chatMemory.generation, chatMemory.answeredThrough.Load()) // chatMemoriesMu, then turnsMu
 	return upTo, true
 }

@@ -337,6 +337,13 @@ type ChatMemory struct {
 	// without taking the memory lock.
 	answeredThrough atomic.Uint64
 
+	// trimmedThrough is the highest sequence of a user message the window
+	// trimmed out of this memory (trimLocked). A message a turn read
+	// unanswered that is gone from memory since counts for what its reply
+	// answers when at or below it (trimmedOf, HC2-67a). Guarded by
+	// chatMemoriesMu.
+	trimmedThrough uint64
+
 	// pinnedSeq is the media message that joined and that its turn has not
 	// read yet (joinMedia, snapshotForMedia): the window's trim never drops
 	// it. One at a time, as one turn holds the chat; 0 for none.

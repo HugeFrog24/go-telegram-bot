@@ -181,6 +181,13 @@ type chatTurn struct {
 	// turn answers them (restoreStoodDown; D5, strict reading). Set with its
 	// snapshot.
 	heldStoodDown map[uint]bool
+	// readUnanswered are the user messages its context held unanswered
+	// (above answeredThrough as it read them), each by its sequence, row
+	// and newest Telegram message: what its reply answers, which later
+	// messages can trim out of the window before the reply is filed, so
+	// fileReply reads those trimmed since here too (trimmedOf, answersID,
+	// HC2-67a). Set with its snapshot.
+	readUnanswered []readMessage
 	// redos is how often the turn wrote its reply again (claimReply).
 	redos int
 	// deferred: a deletion or the customer's own clear cancelled the turn
@@ -320,12 +327,14 @@ func (b *Bot) markSnapshot(turn *chatTurn, coveredSeq, frontierSeq, memoryGen ui
 }
 
 // markContext is markSnapshot for a turn that read messages, its context,
-// up to frontierSeq, in the memory of generation memoryGen: it also records
-// which of them stood down (heldStoodDown), what its lookups may name
-// (lookupScope), and that nothing it read now was set aside. The caller
-// holds chatMemoriesMu.
-func (b *Bot) markContext(turn *chatTurn, messages []Message, frontierSeq, memoryGen uint64) {
+// up to frontierSeq, in the memory of generation memoryGen, whose messages up
+// to answered were answered: it also records which of them stood down
+// (heldStoodDown), which user messages were unanswered (readUnanswered),
+// what its lookups may name (lookupScope), and that nothing it read now was
+// set aside. The caller holds chatMemoriesMu.
+func (b *Bot) markContext(turn *chatTurn, messages []Message, frontierSeq, memoryGen, answered uint64) {
 	var stood map[uint]bool
+	var unanswered []readMessage
 	for _, m := range messages {
 		if stoodDown(m) && m.ID != 0 {
 			if stood == nil {
@@ -333,12 +342,16 @@ func (b *Bot) markContext(turn *chatTurn, messages []Message, frontierSeq, memor
 			}
 			stood[m.ID] = true
 		}
+		if m.IsUser && m.Seq > answered {
+			unanswered = append(unanswered, readMessage{seq: m.Seq, id: m.ID, sent: newestSentID(m)})
+		}
 	}
 	b.markSnapshot(turn, newestAnswerableSeq(messages), frontierSeq, memoryGen)
 	scope := lookupScopeOf(messages)
 	b.turnsMu.Lock()
 	defer b.turnsMu.Unlock()
 	turn.heldStoodDown = stood
+	turn.readUnanswered = unanswered
 	turn.lookupScope = scope
 	// What a clear set aside was written from what the turn read before. A
 	// turn that reads again (claimReply's redo) having shown nothing reads

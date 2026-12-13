@@ -426,6 +426,6 @@ func TestReply_AnswersNoMessageItsTurnHeldAsAnsweredByHand(t *testing.T) { //NOS
 		{Model: gorm.Model{ID: 1}, IsUser: true, Seq: 1, TelegramMessageID: 20},
 		{Model: gorm.Model{ID: 2}, IsUser: true, Seq: 2, TelegramMessageID: 22, StoodDownBy: 23},
 	}
-	assert.Equal(t, 20, answersID(messages, 2, 0, map[uint]bool{2: true}, 0))
-	assert.Equal(t, 22, answersID(messages, 2, 0, nil, 0))
+	assert.Equal(t, 20, answersID(messages, nil, 2, 0, map[uint]bool{2: true}, 0))
+	assert.Equal(t, 22, answersID(messages, nil, 2, 0, nil, 0))
 }

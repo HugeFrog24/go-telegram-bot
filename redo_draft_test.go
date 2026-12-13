@@ -183,7 +183,7 @@ func TestRedo_ARereadKeepsWhatAClearSetOnceSomethingWasShown(t *testing.T) { //N
 		b.turnsMu.Unlock()
 
 		b.chatMemoriesMu.Lock()
-		b.markContext(turn, nil, 0, 0)
+		b.markContext(turn, nil, 0, 0, 0)
 		b.chatMemoriesMu.Unlock()
 
 		b.turnsMu.Lock()

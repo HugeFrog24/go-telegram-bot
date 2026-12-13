@@ -2279,6 +2279,9 @@ func trimLocked(chatMemory *ChatMemory) {
 		if oldest < 0 {
 			return
 		}
+		if m := chatMemory.Messages[oldest]; m.IsUser {
+			chatMemory.trimmedThrough = max(chatMemory.trimmedThrough, m.Seq)
+		}
 		chatMemory.Messages = slices.Delete(chatMemory.Messages, oldest, oldest+1)
 	}
 }
@@ -2405,7 +2408,7 @@ func (b *Bot) planFiling(chatMemory *ChatMemory, reply *Message, frontier, cover
 	}
 	at := replyIndex(chatMemory, frontier)
 	byHand := b.contextStoodDown(turn)
-	reply.AnswersTelegramID = answersID(chatMemory.Messages, covered, chatMemory.answeredThrough.Load(), byHand, filing.mediaSent)
+	reply.AnswersTelegramID = answersID(chatMemory.Messages, trimmedOf(chatMemory, filing.read), covered, chatMemory.answeredThrough.Load(), byHand, filing.mediaSent)
 	reply.Timestamp = b.stampAt(chatMemory, at)
 	reply.Aside = filing.aside
 	plan := filingPlan{aside: filing.aside, nowhere: filing.nowhere}
@@ -2510,7 +2513,7 @@ func (b *Bot) commitFiling(chatMemory *ChatMemory, reply *Message, plan *filingP
 	}
 	before := chatMemory.answeredThrough.Load()
 	byHand := b.contextStoodDown(turn)
-	if answers := answersID(chatMemory.Messages, covered, before, byHand, filing.mediaSent); answers != reply.AnswersTelegramID {
+	if answers := answersID(chatMemory.Messages, trimmedOf(chatMemory, filing.read), covered, before, byHand, filing.mediaSent); answers != reply.AnswersTelegramID {
 		reply.AnswersTelegramID, outcome.answers = answers, !outcome.drop
 	}
 	// Every user message the reply covers, those answered before included
@@ -2592,26 +2595,60 @@ func (b *Bot) settleRow(ctx context.Context, k convKey, id uint, w owedWrite) er
 // answersID is the Telegram message id of the newest message a reply filed
 // into messages answers (AnswersTelegramID, D7): among the user messages up
 // to covered that no reply answered before it (above before, answeredThrough
-// as it was), none its turn held as answered by hand (byHand), and a media
-// turn's own message (mediaSent), which the window may have trimmed; 0 when
-// none knows its id.
-func answersID(messages []Message, covered, before uint64, byHand map[uint]bool, mediaSent int) int {
+// as it was), none its turn held as answered by hand (byHand), in memory or
+// among those its turn read unanswered that the window trimmed since
+// (trimmed: trimmedOf, HC2-67a), and a media turn's own message
+// (mediaSent), which the window may have trimmed too; 0 when none knows its
+// id.
+func answersID(messages []Message, trimmed []readMessage, covered, before uint64, byHand map[uint]bool, mediaSent int) int {
+	answers := func(seq uint64, id uint) bool { return seq > before && seq <= covered && !byHand[id] }
 	newest := mediaSent
 	for _, m := range messages {
-		if m.IsUser && m.Seq > before && m.Seq <= covered && !byHand[m.ID] {
+		if m.IsUser && answers(m.Seq, m.ID) {
 			newest = max(newest, newestSentID(m))
+		}
+	}
+	for _, m := range trimmed {
+		if answers(m.seq, m.id) {
+			newest = max(newest, m.sent)
 		}
 	}
 	return newest
 }
 
+// trimmedOf is what of read, the user messages a turn read unanswered, the
+// window has trimmed out of chatMemory since: those no longer in it, at or
+// below the newest it trimmed (trimmedThrough). One a deletion or a clear
+// took out of memory is not among them, unless the window trimmed a later
+// message after it. The caller holds chatMemoriesMu.
+func trimmedOf(chatMemory *ChatMemory, read []readMessage) []readMessage {
+	var trimmed []readMessage
+	for _, m := range read {
+		if m.seq <= chatMemory.trimmedThrough && !slices.ContainsFunc(chatMemory.Messages, func(held Message) bool { return held.ID == m.id }) {
+			trimmed = append(trimmed, m)
+		}
+	}
+	return trimmed
+}
+
+// readMessage is a user message a turn read unanswered (readUnanswered): its
+// memory sequence, its row id and its newest Telegram message
+// (newestSentID).
+type readMessage struct {
+	seq  uint64
+	id   uint
+	sent int
+}
+
 // replyFiling is what fileReply reads of a turn: whether a clear stopped it
 // (cancelClear, not its connection's disable) or wants its reply aside
 // (replyAside) or nowhere (replyNowhere), whether any of its reply went out
-// (delivered), and a media turn's own message (mediaSent).
+// (delivered), a media turn's own message (mediaSent), and the user messages
+// it read unanswered (read: readUnanswered).
 type replyFiling struct {
 	cleared, aside, nowhere, delivered bool
 	mediaSent                          int
+	read                               []readMessage
 }
 
 // filingOf reads turn's replyFiling under turnsMu; none for a nil turn.
@@ -2629,6 +2666,7 @@ func (b *Bot) filingOf(turn *chatTurn) replyFiling {
 		nowhere:   turn.replyNowhere,
 		delivered: turn.sentText != "",
 		mediaSent: turn.mediaSent,
+		read:      turn.readUnanswered,
 	}
 }
 
@@ -2723,7 +2761,7 @@ func (b *Bot) readForTurn(turn *chatTurn, chatMemory *ChatMemory) (messages []Me
 	for _, m := range messages {
 		frontier = max(frontier, m.Seq)
 	}
-	b.markContext(turn, messages, frontier, chatMemory.generation)
+	b.markContext(turn, messages, frontier, chatMemory.generation, chatMemory.answeredThrough.Load())
 	return messages, newestAnswerableSeq(messages) > chatMemory.answeredThrough.Load()
 }
 
