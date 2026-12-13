@@ -1881,7 +1881,12 @@ func (c clearMarks) covering(sent int) (clearMark, bool) {
 
 // hardBefore reports whether the newest /clear_hard of c was sent after m,
 // by every Telegram message m stands for (sentAfter): it deletes m for good,
-// by its cutoff, or as its sibling handled after it.
+// by its cutoff, or as its sibling handled after it. A row that knows no
+// message of its own (sentAfter: a legacy row, or a reply of the bot's whose
+// sends were not recorded and that answered none with an id) counts as sent
+// before it too, though only that clear's cutoff, which c does not keep,
+// says whether it reached the row: such a row a later /clear refuses at its
+// join, if still there, goes for good (deletedHard, deleteCleared).
 func (c clearMarks) hardBefore(m Message) bool {
 	return c.hard != 0 && !sentAfter(m, c.hard)
 }
