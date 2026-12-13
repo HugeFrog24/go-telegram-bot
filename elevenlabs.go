@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"mime/multipart"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -98,9 +99,12 @@ func (b *Bot) generateSpeech(ctx context.Context, text string) ([]byte, error) {
 
 // transcribeVoice downloads the voice note fileID, duration long
 // (downloadTelegramFile), and transcribes it. Once its audio is downloaded,
-// before any of it goes to the speech service, it asks live: an error (the
-// note cleared or deleted during its download, mediaItemLive) sends
-// nothing, and is returned as it is. The call is bounded by
+// before its request is built, it asks live, and again as the request
+// starts to send its body, once connected, before any byte of it goes out
+// (liveBody, HC2-61): an error (the note cleared or deleted during its
+// download, or while the request connects, mediaItemLive) sends none of its
+// audio, and is returned as it is. Audio already going out when the note
+// is taken is not recalled. The call is bounded by
 // media.sttTimeoutFor(duration), and its answer by media.sttBytes.
 func (b *Bot) transcribeVoice(ctx context.Context, fileID string, duration time.Duration, live func() error) (string, error) {
 	audioBytes, err := b.downloadTelegramFile(ctx, fileID)
@@ -129,15 +133,20 @@ func (b *Bot) transcribeVoice(ctx context.Context, fileID string, duration time.
 
 	ctx, cancel := context.WithTimeout(ctx, b.media.sttTimeoutFor(duration))
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.sttURL, &buf)
+	body := &liveBody{audio: bytes.NewReader(buf.Bytes()), live: live}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.sttURL, body)
 	if err != nil {
 		return "", fmt.Errorf("create STT request error: %w", err)
 	}
+	req.ContentLength = int64(buf.Len()) // its length known, as for the buffer it reads: no chunked body
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	req.Header.Set("xi-api-key", b.config.ElevenLabsAPIKey)
 
 	sttResp, err := b.mediaHTTP.Do(req)
 	if err != nil {
+		if refused := body.refusal(); refused != nil {
+			return "", refused // taken as its request began to send: none of its audio went out
+		}
 		return "", fmt.Errorf("elevenlabs STT request error: %w", err)
 	}
 	defer func() { _ = sttResp.Body.Close() }()
@@ -156,4 +165,47 @@ func (b *Bot) transcribeVoice(ctx context.Context, fileID string, duration time.
 		return "", fmt.Errorf("elevenlabs STT decode error: %w", err)
 	}
 	return result.Text, nil
+}
+
+// liveBody is the speech request's body (transcribeVoice): audio, the
+// multipart body built in memory, read only once live passes, which it asks
+// on its first Read. The transport makes that Read once connected, after
+// the request's headers (it is no reader the transport knows is in memory,
+// so the headers are flushed first: net/http's transferWriter.FlushHeaders),
+// before any byte of the body goes out. A refusal fails that Read and every
+// later one, so the request fails with none of the body sent. net/http
+// hands that Read's error back as the request's, inside its url.Error
+// (HTTP/1.1: persistConn.writeLoop takes it out of requestBodyReadError;
+// HTTP/2: the stream is aborted with it), unless the request was canceled
+// meanwhile, which wins; the refusal is kept here too, for transcribeVoice
+// to return as it is either way (refusal). It is no io.WriterTo, so the
+// transport reads it through Read alone.
+type liveBody struct {
+	audio *bytes.Reader
+	live  func() error
+
+	mu      sync.Mutex
+	asked   bool  // live was asked (the first Read)
+	refused error // live's refusal, nil when it passed
+}
+
+// Read asks live on the first call; once it passed, it reads audio.
+func (r *liveBody) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.asked {
+		r.asked, r.refused = true, r.live()
+	}
+	if r.refused != nil {
+		return 0, r.refused
+	}
+	return r.audio.Read(p)
+}
+
+// refusal is live's refusal on the body's first Read, nil when it passed
+// or was never asked (the request failed before sending its body).
+func (r *liveBody) refusal() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.refused
 }

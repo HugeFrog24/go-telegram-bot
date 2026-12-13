@@ -37,11 +37,12 @@ func (b *Bot) handleVoiceMessage(ctx context.Context, message *models.Message, u
 	}
 
 	// The note is checked as a media item is (mediaItemLive), before its
-	// audio is downloaded and again once it is, before any of it goes to
-	// ElevenLabs (transcribeVoice's live): one a clear covers, or a deletion
-	// took, by then is not sent there. One taken while ElevenLabs
-	// transcribes it was sent, and is not recalled; the check once its
-	// transcript is back drops that.
+	// audio is downloaded, again once it is, and once more as its request
+	// to ElevenLabs starts to send the audio (transcribeVoice's live, on the
+	// request body's first Read, HC2-61): one a clear covers, or a deletion
+	// took, by then is not sent there. One taken while its audio goes out,
+	// or while ElevenLabs transcribes it, was sent, and is not recalled; the
+	// check once its transcript is back drops that.
 	if err := b.mediaItemLive(userMsg, message.ID, beforeFetch); err != nil {
 		InfoLogger.Printf("[%s] voice note %d in chat %v not transcribed: %v", b.config.ID, userMsg.ID, to.conv(), err)
 		return
@@ -64,6 +65,14 @@ func (b *Bot) handleVoiceMessage(ctx context.Context, message *models.Message, u
 		// sent), or while it was transcribed: its transcript is not stored,
 		// no turn starts for it, and nothing is said.
 		InfoLogger.Printf("[%s] voice note %d in chat %v dropped: %v", b.config.ID, userMsg.ID, to.conv(), err)
+		return
+	}
+	if errors.Is(err, errPhotoCleared) {
+		// The transcription's own check refused the note (transcribeVoice's
+		// live: errPhotoCleared, or errItemDeleted, which wraps it) though
+		// the check above passed: a note a clear or a deletion took, never
+		// one ElevenLabs could not understand. Nothing is said (HC2-61).
+		InfoLogger.Printf("[%s] voice note %d in chat %v not transcribed: %v", b.config.ID, userMsg.ID, to.conv(), err)
 		return
 	}
 	if err == nil && strings.TrimSpace(transcript) == "" {

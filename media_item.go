@@ -56,7 +56,10 @@ const (
 // its message's row and its item's id. A step that fetches and sends on in
 // one call (transcribeVoice; a video's or a sticker's sheet, rendered
 // between) takes the second check as its live func() error, asked once the
-// item is fetched and processed, just before any of it leaves the bot.
+// item is fetched and processed, just before any of it leaves the bot. An
+// upload asks it once more as its journal entry is written (uploadItemImage,
+// HC2-60), and a voice note's speech request as it starts to send the audio
+// (transcribeVoice's liveBody, HC2-61).
 //
 // The caller holds no lock: it takes chatMemoriesMu (read), then
 // tombstonesMu, and asked beforeUpload it first reads the row from the
