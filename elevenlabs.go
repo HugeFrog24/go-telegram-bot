@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"sync"
@@ -99,13 +100,16 @@ func (b *Bot) generateSpeech(ctx context.Context, text string) ([]byte, error) {
 
 // transcribeVoice downloads the voice note fileID, duration long
 // (downloadTelegramFile), and transcribes it. Once its audio is downloaded,
-// before its request is built, it asks live, and again as the request
-// starts to send its body, once connected, before any byte of it goes out
-// (liveBody, HC2-61): an error (the note cleared or deleted during its
-// download, or while the request connects, mediaItemLive) sends none of its
-// audio, and is returned as it is. Audio already going out when the note
-// is taken is not recalled. The call is bounded by
-// media.sttTimeoutFor(duration), and its answer by media.sttBytes.
+// before its request is built, it asks live, and again as each attempt of
+// the request starts to send its body, once connected, before any byte of
+// it goes out (liveBody, HC2-61; net/http sends the request again on a
+// reused connection that failed before writing anything, and on HTTP/2's
+// GOAWAY or REFUSED_STREAM, its GetBody): an error (the note cleared or
+// deleted during its download, or while the request connects,
+// mediaItemLive) sends none of its audio from then on, and is returned as
+// it is. Audio already going out when the note is taken is not recalled.
+// The call is bounded by media.sttTimeoutFor(duration), and its answer by
+// media.sttBytes.
 func (b *Bot) transcribeVoice(ctx context.Context, fileID string, duration time.Duration, live func() error) (string, error) {
 	audioBytes, err := b.downloadTelegramFile(ctx, fileID)
 	if err != nil {
@@ -133,19 +137,25 @@ func (b *Bot) transcribeVoice(ctx context.Context, fileID string, duration time.
 
 	ctx, cancel := context.WithTimeout(ctx, b.media.sttTimeoutFor(duration))
 	defer cancel()
-	body := &liveBody{audio: bytes.NewReader(buf.Bytes()), live: live, b: b}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.sttURL, body)
+	audio, check := buf.Bytes(), &speechCheck{live: live, b: b}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.sttURL, check.body(audio))
 	if err != nil {
 		return "", fmt.Errorf("create STT request error: %w", err)
 	}
-	req.ContentLength = int64(buf.Len()) // its length known, as for the buffer it reads: no chunked body
+	req.ContentLength = int64(len(audio)) // its length known, as for the buffer it reads: no chunked body
+	// Sent again (net/http does so on a reused connection that failed
+	// before writing anything, and on HTTP/2's GOAWAY or REFUSED_STREAM),
+	// the request gets a fresh body over the same audio, as net/http gives
+	// one whose body is a buffer: it asks the check again on its own first
+	// Read, and shares this one's refusal (speechCheck).
+	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(check.body(audio)), nil }
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	req.Header.Set("xi-api-key", b.config.ElevenLabsAPIKey)
 
 	sttResp, err := b.mediaHTTP.Do(req)
 	if err != nil {
-		if refused := body.refusal(); refused != nil {
-			return "", refused // taken as its request began to send: none of its audio went out
+		if refused := check.refusal(); refused != nil {
+			return "", refused // taken as an attempt began to send: none of that attempt's audio went out
 		}
 		return "", fmt.Errorf("elevenlabs STT request error: %w", err)
 	}
@@ -167,13 +177,33 @@ func (b *Bot) transcribeVoice(ctx context.Context, fileID string, duration time.
 	return result.Text, nil
 }
 
-// liveBody is the speech request's body (transcribeVoice): audio, the
-// multipart body built in memory, read only once live passes, which it asks
-// on its first Read. The transport makes that Read once connected, after
-// the request's headers (it is no reader the transport knows is in memory,
-// so the headers are flushed first: net/http's transferWriter.FlushHeaders),
-// before any byte of the body goes out. A refusal fails that Read and every
-// later one, so the request fails with none of the body sent. That Read
+// speechCheck is the check a speech request's attempts share
+// (transcribeVoice): live, asked on each attempt's body's first Read
+// (liveBody), and the first refusal it gave, which every body's Read gives
+// from then on, kept for transcribeVoice to return as it is, whichever
+// attempt was refused (refusal).
+type speechCheck struct {
+	live func() error
+	b    *Bot // its panic's log line (ask)
+
+	mu      sync.Mutex
+	refused error // live's refusal, nil while it gave none
+}
+
+// body is a fresh body over audio for one attempt of the request.
+func (c *speechCheck) body(audio []byte) *liveBody {
+	return &liveBody{audio: bytes.NewReader(audio), check: c}
+}
+
+// liveBody is the speech request's body (transcribeVoice), one for each
+// attempt of it (the request's GetBody makes the next): audio, the
+// multipart body built in memory, read only once the check passes, which
+// it asks on its first Read. The transport makes that Read once connected,
+// after the request's headers (it is no reader the transport knows is in
+// memory, so the headers are flushed first: net/http's
+// transferWriter.FlushHeaders), before any byte of the body goes out. A
+// refusal fails that Read and every later one, this body's and every later
+// attempt's, so no attempt sends any of the body from then on. That Read
 // runs on net/http's own goroutine (HTTP/1.1: persistConn.writeLoop;
 // HTTP/2: the stream's writer), which no recoverPanic covers: a panic in
 // live is recovered there and logged (logPanic), and refuses as
@@ -181,28 +211,26 @@ func (b *Bot) transcribeVoice(ctx context.Context, fileID string, duration time.
 // the request's, inside its url.Error (HTTP/1.1: persistConn.writeLoop
 // takes it out of requestBodyReadError; HTTP/2: the stream is aborted with
 // it), unless the request was canceled meanwhile, which wins; the refusal
-// is kept here too, for transcribeVoice to return as it is either way
-// (refusal). It is no io.WriterTo, so the transport reads it through Read
-// alone.
+// is kept on the check too, for transcribeVoice to return as it is either
+// way (refusal). It is no io.WriterTo, so the transport reads it through
+// Read alone.
 type liveBody struct {
 	audio *bytes.Reader
-	live  func() error
-	b     *Bot // its panic's log line (ask)
-
-	mu      sync.Mutex
-	asked   bool  // live was asked (the first Read)
-	refused error // live's refusal, nil when it passed
+	check *speechCheck
+	asked bool // the check was asked on this body (its first Read); guarded by check.mu
 }
 
-// Read asks live on the first call; once it passed, it reads audio.
+// Read asks the check on the first call, unless it refused already (an
+// earlier attempt's); once it passed, it reads audio.
 func (r *liveBody) Read(p []byte) (int, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !r.asked {
-		r.asked, r.refused = true, r.ask()
+	c := r.check
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !r.asked && c.refused == nil {
+		r.asked, c.refused = true, c.ask()
 	}
-	if r.refused != nil {
-		return 0, r.refused
+	if c.refused != nil {
+		return 0, c.refused
 	}
 	return r.audio.Read(p)
 }
@@ -210,21 +238,22 @@ func (r *liveBody) Read(p []byte) (int, error) {
 // ask asks live, on the transport's goroutine: a panic in it is recovered,
 // logged as recoverPanic logs one ("voice note check"), and refuses as
 // errVoiceCheckPanicked, so the process, and every other bot in it, goes
-// on. The caller holds r.mu, which its deferred Unlock releases.
-func (r *liveBody) ask() (err error) {
+// on. The caller holds c.mu, which its deferred Unlock releases.
+func (c *speechCheck) ask() (err error) {
 	defer func() {
 		if p := recover(); p != nil { // the panic boundary, with the note refused
-			r.b.logPanic("voice note check", p)
+			c.b.logPanic("voice note check", p)
 			err = errVoiceCheckPanicked
 		}
 	}()
-	return r.live()
+	return c.live()
 }
 
-// refusal is live's refusal on the body's first Read, nil when it passed
-// or was never asked (the request failed before sending its body).
-func (r *liveBody) refusal() error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.refused
+// refusal is the check's refusal on an attempt's body's first Read, nil
+// when it passed or was never asked (the request failed before sending a
+// body).
+func (c *speechCheck) refusal() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.refused
 }
