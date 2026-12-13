@@ -68,7 +68,15 @@ func (b *Bot) handleVoiceMessage(ctx context.Context, message *models.Message, u
 		InfoLogger.Printf("[%s] voice note %d in chat %v dropped: %v", b.config.ID, userMsg.ID, to.conv(), err)
 		return
 	}
-	if errors.Is(err, errPhotoCleared) {
+	switch {
+	case errors.Is(err, errVoiceCheckPanicked):
+		// The transcription's own check panicked as its request started to
+		// send the audio, on net/http's goroutine (recovered and logged
+		// there: liveBody): none of the audio went out. Nothing is said, as
+		// when a check on this goroutine panics (recoverPanic).
+		InfoLogger.Printf("[%s] voice note %d in chat %v not transcribed: its check failed: %v", b.config.ID, userMsg.ID, to.conv(), err)
+		return
+	case errors.Is(err, errPhotoCleared):
 		// The transcription's own check refused the note (transcribeVoice's
 		// live: errPhotoCleared, or errItemDeleted, which wraps it) though
 		// the check above passed: a note a clear or a deletion took, never

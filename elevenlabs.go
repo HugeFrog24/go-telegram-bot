@@ -133,7 +133,7 @@ func (b *Bot) transcribeVoice(ctx context.Context, fileID string, duration time.
 
 	ctx, cancel := context.WithTimeout(ctx, b.media.sttTimeoutFor(duration))
 	defer cancel()
-	body := &liveBody{audio: bytes.NewReader(buf.Bytes()), live: live}
+	body := &liveBody{audio: bytes.NewReader(buf.Bytes()), live: live, b: b}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.sttURL, body)
 	if err != nil {
 		return "", fmt.Errorf("create STT request error: %w", err)
@@ -173,16 +173,21 @@ func (b *Bot) transcribeVoice(ctx context.Context, fileID string, duration time.
 // the request's headers (it is no reader the transport knows is in memory,
 // so the headers are flushed first: net/http's transferWriter.FlushHeaders),
 // before any byte of the body goes out. A refusal fails that Read and every
-// later one, so the request fails with none of the body sent. net/http
-// hands that Read's error back as the request's, inside its url.Error
-// (HTTP/1.1: persistConn.writeLoop takes it out of requestBodyReadError;
-// HTTP/2: the stream is aborted with it), unless the request was canceled
-// meanwhile, which wins; the refusal is kept here too, for transcribeVoice
-// to return as it is either way (refusal). It is no io.WriterTo, so the
-// transport reads it through Read alone.
+// later one, so the request fails with none of the body sent. That Read
+// runs on net/http's own goroutine (HTTP/1.1: persistConn.writeLoop;
+// HTTP/2: the stream's writer), which no recoverPanic covers: a panic in
+// live is recovered there and logged (logPanic), and refuses as
+// errVoiceCheckPanicked (ask). net/http hands that Read's error back as
+// the request's, inside its url.Error (HTTP/1.1: persistConn.writeLoop
+// takes it out of requestBodyReadError; HTTP/2: the stream is aborted with
+// it), unless the request was canceled meanwhile, which wins; the refusal
+// is kept here too, for transcribeVoice to return as it is either way
+// (refusal). It is no io.WriterTo, so the transport reads it through Read
+// alone.
 type liveBody struct {
 	audio *bytes.Reader
 	live  func() error
+	b     *Bot // its panic's log line (ask)
 
 	mu      sync.Mutex
 	asked   bool  // live was asked (the first Read)
@@ -194,12 +199,26 @@ func (r *liveBody) Read(p []byte) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.asked {
-		r.asked, r.refused = true, r.live()
+		r.asked, r.refused = true, r.ask()
 	}
 	if r.refused != nil {
 		return 0, r.refused
 	}
 	return r.audio.Read(p)
+}
+
+// ask asks live, on the transport's goroutine: a panic in it is recovered,
+// logged as recoverPanic logs one ("voice note check"), and refuses as
+// errVoiceCheckPanicked, so the process, and every other bot in it, goes
+// on. The caller holds r.mu, which its deferred Unlock releases.
+func (r *liveBody) ask() (err error) {
+	defer func() {
+		if p := recover(); p != nil { // the panic boundary, with the note refused
+			r.b.logPanic("voice note check", p)
+			err = errVoiceCheckPanicked
+		}
+	}()
+	return r.live()
 }
 
 // refusal is live's refusal on the body's first Read, nil when it passed
