@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -187,9 +188,44 @@ type speechCheck struct {
 	live func() error
 	b    *Bot // its panic's log line (ask)
 
-	mu      sync.Mutex
-	refused error // live's refusal, nil while it gave none
+	mu       sync.Mutex
+	attempts int   // the attempts whose body was read, each counted on its first Read (attempt)
+	refused  error // live's refusal, or the bound's, nil while there was none
 }
+
+// speechAttempts is the most attempts of one speech request (transcribeVoice)
+// that send any of its audio: the first, and two that net/http sends again
+// (GetBody). An attempt is counted as its body's first Read comes, not as a
+// body is made: net/http can call GetBody twice for one attempt (HTTP/2's own
+// retry, then its Transport's rewindBody). A service that turns each attempt
+// away once it has read the body (a GOAWAY on every new connection, after
+// which net/http's Transport sends the request again at once, with no count,
+// until the call's deadline; or REFUSED_STREAM on a connection it keeps,
+// after which HTTP/2 sends it again up to seven times in about a minute)
+// thus gets the audio three times at most: the next attempt's body is
+// refused on its first Read (errSpeechResentTooOften), and the request fails
+// with it.
+//
+// An attempt turned away before any of its body is read (HTTP/2: a
+// connection that had a GOAWAY before the request's stream started on it)
+// is not counted: it sends none of the audio, and asks no check. net/http's
+// Transport then dials again, at once, with a body no attempt read: the same
+// one (its rewindBody calls no GetBody for a body neither read nor closed),
+// or a fresh one from GetBody, as HTTP/2 closes the body of a stream it never
+// started (its own retry may call GetBody first, for a body it drops). A
+// service that turned every connection away so would have the request
+// dialed again until the call's deadline (media.sttTimeoutFor), with no
+// audio sent and no check asked: this bound does not end that.
+const speechAttempts = 3
+
+// errSpeechResentTooOften refuses a speech request's attempt past
+// speechAttempts, on its body's first Read, before any of it is sent and
+// without asking live: kept as a refusal is (speechCheck), it fails that
+// attempt and the request, which transcribeVoice returns it for. It is no
+// clear's or deletion's refusal (it wraps neither errPhotoCleared nor
+// errVoiceCheckPanicked): the voice handler meets it as any failed
+// transcription.
+var errSpeechResentTooOften = errors.New("the speech request was sent again too often")
 
 // body is a fresh body over audio for one attempt of the request.
 func (c *speechCheck) body(audio []byte) *liveBody {
@@ -223,22 +259,35 @@ func (c *speechCheck) body(audio []byte) *liveBody {
 type liveBody struct {
 	audio *bytes.Reader
 	check *speechCheck
-	asked bool // the check was asked on this body (its first Read); guarded by check.mu
+	asked bool // this body's first Read came: its attempt counted, and the check asked unless past the bound; guarded by check.mu
 }
 
-// Read asks the check on the first call, unless it refused already (an
-// earlier attempt's); once it passed, it reads audio.
+// Read counts its attempt and asks the check on the first call (attempt),
+// unless it refused already (an earlier attempt's); once it passed, it reads
+// audio.
 func (r *liveBody) Read(p []byte) (int, error) {
 	c := r.check
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !r.asked && c.refused == nil {
-		r.asked, c.refused = true, c.ask()
+		r.asked, c.refused = true, c.attempt()
 	}
 	if c.refused != nil {
 		return 0, c.refused
 	}
 	return r.audio.Read(p)
+}
+
+// attempt is an attempt's first Read of its body: the attempt is counted,
+// and the check asked for it (ask); one past speechAttempts is refused
+// instead, with errSpeechResentTooOften, and live is not asked. The caller
+// holds c.mu.
+func (c *speechCheck) attempt() error {
+	if c.attempts == speechAttempts {
+		return errSpeechResentTooOften
+	}
+	c.attempts++
+	return c.ask()
 }
 
 // ask asks live, on the transport's goroutine: a panic in it is recovered,
