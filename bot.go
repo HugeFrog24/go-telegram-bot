@@ -1086,9 +1086,15 @@ func (b *Bot) mediaArrival(message *models.Message, to replyTarget, telegramID i
 // photoRowLive reports whether the photo's row stored at its arrival is still
 // there, no clear's cutoff covers it, and its conversation's debt does not
 // hide it (a deletion of it owed, its rows' read or its delete having
-// failed: owedView), just before its upload. A failed read counts as live:
-// its record write checks again (recordMediaRow). Each item of it is
-// checked on its own too (mediaItemLive).
+// failed: owedView). It is asked once its uploads are done, not before
+// them: by a photo's turn a clear came during, once its request to the
+// model returned, to drop its uploads (answerMedia); by an album whose
+// uploads failed, once they all returned, to tell a clear that deleted it
+// from a failure (uploadPhotoItems); and by a sticker's turn a clear came
+// during, once its request to the model returned, to drop its sheet's
+// upload (handleStickerMessage). A failed read of the row leaves the
+// answer to the clears' cutoffs and the debt alone (mediaRowKept). Each
+// item of it is checked on its own before its upload (mediaItemLive).
 func (b *Bot) photoRowLive(row Message) bool {
 	live, _ := b.mediaRowKept(row, 0, true)
 	return live
@@ -2031,7 +2037,15 @@ func (b *Bot) deleteSibling(row Message, mark clearMark) {
 // (albumsSentAfter), or a clear whose delete failed or is still to run. A
 // row another delete took first, the clear's own above all, is left as
 // that delete left it (soft-deleted, kept for its uploads' cleanup, or
-// gone): it is not deleted twice.
+// gone). Under a /clear_hard a row can still be deleted for good twice:
+// one this soft delete takes after the /clear_hard's own delete read it
+// (hardDeleteScope reads its rows before its soft delete) is deleted for
+// good by both; and a refused photo's uploads are asked to be deleted
+// again after this, by its turn (answerMedia's compensatingDelete). The
+// second delete of an upload answers 404, which counts as done
+// (deleteFileFromAnthropic), and the first case's second purge finds no
+// row: nothing is kept or lost by it, at the cost of a Files API call more
+// for each upload.
 func (b *Bot) deleteCleared(row Message, hard bool) {
 	InfoLogger.Printf("[%s] message %d in chat %v was cleared before it joined (hard=%v): its row goes as the clear's did",
 		b.config.ID, row.ID, row.conv(), hard)
@@ -2075,10 +2089,15 @@ func (b *Bot) deleteAsCleared(row Message, hard, own bool) {
 // row's write is done. It returns why the message did not join, after taking
 // it out of memory: the write failed (the row stays aside) or found the row
 // gone (/clear deleted it), /clear replaced the memory meanwhile, or a clear
-// of its sender's messages took it out. A text message the window trimmed
-// while its write ran (a flood of later messages) did join: the conversation
-// moved past it, as past any old message. A media message is never trimmed
-// before its turn reads it (pinnedSeq).
+// of its sender's messages took it out. Such a refusal does not delete the
+// row as placeJoining's does (deleteCleared): it is the clear's own delete
+// that takes it, so a clear landing during this join's write (aside=false)
+// whose delete fails leaves the row live and not aside, with the rest that
+// clear missed; its sender is told the clear failed, and a clear sent again
+// takes it. A text message the window trimmed while its write ran (a flood
+// of later messages) did join: the conversation moved past it, as past any
+// old message. A media message is never trimmed before its turn reads it
+// (pinnedSeq).
 func (b *Bot) keepJoined(chatMemory *ChatMemory, held Message, result *gorm.DB) (outcome joinOutcome, owed bool) {
 	b.chatMemoriesMu.Lock()
 	defer b.chatMemoriesMu.Unlock()

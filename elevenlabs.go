@@ -107,7 +107,8 @@ func (b *Bot) generateSpeech(ctx context.Context, text string) ([]byte, error) {
 // GOAWAY or REFUSED_STREAM, its GetBody): an error (the note cleared or
 // deleted during its download, or while the request connects,
 // mediaItemLive) sends none of its audio from then on, and is returned as
-// it is. Audio already going out when the note is taken is not recalled.
+// it is, unless the server answered first (liveBody). Audio already going
+// out when the note is taken is not recalled.
 // The call is bounded by media.sttTimeoutFor(duration), and its answer by
 // media.sttBytes.
 func (b *Bot) transcribeVoice(ctx context.Context, fileID string, duration time.Duration, live func() error) (string, error) {
@@ -212,8 +213,13 @@ func (c *speechCheck) body(audio []byte) *liveBody {
 // takes it out of requestBodyReadError; HTTP/2: the stream is aborted with
 // it), unless the request was canceled meanwhile, which wins; the refusal
 // is kept on the check too, for transcribeVoice to return as it is either
-// way (refusal). It is no io.WriterTo, so the transport reads it through
-// Read alone.
+// way (refusal). A server that answers before it reads the body (a 401,
+// say) has its answer returned instead, with no error, and transcribeVoice
+// returns that status, not the refusal: no byte of the refused attempt's
+// body was sent either way, and the voice handler asks the check again
+// once the transcription is back, on the update's goroutine (recoverPanic),
+// which finds a note a clear or a deletion took gone. It is no
+// io.WriterTo, so the transport reads it through Read alone.
 type liveBody struct {
 	audio *bytes.Reader
 	check *speechCheck

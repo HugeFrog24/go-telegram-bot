@@ -37,9 +37,11 @@ func (b *Bot) handleVoiceMessage(ctx context.Context, message *models.Message, u
 	}
 
 	// The note is checked as a media item is (mediaItemLive), before its
-	// audio is downloaded, again once it is, and once more as its request
-	// to ElevenLabs starts to send the audio (transcribeVoice's live, on the
-	// request body's first Read, HC2-61): one a clear covers, or a deletion
+	// audio is downloaded, again once it is, and once more as each attempt
+	// of its request to ElevenLabs starts to send the audio (transcribeVoice's
+	// live, on each attempt's body's first Read, HC2-61; net/http sends the
+	// request again on a kept-alive connection that failed before writing
+	// it, or one HTTP/2 turned away): one a clear covers, or a deletion
 	// took, by then is not sent there. One taken while its audio goes out,
 	// or while ElevenLabs transcribes it, was sent, and is not recalled; the
 	// check once its transcript is back drops that.
@@ -61,19 +63,21 @@ func (b *Bot) handleVoiceMessage(ctx context.Context, message *models.Message, u
 		return // disabled while the note was transcribed
 	}
 	if err := b.mediaItemLive(userMsg, message.ID, beforeUpload); err != nil {
-		// Cleared or deleted while its audio downloaded or while its request
-		// to ElevenLabs connected (none of it was sent), or while it was
-		// transcribed: its transcript is not stored, no turn starts for it,
-		// and nothing is said.
+		// Cleared or deleted while its audio downloaded or while an attempt
+		// of its request to ElevenLabs connected (none of that attempt's
+		// audio was sent; an earlier one an HTTP/2 server turned away may
+		// have sent it), or while it was transcribed: its transcript is not
+		// stored, no turn starts for it, and nothing is said.
 		InfoLogger.Printf("[%s] voice note %d in chat %v dropped: %v", b.config.ID, userMsg.ID, to.conv(), err)
 		return
 	}
 	switch {
 	case errors.Is(err, errVoiceCheckPanicked):
-		// The transcription's own check panicked as its request started to
-		// send the audio, on net/http's goroutine (recovered and logged
-		// there: liveBody): none of the audio went out. Nothing is said, as
-		// when a check on this goroutine panics (recoverPanic).
+		// The transcription's own check panicked as an attempt of its
+		// request started to send the audio, on net/http's goroutine
+		// (recovered and logged there: liveBody): none of that attempt's
+		// audio went out, nor any later one's. Nothing is said, as when a
+		// check on this goroutine panics (recoverPanic).
 		InfoLogger.Printf("[%s] voice note %d in chat %v not transcribed: its check failed: %v", b.config.ID, userMsg.ID, to.conv(), err)
 		return
 	case errors.Is(err, errPhotoCleared):
@@ -597,9 +601,11 @@ func (b *Bot) answerMedia(ctx context.Context, row Message, to replyTarget, req 
 		}
 		if !joined {
 			// Its row stays aside, unless a clear refused it, which deleted
-			// it as it deleted the rest (deleteCleared, deleteSibling), and
-			// its uploads go; but a photo the business owner's hand reply
-			// answered keeps them with its row:
+			// it as it deleted the rest (deleteCleared, deleteSibling), or
+			// one that landed during its join's write, whose own delete
+			// takes it (keepJoined: if that delete fails, the row is left
+			// live, not aside); and its uploads go; but a photo the business
+			// owner's hand reply answered keeps them with its row:
 			// if that reply is deleted, the photo is answered after all (D5),
 			// and if the photo is deleted, or cleared for good, they go with
 			// its row.

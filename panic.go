@@ -19,10 +19,10 @@ const panicStackFrames = 12
 var errUploadPanicked = errors.New("photo upload panicked")
 
 // errVoiceCheckPanicked is a voice note's check (transcribeVoice's live)
-// that panicked as its speech request started to send the audio, on
-// net/http's goroutine, which no recoverPanic covers: recovered there
-// (liveBody), it fails the request as a refusal does, with none of the
-// audio sent.
+// that panicked as an attempt of its speech request started to send the
+// audio, on net/http's goroutine, which no recoverPanic covers: recovered
+// there (liveBody), it fails the request as a refusal does, with none of
+// that attempt's audio sent, nor any later one's.
 var errVoiceCheckPanicked = errors.New("the voice note's check panicked")
 
 // recoverPanic, deferred first thing in a goroutine that handles an update or

@@ -637,10 +637,10 @@ func installEarlySTT(t *testing.T, b *Bot, h2 bool) *earlySTT {
 // R2-2's pin, the blind reviewer's V4 ported: the service answers 401 as
 // soon as it has the request's head, before reading its body, while the
 // check, on the body's first Read, refuses the note. What transcribeVoice
-// returns is the refusal or that answer (the answer, mostly: the blind
-// reviewer's I2), never a transcript nor a request sent again; over
-// HTTP/1.1, where the service reads what comes of the body, none of it
-// does. It passes at 70e77df.
+// returns is the refusal or that answer (the blind reviewer's I2), never a
+// transcript, the check asked no more than before the request and on the
+// body; over HTTP/1.1, where the service reads what comes of the body,
+// none of it does. It passes at 70e77df.
 func TestVoice_AnEarlyAnswerToARefusedSpeechRequestGetsNoAudio(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	const runs = 5
 	for _, proto := range []string{"HTTP/1.1", "HTTP/2"} {

@@ -183,8 +183,8 @@ func TestClear_ARefusedJoinsFailedDeleteIsOwed(t *testing.T) { //NOSONAR go:S100
 // join is refused after it: the row is left as that delete left it, not
 // deleted twice. A row a /clear soft-deleted stays so (its deletion time
 // the clear's), even where a /clear_hard whose own delete failed covers it
-// too; one a /clear_hard deleted, its upload with it, is not asked to be
-// deleted again.
+// too; one a /clear_hard deleted, its upload with it, is not asked by the
+// join to be deleted again.
 func TestClear_ARowTheClearsOwnDeleteTookIsNotDeletedAgain(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	const user = int64(558)
 	for _, how := range []string{"/clear", "/clear_hard", "a /clear, a failed /clear_hard covering it too"} {

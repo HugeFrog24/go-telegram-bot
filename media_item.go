@@ -58,10 +58,11 @@ const (
 // between) takes the second check as its live func() error, asked once the
 // item is fetched and processed, just before any of it leaves the bot. An
 // upload asks it once more as its journal entry is written (uploadItemImage,
-// HC2-60), and a voice note's speech request as it starts to send the audio
-// (transcribeVoice's liveBody, HC2-61).
+// HC2-60), and a voice note's speech request as each attempt of it starts
+// to send the audio (transcribeVoice's liveBody, HC2-61).
 //
-// The caller holds no lock: it takes chatMemoriesMu (read), then
+// The caller holds none of the bot's locks (the speech request's body holds
+// only its own check's: liveBody): it takes chatMemoriesMu (read), then
 // tombstonesMu, and asked beforeUpload it first reads the row from the
 // database and may load the conversation's memory. errItemDeleted wraps
 // errPhotoCleared, so a caller that drops an item alone tests

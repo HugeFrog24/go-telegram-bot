@@ -19,10 +19,11 @@ import (
 // R2-1 (scoped H-C2 F2 S1): since HC2-61, a voice note's check (its live)
 // runs on the speech request body's first Read, on net/http's own
 // goroutine, which no recoverPanic covers. A panic there killed the
-// process, and every other bot in it. liveBody now recovers it there, logs
-// it once, and refuses the note with errVoiceCheckPanicked, so none of the
-// audio is sent, and the voice handler says nothing of it, as when the
-// handler's own check panics on its own goroutine.
+// process, and every other bot in it. The body's Read now recovers it
+// there (its check's ask: liveBody, speechCheck), logs it once, and refuses
+// the note with errVoiceCheckPanicked, so none of its audio is sent from
+// then on, and the voice handler says nothing of it, as when the handler's
+// own check panics on its own goroutine.
 
 // panicOnNoteRead makes the next read of row id's count (mediaItemLive's
 // read of a note's row) panic, once arm is called: the note's check panics
@@ -112,9 +113,10 @@ func TestVoice_APanicInTheNotesCheckAsItsRequestSendsIsRecovered(t *testing.T) {
 }
 
 // R2-1's own error: transcribeVoice returns the recovered panic as
-// errVoiceCheckPanicked itself, kept on the body as a refusal is, not
-// net/http's wrapping of it; none of the body is sent, and the panic is
-// logged once, redacted. At 70e77df the panic killed the test binary.
+// errVoiceCheckPanicked itself, kept on the request's check as a refusal
+// is (speechCheck), not net/http's wrapping of it; none of the body is
+// sent, and the panic is logged once, redacted. At 70e77df the panic
+// killed the test binary.
 func TestVoice_ACheckThatPanicsAsItsRequestSendsIsReturnedAsItsOwnError(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _ := historyTestBot(t, nil)
 	_ = captureInfoLocked(t)
