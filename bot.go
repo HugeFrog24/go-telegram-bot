@@ -2869,6 +2869,12 @@ func (b *Bot) beginClearHolding(match func(convKey) bool, k convKey, mark clearM
 	}
 	now := b.monotonic()
 	sent := clearReach{through: cutoff, msgID: mark.msgID}
+	// The sent-after test is not only a choice of path. With nothing in
+	// memory sent after the clear, clearing in place would take every
+	// message too, but would treat the running turn as a clear of one
+	// sender's messages does (stopForRemovalLocked): a media turn whose
+	// answer is on screen, its message cleared, would finish, filed
+	// nowhere, where the swap stops it, its answer cut short (HC2-68's M3).
 	if old := b.chatMemories[k]; old != nil && mark.msgID != 0 &&
 		slices.ContainsFunc(old.Messages, func(m Message) bool { return sentAfter(m, mark.msgID) }) {
 		b.clearInPlaceLocked(k, old, sent, mark)
