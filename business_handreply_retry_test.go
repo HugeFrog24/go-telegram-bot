@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // HC2-57's pins: the retry of a restoration whose read failed
@@ -123,6 +124,39 @@ func TestHandReply_ARetryOnceTheBotStopsStartsNoTurn(t *testing.T) { //NOSONAR g
 	assert.Zero(t, storedRow(t, b, customer.ID, "CUSTOMER: price?").StoodDownBy, "restored all the same")
 	assert.Zero(t, retriesPending(b), "done")
 	settle(t, b)
+}
+
+// The blind F1b review's P4: a stop that lands during the retry's own
+// reads, after the retry read ctx past its lookup (here on its read of the
+// messages the deleted reply answered), restores the question and starts
+// no turn, as ctx is read again where the turn would start
+// (answerRestored). At c7dbda1 it started one on the ended context: its
+// intake was buffered.
+func TestHandReply_ARetryTheBotStopsDuringItsReadsStartsNoTurn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	stub := newAnthropicStub(t, candleFarmStream())
+	b, _ := historyTestBot(t, stub)
+	_ = captureInfo(t)
+	logged := captureErrorsLocked(t)
+	standDownByHand(t, b)
+	deleteHandReplyWhileAReadFails(t, b, logged, "hand_reply = ?", "reading the owner's hand replies in chat")
+	require.Equal(t, 1, retriesPending(b))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const name = "test:stop_at_the_answered_read"
+	require.NoError(t, b.db.Callback().Query().Before("gorm:query").Register(name, func(tx *gorm.DB) {
+		if tx.Statement.Table == "messages" && strings.Contains(fmt.Sprint(tx.Statement.Clauses["WHERE"].Expression), "stood_down_by IN") {
+			cancel() // the bot stops here, after the retry read ctx
+		}
+	}))
+	t.Cleanup(func() { _ = b.db.Callback().Query().Remove(name) })
+	b.retryHandReplies(ctx)
+	b.maintaining.Wait()
+	require.Error(t, ctx.Err(), "the bot stopped during the read")
+	assert.False(t, b.hasPendingIntake(shopChat), "no turn registered once the bot stops")
+	assert.Zero(t, storedRow(t, b, customer.ID, "CUSTOMER: price?").StoodDownBy, "restored all the same")
+	assert.Zero(t, retriesPending(b), "done")
+	settle(t, b)
+	assert.Empty(t, stub.requestBetas(), "no request")
 }
 
 // A tick tries handReplyRetriesPerTick conversations at most, going on from

@@ -707,8 +707,15 @@ func (b *Bot) paidUnlessBroken(k convKey, key owedKey, w *owedWrite, broken brok
 // the next turn) and the turn it may start then never hold up the tick's
 // payments, bounded as they are. Once ctx has ended (the bot stopping) it
 // starts no turn, as for a connection not served: ctx is read after the
-// lookup returns, which a cached entry answers whatever ctx says (HC2-51).
-// What it restores is written all the same, and waits for the next turn.
+// lookup returns, which a cached entry answers whatever ctx says (HC2-51),
+// and again where the turn would start (answerRestored). That second read
+// holds back every stop the first does (ctx, once ended, stays so), and
+// also one that lands during its reads and writes, or before the covers it
+// restores again (restoreIfHandReplyGone); the first, kept, only has such
+// a stop logged as a connection not served. What it restores is written
+// all the same, and waits for the next turn. A stop that lands after
+// answerRestored's read lets the turn start, which the stop then cuts
+// short as any turn (answerRestored).
 // Its own read failing keeps them for the tidy tick to try again
 // (handRepliesDeleted, retryHandReplies; HC2-57), which runs this again.
 func (b *Bot) handRepliesDeletedLater(ctx context.Context, k convKey, handReplies []int) {

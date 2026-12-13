@@ -221,6 +221,59 @@ func TestDeletionDebt_AHandReplysRestorationReadsTheStopAfterItsLookup(t *testin
 	settle(t, b)
 }
 
+// Scoped F1b S1: a restoration whose cover is deleted meanwhile restores
+// what that cover answers too (restoreIfHandReplyGone, from
+// handRepliesDeleted's covers loop), and that lookup reads no ctx. Here the
+// cover is the owner's later hand reply 82: its deletion lands (its
+// tombstone laid) and the bot stops as the restoration marks the question
+// answered by it. The cover's restoration, run on the ended context,
+// restores the question and starts no turn, for a payment's restoration as
+// for a retry's. At c7dbda1 it started one: its intake was buffered.
+func TestDeletionDebt_ACoverDeletedAsTheBotStopsStartsNoTurn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, restoration := range []struct {
+		name string
+		owe  func(t *testing.T, b *Bot, logged *lockedBuffer)
+		run  func(ctx context.Context, b *Bot)
+	}{
+		{"a payment's", func(t *testing.T, b *Bot, _ *lockedBuffer) {
+			handReplyDeletedUnread(t, b)
+		}, func(ctx context.Context, b *Bot) { b.payDebtsIn(ctx) }},
+		{"a retry's", func(t *testing.T, b *Bot, logged *lockedBuffer) {
+			standDownByHand(t, b)
+			deleteHandReplyWhileAReadFails(t, b, logged, "hand_reply = ?", "reading the owner's hand replies in chat")
+			require.Equal(t, 1, retriesPending(b))
+		}, func(ctx context.Context, b *Bot) { b.retryHandReplies(ctx) }},
+	} {
+		t.Run(restoration.name, func(t *testing.T) {
+			stub := newAnthropicStub(t, candleFarmStream())
+			b, _ := historyTestBot(t, stub)
+			_ = captureInfoLocked(t)
+			logged := captureErrorsLocked(t)
+			restoration.owe(t, b, logged)
+			b.handleUpdate(context.Background(), nil, ownerText(82, "OWNER: it's $5")) // the cover: sent after the question, kept
+			settle(t, b)
+			require.Equal(t, 81, storedRow(t, b, customer.ID, "CUSTOMER: price?").StoodDownBy)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var fired atomic.Bool
+			const name = "test:cover_deleted_as_the_bot_stops"
+			require.NoError(t, b.db.Callback().Update().Before("gorm:begin_transaction").Register(name, func(db *gorm.DB) {
+				if stoodDownWrite(db, 82) && fired.CompareAndSwap(false, true) {
+					b.buryMessages(shopChat, []int{82}) // the cover's deletion, handled meanwhile
+					cancel()                            // and the bot stops
+				}
+			}))
+			t.Cleanup(func() { _ = b.db.Callback().Update().Remove(name) })
+			restoration.run(ctx, b)
+			b.maintaining.Wait()
+			require.True(t, fired.Load(), "the restoration marked the question answered by the cover")
+			assertRestoredUnanswered(t, b)
+			settle(t, b)
+			assert.Empty(t, stub.requestBetas(), "no request")
+		})
+	}
+}
+
 // HC2-52: a payment's restoration through a connection the bot cannot tell
 // it serves restores the question and starts no turn: its own lookup holds
 // the turn back (answerRestored, which logs so), as in the handler (blind

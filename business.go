@@ -425,6 +425,11 @@ func (b *Bot) ownerAnswered(ctx context.Context, k convKey, handReply int) {
 // were marked, and found none to restore (scoped r3 F1). The reply is gone
 // when a deletion left its tombstone, or its row is no longer there, which
 // holds too once its tombstone expired, or when no tombstone was laid.
+// Its lookup (servesNow) reads no ctx: a stop is read where the turn would
+// start (answerRestored), so none starts once ctx has ended. ctx is its
+// caller's: an update's (ownerAnswered), the restoration's whose cover was
+// deleted meanwhile (handRepliesDeleted: the tick's or an update's), or
+// context.Background (join), which no stop ends.
 func (b *Bot) restoreIfHandReplyGone(ctx context.Context, k convKey, handReply int) {
 	if b.handReplyGone(k, handReply) {
 		served, _ := b.servesNow(ctx, k)
@@ -709,9 +714,12 @@ func (r *handReplyRetries) take(n int) []handReplyRetry {
 // retryHandReplies tries again, a tick's worth (handReplyRetriesPerTick),
 // the restorations whose reads failed (handReplyRetries), each as a debt
 // payment's is made (handRepliesDeletedLater): off the tick, reading the
-// hand replies kept again, and starting no turn once ctx has ended. One
-// whose read fails again is kept again (handRepliesDeleted), for a later
-// tick. A tick whose ctx has ended (the bot stopping) tries none.
+// hand replies kept again, and starting no turn once ctx has ended, read
+// after its lookup and again where the turn would start (answerRestored):
+// a stop that lands after that last read lets the turn start, which the
+// stop then cuts short as any turn. One whose read fails again is kept
+// again (handRepliesDeleted), for a later tick. A tick whose ctx has ended
+// (the bot stopping) tries none.
 func (b *Bot) retryHandReplies(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
@@ -794,6 +802,26 @@ func (b *Bot) restoreStoodDown(k convKey, gone map[int]bool, kept *[]int, cover 
 // window when there is one. Unless served, they only join: no turn runs for
 // them through a connection the bot cannot tell it serves, and the next
 // turn there reads them, as messages it has to answer.
+//
+// Nor does one run once ctx has ended (the bot stopping: HC2-51): it is
+// read here, where the turn would start, for every caller, so a stop that
+// lands during the restoration's reads and writes holds the turn back too
+// (the blind F1b review's P4), and so does one before a cover's
+// restoration (restoreIfHandReplyGone), whose lookup reads no ctx (scoped
+// F1b S1). Each caller's ctx ends only as the bot stops: the tick's, for a
+// payment's restoration and its retry (handRepliesDeletedLater), and an
+// update's, for the Business deletion's handler and an owner's hand reply
+// (ownerAnswered), are both Start's, which go-telegram hands every handler
+// as it is. What they restore is written all the same, and waits for the
+// next turn there. A stop that lands after this read lets the turn start,
+// and the stop cuts it short as it does any turn: once its context has
+// ended, its model call fails, making no request if none had gone out yet,
+// and its error reply (an apology) is not sent. A join a hand reply
+// refuses restores what that reply answered, if it is gone, on
+// context.Background (join, restoreIfHandReplyGone), which no stop ends:
+// run after a stop (by an update's handler still at work, which the stop
+// does not wait for, or by a rejoin here), it can still start a turn,
+// which then runs on.
 func (b *Bot) answerRestored(ctx context.Context, k convKey, restored, rejoin []Message, served bool) {
 	var onWay []uint64
 	defer func() {
@@ -815,6 +843,11 @@ func (b *Bot) answerRestored(ctx context.Context, k convKey, restored, rejoin []
 	if !served {
 		InfoLogger.Printf("[%s] %d message(s) in chat %v wait for an answer: business connection %s is not one the bot can tell it serves now, so it sends nothing through it",
 			b.config.ID, len(restored), k, k.businessConnectionID)
+		return
+	}
+	if ctx.Err() != nil { // the bot stopping, for every caller (HC2-51, scoped F1b S1)
+		InfoLogger.Printf("[%s] %d message(s) in chat %v wait for an answer: the bot is stopping, so it starts no turn for them",
+			b.config.ID, len(restored), k)
 		return
 	}
 	first, last := restored[0], restored[0]
