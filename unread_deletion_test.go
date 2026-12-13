@@ -274,6 +274,26 @@ func TestDeletionDebt_ACoverDeletedAsTheBotStopsStartsNoTurn(t *testing.T) { //N
 	}
 }
 
+// Scoped F1b T2 (its P2): the restoration an unread payment starts runs
+// though one of the payment's writes failed (here its soft delete), as
+// payUnread's call of handRepliesDeletedLater says: the payment fails, and
+// the question is restored and answered all the same. A pin, green at
+// c7dbda1: restoring only when no write failed (sc_restore_only_unbroken)
+// fails it.
+func TestDeletionDebt_ARestorationRunsThoughThePaymentsWriteFailed(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	stub := newAnthropicStub(t, candleFarmStream())
+	b, _ := historyTestBot(t, stub)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	handReplyDeletedUnread(t, b)
+	failMessageDeletes(t, b.db, true, false)
+	assert.Zero(t, b.payDebts(), "a write failed: the payment fails")
+	b.maintaining.Wait()
+	assert.Zero(t, storedRow(t, b, customer.ID, "CUSTOMER: price?").StoodDownBy, "restored all the same")
+	settle(t, b)
+	assert.Len(t, stub.requestBetas(), 1, "and answered")
+}
+
 // HC2-52: a payment's restoration through a connection the bot cannot tell
 // it serves restores the question and starts no turn: its own lookup holds
 // the turn back (answerRestored, which logs so), as in the handler (blind
@@ -682,20 +702,32 @@ func TestDeletionDebt_AnAlbumItemItsTombstoneTookAfterTheRecordTakesNoReply(t *t
 // An album's first item deleted as its row was stored, the rows' read
 // failing: storeAlbumArrival's look after the store blanks it
 // (blankDeletedArrival), and the payment, reading no row for it, counts it
-// placed.
+// placed. With a caption the item is the row's own message too; with none
+// the row names no message of its own (TelegramMessageID 0), only its item
+// (TelegramMessageIDs), which the standing read must read too (H-C2 F1b's
+// R6: F1a's m48_standing_own_only, reading the own message alone, failed no
+// test before the uncaptioned case).
 func TestDeletionDebt_AnAlbumItemBlankedAsItsRowWasStoredTakesNoReply(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	b, _ := historyTestBot(t, nil)
-	_ = captureInfo(t)
-	_ = captureErrors(t)
-	maybeReplyIn(t, b, 31, "QUESTION", "REPLY THAT MAY HAVE GONE OUT")
-	row, err := b.storeMediaArrival(shopPhoto(55, "alb", "ALBUM"), shopTarget, 55, []int{55})
-	require.NoError(t, err)
-	deleteWhileReadFails(t, b, 55)
-	blanked := b.blankDeletedArrival(row)
-	require.Zero(t, blanked.TelegramMessageID)
-	require.Empty(t, albumRow(t, b, row.ID).TelegramMessageIDs, "blanked")
-	b.payDebts()
-	assertReplyKept(t, b, "REPLY THAT MAY HAVE GONE OUT")
+	for _, item := range []struct {
+		name, caption string
+		own           int
+	}{{"captioned", "ALBUM", 55}, {"uncaptioned", "", 0}} {
+		t.Run(item.name, func(t *testing.T) {
+			b, _ := historyTestBot(t, nil)
+			_ = captureInfo(t)
+			_ = captureErrors(t)
+			maybeReplyIn(t, b, 31, "QUESTION", "REPLY THAT MAY HAVE GONE OUT")
+			row, err := b.storeMediaArrival(shopPhoto(55, "alb", item.caption), shopTarget, item.own, []int{55})
+			require.NoError(t, err)
+			require.Equal(t, item.own, row.TelegramMessageID, "its own message, if any")
+			deleteWhileReadFails(t, b, 55)
+			blanked := b.blankDeletedArrival(row)
+			require.Zero(t, blanked.TelegramMessageID)
+			require.Empty(t, albumRow(t, b, row.ID).TelegramMessageIDs, "blanked")
+			b.payDebts()
+			assertReplyKept(t, b, "REPLY THAT MAY HAVE GONE OUT")
+		})
+	}
 }
 
 // Two deletions of message 5, each owed unread (HC2-49: a record each):

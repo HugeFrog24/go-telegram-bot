@@ -691,3 +691,27 @@ func TestDebt_AnOwedTrimWhoseWritesFailEndsTheTick(t *testing.T) { //NOSONAR go:
 	}
 	assert.Zero(t, owedTotal(b), "all paid once writes work")
 }
+
+// Scoped F1b T1 (its P1): an owed trim that takes its row whole, whose soft
+// delete fails while its cleanup records are stored, fails its payment too
+// (ruling 3: not only a lost record fails it), and the tick ends after it,
+// the next conversation's trim waiting. Its row's delete is owed soft only.
+// A pin, green at c7dbda1: a trim failing only when a record is lost
+// (sc_trim_fails_only_on_lost) fails it.
+func TestDebt_AnOwedTrimWhoseSoftDeleteFailsEndsTheTick(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, newAnthropicStub(t))
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	first, next := convKey{businessConnectionID: "bc1", chatID: 34000}, convKey{businessConnectionID: "bc1", chatID: 34001}
+	rows := make(map[convKey]uint, 2)
+	for _, k := range []convKey{first, next} {
+		row := photoRowIn(t, b, k, fmt.Sprintf("TRIMMED-%d", k.chatID), []int{19}, fmt.Sprintf("fp1-%d", k.chatID))
+		b.owe(k, owedTrim, []uint{row.ID}, owedWrite{gone: map[int]bool{19: true}})
+		rows[k] = row.ID
+	}
+	failMessageDeletes(t, b.db, true, false)
+	assert.Zero(t, b.payDebts(), "its soft delete failed: the payment fails")
+	assert.True(t, owesOnto(b, first, rows[first], owedDelete), "its soft delete owed")
+	assert.False(t, owedRecord(t, b, first, rows[first], owedDelete).hard, "its records stored: owed soft only")
+	assert.True(t, owesOnto(b, next, rows[next], owedTrim), "the tick ended after the first: the next waits")
+}

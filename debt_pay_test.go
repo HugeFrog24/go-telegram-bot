@@ -1,8 +1,10 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -376,6 +378,32 @@ func baseTickUnits(b *Bot, resume debtPos, resumed bool) []debtUnit {
 	return reached
 }
 
+// logDebtBuilds logs, for a resume whose two builds differ (R7: the scoped
+// F1b review's S9, as its P5 dumps one), both builds made again and
+// whether they still differ, the places each reaches, each one's units of
+// the resume conversation, and the debt's keys there, sorted. The caller
+// holds chatMemoriesMu.
+func logDebtBuilds(t *testing.T, b *Bot, resume debtPos, resumed bool) {
+	t.Helper()
+	want, got := baseTickUnits(b, resume, resumed), b.debtUnitsLocked(resume, resumed)
+	places := func(units []debtUnit, k *convKey) []debtPos {
+		var ps []debtPos
+		for _, u := range units {
+			if k == nil || u.pos.k == *k {
+				ps = append(ps, u.pos)
+			}
+		}
+		return ps
+	}
+	keys := slices.SortedFunc(maps.Keys(b.owed[resume.k]), func(p, q owedKey) int {
+		return cmp.Or(cmp.Compare(p.op, q.op), cmp.Compare(p.id, q.id))
+	})
+	t.Logf("built again: the base's %d, the code's %d, equal %v\nthe base's build: %+v\nthe code's build: %+v\n"+
+		"the base's units of %+v: %+v\nthe code's units there: %+v\nthe debt's keys there: %+v",
+		len(want), len(got), assert.ObjectsAreEqual(want, got), places(want, nil), places(got, nil),
+		resume.k, places(baseAllUnits(b), &resume.k), places(b.convUnitsLocked(resume.k), nil), keys)
+}
+
 // owesUnitsMix owes, over five conversations (a private chat first, with
 // 70 settles: a tick from it fills its cap of 64 exactly), deletes and
 // purges in batches (1,200 deletes make three), trims, settles and unread
@@ -585,7 +613,11 @@ func TestDebtPay_ATickBuildsTheBasesPaymentsFromEveryPlaceItResumesAt(t *testing
 			if len(want) == 0 && len(got) == 0 {
 				return true
 			}
-			return assert.Equal(t, want, got, "seed %d, round %d: resumed (%v) at %+v", seed, round, resumed, resume)
+			if assert.Equal(t, want, got, "seed %d, round %d: resumed (%v) at %+v", seed, round, resumed, resume) {
+				return true
+			}
+			logDebtBuilds(t, b, resume, resumed)
+			return false
 		}
 		ok := same(debtPos{}, false)
 		for _, resume := range resumes {

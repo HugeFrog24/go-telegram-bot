@@ -162,7 +162,8 @@ func TestHandReply_ARetryTheBotStopsDuringItsReadsStartsNoTurn(t *testing.T) { /
 // A tick tries handReplyRetriesPerTick conversations at most, going on from
 // the one after the last it tried: with one more than that whose reads keep
 // failing, the first tick tries that many, each kept again, and the second
-// the one left first.
+// the one left first, then the first ones again, not the one the first
+// tick tried last.
 func TestHandReply_ATickTriesAFewRetriesInTurn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _ := historyTestBot(t, nil)
 	_ = captureInfo(t)
@@ -192,4 +193,8 @@ func TestHandReply_ATickTriesAFewRetriesInTurn(t *testing.T) { //NOSONAR go:S100
 	for _, k := range convs {
 		assert.Positive(t, tried(k), "%v tried", k)
 	}
+	// Scoped F1b T3 (its P3): the second tick goes on from the one after the
+	// one tried last, which waits (sc_take_found_no_skip fails this).
+	assert.Equal(t, 1, tried(convs[len(convs)-2]), "the one tried last in the first tick waits in the second")
+	assert.Equal(t, 2, tried(convs[0]), "the first, in both")
 }
