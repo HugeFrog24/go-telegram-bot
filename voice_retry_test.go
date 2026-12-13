@@ -31,7 +31,8 @@ import (
 // understand". The request's GetBody now makes a fresh body over the same
 // audio, which asks the note's check again on its own first Read; the
 // attempts share where a refusal is kept, so transcribeVoice returns it as
-// it is, whichever attempt it came from.
+// it is, whichever attempt it came from. R3-1 bounds the attempts that send
+// any of the audio at three (speechAttempts: voice_bound_test.go).
 
 // breakableConn is a connection whose every Write fails, writing nothing,
 // once it is broken: a kept-alive connection the server dropped, found dead

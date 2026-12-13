@@ -41,8 +41,9 @@ func (b *Bot) handleVoiceMessage(ctx context.Context, message *models.Message, u
 	// of its request to ElevenLabs starts to send the audio (transcribeVoice's
 	// live, on each attempt's body's first Read, HC2-61; net/http sends the
 	// request again on a kept-alive connection that failed before writing
-	// it, or one HTTP/2 turned away): one a clear covers, or a deletion
-	// took, by then is not sent there. One taken while its audio goes out,
+	// it, or one HTTP/2 turned away, and three attempts at most send the
+	// audio, speechAttempts): one a clear covers, or a deletion took, by
+	// then is not sent there. One taken while its audio goes out,
 	// or while ElevenLabs transcribes it, was sent, and is not recalled; the
 	// check once its transcript is back drops that.
 	if err := b.mediaItemLive(userMsg, message.ID, beforeFetch); err != nil {
@@ -92,6 +93,10 @@ func (b *Bot) handleVoiceMessage(ctx context.Context, message *models.Message, u
 		err = errors.New("empty transcript")
 	}
 	if err != nil {
+		// A note still live whose transcription failed (its download,
+		// ElevenLabs' request or answer, an empty transcript), its request
+		// sent again past its bound among them (errSpeechResentTooOften):
+		// its sender is told.
 		ErrorLogger.Printf("Error transcribing voice message from user %d: %v", userID, err)
 		b.refuseVoice(ctx, to, "Sorry, I couldn't understand your voice message.")
 		return
