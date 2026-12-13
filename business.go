@@ -429,7 +429,7 @@ func (b *Bot) ownerAnswered(ctx context.Context, k convKey, handReply int) {
 // start (answerRestored), so none starts once ctx has ended. ctx is its
 // caller's: an update's (ownerAnswered), the restoration's whose cover was
 // deleted meanwhile (handRepliesDeleted: the tick's or an update's), or
-// context.Background (join), which no stop ends.
+// the bot's run (join: runContext), each of which ends as the bot stops.
 func (b *Bot) restoreIfHandReplyGone(ctx context.Context, k convKey, handReply int) {
 	if b.handReplyGone(k, handReply) {
 		served, _ := b.servesNow(ctx, k)
@@ -715,9 +715,11 @@ func (r *handReplyRetries) take(n int) []handReplyRetry {
 // the restorations whose reads failed (handReplyRetries), each as a debt
 // payment's is made (handRepliesDeletedLater): off the tick, reading the
 // hand replies kept again, and starting no turn once ctx has ended, read
-// after its lookup and again where the turn would start (answerRestored):
-// a stop that lands after that last read lets the turn start, which the
-// stop then cuts short as any turn. One whose read fails again is kept
+// after its lookup and again where the turn would start (answerRestored),
+// nor through a rejoin, whose own restoration runs on the bot's run
+// (join: runContext), which the stop ends with the tick's ctx: a stop
+// that lands after that last read lets the turn start, which the stop
+// then cuts short as any turn. One whose read fails again is kept
 // again (handRepliesDeleted), for a later tick. A tick whose ctx has ended
 // (the bot stopping) tries none.
 func (b *Bot) retryHandReplies(ctx context.Context) {
@@ -812,16 +814,16 @@ func (b *Bot) restoreStoodDown(k convKey, gone map[int]bool, kept *[]int, cover 
 // payment's restoration and its retry (handRepliesDeletedLater), and an
 // update's, for the Business deletion's handler and an owner's hand reply
 // (ownerAnswered), are both Start's, which go-telegram hands every handler
-// as it is. What they restore is written all the same, and waits for the
-// next turn there. A stop that lands after this read lets the turn start,
-// and the stop cuts it short as it does any turn: once its context has
-// ended, its model call fails, making no request if none had gone out yet,
-// and its error reply (an apology) is not sent. A join a hand reply
-// refuses restores what that reply answered, if it is gone, on
-// context.Background (join, restoreIfHandReplyGone), which no stop ends:
-// run after a stop (by an update's handler still at work, which the stop
-// does not wait for, or by a rejoin here), it can still start a turn,
-// which then runs on.
+// as it is; and a join a hand reply refuses restores what that reply
+// answered, if it is gone, on the bot's run, Start's context too (join:
+// runContext), so a stop holds that turn back as well, whether the join is
+// an update's handler still at work after it (which the stop does not
+// wait for) or a rejoin here (the blind F1b round 2 review's N1). What
+// they restore is written all the same, and waits for the next turn
+// there. A stop that lands after this read lets the turn start, and the
+// stop cuts it short as it does any turn: once its context has ended, its
+// model call fails, making no request if none had gone out yet, and its
+// error reply (an apology) is not sent.
 func (b *Bot) answerRestored(ctx context.Context, k convKey, restored, rejoin []Message, served bool) {
 	var onWay []uint64
 	defer func() {

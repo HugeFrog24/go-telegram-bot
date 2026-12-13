@@ -244,6 +244,11 @@ type Bot struct {
 	// context stops: Wait returns once both have.
 	maintaining sync.WaitGroup
 
+	// run is Start's context, the bot's run, which ends as the bot stops
+	// (main's signal): Start keeps it first, before it starts any job or
+	// handler that reads it (runContext). Nil for a bot never started.
+	run atomic.Pointer[context.Context]
+
 	// prunes is when the bot's users were last pruned (pruneUsers): the
 	// bot's own, or, for a bot not run here, the steward's record of it
 	// (orphanSweep.prunesOf).
@@ -781,6 +786,7 @@ func refuseRedirect(req *http.Request, _ []*http.Request) error {
 const telegramPollTimeout = time.Minute
 
 func (b *Bot) Start(ctx context.Context) {
+	b.run.Store(&ctx) // first: the jobs and handlers started below read it (runContext)
 	b.maintaining.Go(func() { b.beat(ctx) })
 	b.maintaining.Go(func() { b.maintain(ctx) })
 	b.maintaining.Go(func() { b.tidy(ctx) })
@@ -793,6 +799,18 @@ func (b *Bot) Start(ctx context.Context) {
 		b.maintaining.Go(func() { b.maintenanceStep("stale video jobs", b.sweepStaleVideoJobs) })
 	}
 	b.tgBot.Start(ctx)
+}
+
+// runContext is the bot's run (Start's context), for work that no caller's
+// context reaches: a join's restoration (join). It ends as the bot stops,
+// so a turn started on it is held back once the bot is stopping
+// (answerRestored), and one started before is cut short by the stop, as
+// any turn. context.Background for a bot never started (tests).
+func (b *Bot) runContext() context.Context {
+	if ctx := b.run.Load(); ctx != nil {
+		return *ctx
+	}
+	return context.Background()
 }
 
 // getOrCreateUser is the user row of Telegram user userID, created on their
@@ -1688,8 +1706,12 @@ func (b *Bot) join(message Message, place func(*ChatMemory) (at int, seq uint64)
 		case why.sibling.msgID != 0:
 			b.deleteSibling(message, why.sibling)
 		case why.handReply != 0:
+			// On the bot's run, as no caller's context reaches here: once
+			// the bot is stopping it starts no turn, and the stop cuts
+			// short one it started before (answerRestored; the blind F1b
+			// round 2 review's N1).
 			b.markStoodDown(message.conv(), []uint{message.ID}, why.handReply)
-			b.restoreIfHandReplyGone(context.Background(), message.conv(), why.handReply)
+			b.restoreIfHandReplyGone(b.runContext(), message.conv(), why.handReply)
 		}
 		return Message{}, outcome
 	}

@@ -294,6 +294,199 @@ func TestDeletionDebt_ARestorationRunsThoughThePaymentsWriteFailed(t *testing.T)
 	assert.Len(t, stub.requestBetas(), 1, "and answered")
 }
 
+// runThenStop runs b as main does: Start on the run's context, whose
+// Telegram client (go-telegram's Start returns once that context ends)
+// runs running first, as an update's handler while the bot runs; then the
+// stop, main's signal ending the run's context, and the bot's background
+// jobs ending with it; then atWork on that ended context, as an update's
+// handler still at work after the stop, which the stop does not wait for.
+// Either may be nil.
+func runThenStop(t *testing.T, b *Bot, running, atWork func(ctx context.Context)) {
+	t.Helper()
+	b.jobs = jobSchedule{cleanup: time.Hour, hourly: time.Hour, catchUp: time.Hour, reconcile: time.Hour, heartbeat: time.Hour}
+	run, stop := context.WithCancel(context.Background())
+	defer stop()
+	b.tgBot.(*MockTelegramClient).StartFunc = func(ctx context.Context) {
+		if running != nil {
+			running(ctx)
+		}
+		stop()
+		b.maintaining.Wait()
+		if atWork != nil {
+			atWork(ctx)
+		}
+	}
+	b.Start(run)
+	b.maintaining.Wait()
+}
+
+// flushAsItsTimer flushes shopChat's waiting batch, if one waits, as its
+// timer would (armIntakeLocked: on the batch's own request context), and
+// waits for its turns to end.
+func flushAsItsTimer(t *testing.T, b *Bot) {
+	t.Helper()
+	b.intakeBuffersMu.Lock()
+	var ctx context.Context
+	var seq uint64
+	if p := b.intakeBuffers[shopChat]; p != nil {
+		ctx, seq = p.ctx, p.seq
+	}
+	b.intakeBuffersMu.Unlock()
+	if ctx != nil {
+		b.flushIntake(ctx, shopChat, seq)
+	}
+	waitAllIdle(t, b)
+}
+
+// keptOutBehindAnOwedReply sets up the blind F1b round 2 review's P6b: the
+// customer's question 80; the owner's hand reply 81; the customer's 79,
+// sent before 81 and handled after it, kept out, stood down by 81; and the
+// owner's newer hand reply 82, whose deletion is owed unread (the rows'
+// read failed): its tombstone laid, memory's boundary still 82.
+func keptOutBehindAnOwedReply(t *testing.T, b *Bot) {
+	t.Helper()
+	bg := context.Background()
+	b.config.DebounceMs = int(bufferOnly / time.Millisecond)
+	b.handleUpdate(bg, nil, businessText("bc1", 80, customer, "CUSTOMER: price?"))
+	b.handleUpdate(bg, nil, ownerText(81, "OWNER: it's $5"))
+	b.handleUpdate(bg, nil, businessText("bc1", 79, customer, "CUSTOMER: and shipping?"))
+	b.handleUpdate(bg, nil, ownerText(82, "OWNER: or $4 for two"))
+	require.False(t, b.hasPendingIntake(shopChat), "stood down")
+	require.Equal(t, 81, storedRow(t, b, customer.ID, "CUSTOMER: and shipping?").StoodDownBy, "79 kept out by 81")
+	reads := failRowsRead(t, b.db, "json_each")
+	b.handleUpdate(bg, nil, deletion("bc1", customer.ID, 82))
+	settle(t, b)
+	reads.Store(false)
+	require.True(t, b.buried(shopChat, 82), "82's tombstone laid")
+	require.True(t, owes(b, shopChat), "its deletion owed unread")
+}
+
+// The blind F1b round 2 review's P6a: an update's handler still at work
+// after the stop joins the customer's text 79, sent before the owner's
+// hand reply 81, whose deletion is owed unread (its tombstone laid,
+// memory's boundary still 81). The join is refused by 81, gone, and
+// restores 80 and 79 on the bot's run (join: runContext), which the stop
+// ended: no turn starts. At 71010ac that restoration ran on
+// context.Background, which no stop ends: its turn made a model request and
+// a Telegram send.
+func TestDeletionDebt_AJoinRefusedAfterTheBotStopsStartsNoTurn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	stub := newAnthropicStub(t, candleFarmStream())
+	b, tg := historyTestBot(t, stub)
+	info := captureInfoLocked(t)
+	_ = captureErrorsLocked(t)
+	handReplyDeletedUnread(t, b)
+	sent := len(tg.sent())
+	runThenStop(t, b, nil, func(ctx context.Context) {
+		b.handleUpdate(ctx, nil, businessText("bc1", 79, customer, "CUSTOMER: and shipping?"))
+	})
+	assert.False(t, b.hasPendingIntake(shopChat), "no turn once the bot stops")
+	assert.Zero(t, storedRow(t, b, customer.ID, "CUSTOMER: price?").StoodDownBy, "80 restored all the same")
+	assert.Zero(t, storedRow(t, b, customer.ID, "CUSTOMER: and shipping?").StoodDownBy, "79 restored all the same")
+	assert.Contains(t, info.String(), "the bot is stopping, so it starts no turn", "held back by the stop check")
+	flushAsItsTimer(t, b)
+	assert.Empty(t, stub.requestBetas(), "no request")
+	assert.Len(t, tg.sent(), sent, "nothing sent")
+}
+
+// The blind F1b round 2 review's P6b: the deletion of hand reply 81 is
+// handled by an update's handler at work after the stop. Its restoration
+// holds its own turn back (answerRestored), but its rejoin of 79 is
+// refused by the newer hand reply 82, whose deletion is owed unread, and
+// that refusal restores on the bot's run, which the stop ended: no turn
+// starts there either, and 79 joins, to wait for the next turn. At
+// 71010ac the refusal restored on context.Background, and its turn
+// answered 80 and 79 (a model request and a Telegram send).
+func TestDeletionDebt_ARejoinOnAStoppedRestorationStartsNoTurn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	stub := newAnthropicStub(t, candleFarmStream())
+	b, tg := historyTestBot(t, stub)
+	info := captureInfoLocked(t)
+	_ = captureErrorsLocked(t)
+	keptOutBehindAnOwedReply(t, b)
+	sent := len(tg.sent())
+	runThenStop(t, b, nil, func(ctx context.Context) {
+		b.handleUpdate(ctx, nil, deletion("bc1", customer.ID, 81))
+	})
+	assert.False(t, b.hasPendingIntake(shopChat), "no turn once the bot stops")
+	q79 := storedRow(t, b, customer.ID, "CUSTOMER: and shipping?")
+	assert.Zero(t, q79.StoodDownBy, "79 restored all the same")
+	assert.False(t, q79.Aside, "79 joined: it waits for the next turn")
+	assert.Zero(t, storedRow(t, b, customer.ID, "CUSTOMER: price?").StoodDownBy, "80 restored all the same")
+	assert.Equal(t, 2, strings.Count(info.String(), "the bot is stopping, so it starts no turn"), "the deletion's restoration and its rejoin's both held back")
+	flushAsItsTimer(t, b)
+	assert.Empty(t, stub.requestBetas(), "no request")
+	assert.Len(t, tg.sent(), sent, "nothing sent")
+}
+
+// The blind F1b round 2 review's P6c: P6a with the database closed, as
+// main closes it once every bot's stop has returned, which does not wait
+// for an update's handler, before the batch's timer would flush: no reply
+// goes out, so none goes out unrecorded. At 71010ac the turn on
+// context.Background sent one whose record failed on the closed database,
+// its questions left unanswered on record, to be answered again after a
+// restart.
+func TestDeletionDebt_AJoinRefusedAfterTheBotStopsSendsNothingOnceTheDatabaseCloses(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	stub := newAnthropicStub(t, candleFarmStream())
+	b, tg := historyTestBot(t, stub)
+	_ = captureInfoLocked(t)
+	_ = captureErrorsLocked(t)
+	handReplyDeletedUnread(t, b)
+	sent := len(tg.sent())
+	runThenStop(t, b, nil, func(ctx context.Context) {
+		b.handleUpdate(ctx, nil, businessText("bc1", 79, customer, "CUSTOMER: and shipping?"))
+	})
+	assert.False(t, b.hasPendingIntake(shopChat), "no turn once the bot stops")
+	sqlDB, err := b.db.DB()
+	require.NoError(t, err)
+	require.NoError(t, sqlDB.Close()) // main's closeDB
+	flushAsItsTimer(t, b)
+	assert.Empty(t, stub.requestBetas(), "no request")
+	assert.Len(t, tg.sent(), sent, "nothing sent, so nothing sent unrecorded")
+}
+
+// The blind F1b round 2 review's P6d: P6b with no quiet window (debounce_ms
+// 0), so a restoration's turn would run at once (respondToChat), with no
+// batch. The rejoin's restoration, on the bot's run, starts none. At
+// 71010ac, as at c7dbda1, it ran on context.Background: a model request
+// and a Telegram send.
+func TestDeletionDebt_ARejoinOnAStoppedRestorationStartsNoTurnWithNoQuietWindow(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	stub := newAnthropicStub(t, candleFarmStream())
+	b, tg := historyTestBot(t, stub)
+	_ = captureInfoLocked(t)
+	_ = captureErrorsLocked(t)
+	keptOutBehindAnOwedReply(t, b)
+	sent := len(tg.sent())
+	b.config.DebounceMs = 0
+	runThenStop(t, b, nil, func(ctx context.Context) {
+		b.handleUpdate(ctx, nil, deletion("bc1", customer.ID, 81))
+	})
+	waitAllIdle(t, b)
+	assert.Empty(t, stub.requestBetas(), "no request")
+	assert.Len(t, tg.sent(), sent, "nothing sent")
+}
+
+// A join refused while the bot runs restores on the bot's run, and the
+// turn that starts (its batch waiting out the quiet window) is cut short
+// by the stop, as any turn: flushed as its timer would, on its own context,
+// ended by then, it makes no model request and sends nothing. At 71010ac
+// its batch's context was context.Background: flushed after the stop, it
+// made a request and sent.
+func TestDeletionDebt_ATurnARefusedJoinStartedIsCutShortByTheStop(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	stub := newAnthropicStub(t, candleFarmStream())
+	b, tg := historyTestBot(t, stub)
+	_ = captureInfoLocked(t)
+	_ = captureErrorsLocked(t)
+	handReplyDeletedUnread(t, b)
+	sent := len(tg.sent())
+	runThenStop(t, b, func(ctx context.Context) {
+		b.handleUpdate(ctx, nil, businessText("bc1", 79, customer, "CUSTOMER: and shipping?"))
+	}, nil)
+	assert.True(t, b.hasPendingIntake(shopChat), "a turn started while the bot ran")
+	assert.Zero(t, storedRow(t, b, customer.ID, "CUSTOMER: and shipping?").StoodDownBy, "79 restored")
+	flushAsItsTimer(t, b)
+	assert.Empty(t, stub.requestBetas(), "no request")
+	assert.Len(t, tg.sent(), sent, "nothing sent")
+}
+
 // HC2-52: a payment's restoration through a connection the bot cannot tell
 // it serves restores the question and starts no turn: its own lookup holds
 // the turn back (answerRestored, which logs so), as in the handler (blind
