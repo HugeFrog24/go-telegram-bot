@@ -611,7 +611,7 @@ type replyKind int
 
 const (
 	// replyPart is a part of the reply that goes out as the model writes it:
-	// a segment, the final message after a draft, a stopped partial.
+	// a segment, a stopped partial.
 	replyPart replyKind = iota
 	// replyWhole is a reply the turn holds whole before any of it goes out:
 	// a sticker's answer, a voice reply or its text fallback.
@@ -620,6 +620,12 @@ const (
 	// part of the reply as well (ruling R-d): it tells the user that
 	// something is missing.
 	replyError
+	// replyFinal is the final message of a reply streamed as drafts
+	// (newAnswerOutput), which goes out whole once the model is done: until
+	// a draft of it was handed to Telegram, nothing of it reached the user,
+	// and it is held whole as replyWhole is (HC2-70); after that, it is a
+	// part as any other.
+	replyFinal
 )
 
 // claimReply is the step before a message of turn's reply, of kind, goes
@@ -632,16 +638,17 @@ const (
 // it does, rather than stopping a turn whose answer the user is reading.
 // nil for a nil turn.
 //
-// A reply the turn holds whole before any of it goes out (replyWhole, or an
-// error reply) is not sent
-// when a clear of the whole conversation caught it first (replyNowhere,
-// clearInPlaceLocked), with nothing of the turn's reply delivered to the
-// user (reachedLocked; a send claimed before that delivered nothing does
-// not count, scoped H-A F1): it was written from what the clear deleted.
-// The turn writes it again instead, from memory as the clear left it
-// (errReplyRedo), at most maxReplyRedos times; it stays
-// the turn it was, holding the conversation, and what it answers is answered
-// once, by the reply that goes out (I3, I4).
+// A reply the turn holds whole before any of it goes out (replyWhole, an
+// error reply, or the final message of a reply streamed as drafts,
+// replyFinal) is not sent when a clear of the whole conversation caught it
+// first (replyNowhere, clearInPlaceLocked), with nothing of the turn's reply
+// delivered to the user (reachedLocked: no message of it went out and no
+// draft of it was handed to Telegram; a send claimed before that delivered
+// nothing does not count, scoped H-A F1): it was written from what the
+// clear deleted. The turn writes it again instead, from memory as the clear
+// left it (errReplyRedo), at most maxReplyRedos times; it stays the turn it
+// was, holding the conversation, and what it answers is answered once, by
+// the reply that goes out (I3, I4).
 func (b *Bot) claimReply(turn *chatTurn, kind replyKind) error {
 	if turn == nil {
 		return nil
@@ -833,8 +840,9 @@ func (b *Bot) runTurn(turn *chatTurn, turnCtx context.Context, req turnRequest,
 // deliverTurn delivers and records what runTurn's call returned: the reply
 // (joined), or for its failure an error reply. It reports whether the turn
 // must write its reply again, and call is run once more: a clear of the
-// whole conversation set the error reply nowhere before it went out
-// (claimReply).
+// whole conversation set the error reply, or the final message of a reply
+// streamed as drafts none of which was handed to Telegram, nowhere before it
+// went out (claimReply); nothing is recorded then.
 func (b *Bot) deliverTurn(turn *chatTurn, req turnRequest, out replyOutput, joined string, err error) (again bool) {
 	switch b.claimDelivery(turn) {
 	case cancelClear:
@@ -867,7 +875,11 @@ func (b *Bot) deliverTurn(turn *chatTurn, req turnRequest, out replyOutput, join
 		return false
 	}
 
-	if finishErr := out.finish(req.ctx, joined); finishErr != nil && !errors.Is(finishErr, errStaleReply) {
+	finishErr := out.finish(req.ctx, joined)
+	if errors.Is(finishErr, errReplyRedo) {
+		return true // a draft's final message, caught before any of it reached the user (replyFinal)
+	}
+	if finishErr != nil && !errors.Is(finishErr, errStaleReply) {
 		ErrorLogger.Printf("[%s] delivering reply to chat %d: %v", b.config.ID, req.chatID, finishErr)
 	}
 	b.recordDelivered(turn, req.conv())

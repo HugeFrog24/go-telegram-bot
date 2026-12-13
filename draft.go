@@ -288,8 +288,12 @@ func (b *Bot) newAnswerOutput(turnCtx context.Context, turn *chatTurn, to replyT
 				d.close()
 				// A /clear that landed while the last draft call was out
 				// stopped the turn: its reply answers a history that is
-				// gone, and does not go out (claimReply).
-				_, err := b.sendReply(ctx, turn, to, joined, replyPart)
+				// gone, and does not go out (claimReply). One of the whole
+				// conversation that caught it with no draft of it handed to
+				// Telegram has it written again (replyFinal, errReplyRedo):
+				// the draft is closed by then, and the rewritten reply goes
+				// out as one final message, with no drafts.
+				_, err := b.sendReply(ctx, turn, to, joined, replyFinal)
 				return err
 			},
 			partial:    d.current,
