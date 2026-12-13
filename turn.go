@@ -183,9 +183,10 @@ type chatTurn struct {
 	heldStoodDown map[uint]bool
 	// redos is how often the turn wrote its reply again (claimReply).
 	redos int
-	// deferred: a deletion cancelled the turn to restart it past its
-	// restart budget (L5, takeRestart): its rerun waits restartDelay on a
-	// timer of its own (deferRestart) instead of taking the chat at once.
+	// deferred: a deletion or the customer's own clear cancelled the turn
+	// to restart it past its restart budget (L5, takeRestart): its rerun
+	// waits restartDelay on a timer of its own (deferRestart) instead of
+	// taking the chat at once.
 	deferred     bool
 	restartDelay time.Duration
 	// flood is what the turn's reply may still wait on 429s, over all its
@@ -281,9 +282,9 @@ func (b *Bot) beginTextTurnLocked(req turnRequest, wantSeq uint64, chatMemory *C
 			InfoLogger.Printf("[%s] turn: chat %d flush dropped, message %d already covered by running turn %d",
 				b.config.ID, req.chatID, wantSeq, running.seq)
 		case !running.committed:
-			// A message's flush reruns at once, though a deletion past its
-			// restart budget deferred the rerun (L5): the new message is
-			// the trigger that answers what is left.
+			// A message's flush reruns at once, though a deletion or an own
+			// clear past its restart budget deferred the rerun (L5): the new
+			// message is the trigger that answers what is left.
 			running.reason, running.deferred = cancelRestart, false
 			running.rerun, running.rerunWant = &req, wantSeq
 			running.rerunFirst = earliest(running.rerunFirst, running.firstSeq, first)

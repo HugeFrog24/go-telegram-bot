@@ -802,7 +802,7 @@ func (b *Bot) deleteFromMemory(k convKey, gone map[int]bool, wholeIDs []uint) {
 	whole := func(m Message) bool { return m.ID != 0 && (wholeSet[m.ID] || emptied(m)) }
 	answered := mem.answeredThrough.Load()
 	b.stopForRemovalLocked(k, mem, removal{
-		deletion: true, // its restarts are bounded (L5)
+		budgeted: true, // its restarts are bounded (L5)
 		theirs:   func(m Message) bool { return m.IsUser && whole(m) },
 		// What a turn that read m must not keep what it wrote from (S8): a
 		// message not the user's that goes (the bot's reply, the owner's), a

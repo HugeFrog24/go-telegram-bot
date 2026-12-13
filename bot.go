@@ -346,8 +346,9 @@ type Bot struct {
 	// it goes out. Tests land one there; production leaves it nil.
 	beforeClaim atomic.Pointer[func(*chatTurn)]
 
-	// restartBudget is the size of the deletion-driven restart budgets
-	// (rules); zero for the production one. A field so tests can shrink it.
+	// restartBudget is the size of the restart budgets that deletions and
+	// own clears in a Business chat draw on (rules); zero for the
+	// production one. A field so tests can shrink it.
 	// restartBudgets and userRestartBudgets are each Business
 	// conversation's and each customer's budget (takeRestart), and
 	// deferredRestarts the reruns waiting for theirs (deferRestart), which
@@ -3093,7 +3094,8 @@ func (b *Bot) beginUserClear(c userClear) (uint, error) {
 				chatMemory.userClearedBefore[c.userID] = chatMemory.userClearedBefore[c.userID].with(c.mark)
 			}
 		}
-		b.stopForRemovalLocked(k, chatMemory, userClearRemoval(chatMemory, c.userID, reach))
+		budgeted := c.conv != nil && c.conv.businessConnectionID != "" // an own clear in a Business chat (L5)
+		b.stopForRemovalLocked(k, chatMemory, userClearRemoval(chatMemory, c.userID, reach, budgeted))
 		chatMemory.Messages = slices.DeleteFunc(chatMemory.Messages, func(m Message) bool {
 			return m.UserID == c.userID && reach.reaches(m)
 		})
@@ -3107,23 +3109,25 @@ func (b *Bot) beginUserClear(c userClear) (uint, error) {
 //
 //   - theirs: a user message it takes out;
 //   - touched: a message it changes (an album that loses a photo), or a
-//     message not the user's that it takes out (the bot's reply, the
-//     owner's message): a turn that read it must not keep what it wrote
-//     from it, but nothing it answers is gone; nil for none;
+//     message it takes out that the turn may not answer (the bot's reply,
+//     the owner's message, a user message already answered): a turn that
+//     read it must not keep what it wrote from it, though nothing it
+//     answers need be gone; nil for none;
 //   - media: whether a media turn's own message is one it takes out, by the
 //     sender and row the turn recorded at its admission;
 //   - batch: whether a waiting batch holds only messages it takes out;
 //   - nowhere: a reply it sets aside is filed nowhere instead (replyNowhere:
 //     a clear of the whole conversation sent in it, D7).
-//   - deletion: it is a deletion's, whose restarts are bounded (L5,
-//     takeRestart).
+//   - budgeted: its restarts are bounded (L5, takeRestart): a deletion's,
+//     or a clear's of one sender's messages sent in a Business chat (an own
+//     /clear there; beginUserClear).
 type removal struct {
 	theirs   func(Message) bool
 	touched  func(Message) bool
 	media    func(*chatTurn) bool
 	batch    func(*pendingIntake) bool
 	nowhere  bool
-	deletion bool
+	budgeted bool
 }
 
 // userClearFailed notes that the delete of clear c, whose cutoff is
@@ -3152,15 +3156,23 @@ func (b *Bot) userClearFailed(c userClear, cutoff uint) {
 }
 
 // userClearRemoval is the removal from mem of a clear of userID's messages
-// that reaches reach: a waiting batch of theirs goes only if the clear
-// leaves none of its messages (one sent after it stays, V1).
-func userClearRemoval(mem *ChatMemory, userID int64, reach clearReach) removal {
+// that reaches reach: every message of theirs it reaches is one it takes out
+// (theirs, when unanswered) and touches (answered too), so a turn that read
+// one restarts without it or, committed, finishes with its reply set aside,
+// as for a whole clear or a deletion (HC2-64); a waiting batch of theirs goes
+// only if the clear leaves none of its messages (one sent after it stays,
+// V1). budgeted is whether its restarts are bounded (L5): an own clear's in
+// a Business chat.
+func userClearRemoval(mem *ChatMemory, userID int64, reach clearReach, budgeted bool) removal {
+	mine := func(m Message) bool { return m.UserID == userID && reach.reaches(m) }
 	return removal{
-		theirs: func(m Message) bool { return m.UserID == userID && reach.reaches(m) },
-		media:  func(running *chatTurn) bool { return running.mediaFrom == userID && reach.reachesMedia(running) },
+		theirs:  mine,
+		touched: mine,
+		media:   func(running *chatTurn) bool { return running.mediaFrom == userID && reach.reachesMedia(running) },
 		batch: func(p *pendingIntake) bool {
 			return !p.mixed && p.from.userID == userID && reach.leavesNoneOf(mem, p)
 		},
+		budgeted: budgeted,
 	}
 }
 
@@ -3238,19 +3250,20 @@ func (b *Bot) stopForRemovalLocked(k convKey, chatMemory *ChatMemory, r removal)
 
 // restartForRemovalLocked restarts running, which has shown nothing,
 // without what removal r takes, reading memory again: at once, or, for a
-// deletion's removal past its restart budget (L5), cancelled all the same,
-// before r's messages leave memory, its rerun deferred until the budget
-// gives a token again (deferRestart). A turn already restarting costs no
-// token. The caller holds chatMemoriesMu, then turnsMu.
+// budgeted removal (a deletion's, or an own clear's in a Business chat)
+// past its restart budget (L5), cancelled all the same, before r's messages
+// leave memory, its rerun deferred until the budget gives a token again
+// (deferRestart). A turn already restarting costs no token. The caller holds
+// chatMemoriesMu, then turnsMu.
 func (b *Bot) restartForRemovalLocked(k convKey, running *chatTurn, r removal) {
 	delay, now := time.Duration(0), true
-	if r.deletion && running.reason != cancelRestart {
+	if r.budgeted && running.reason != cancelRestart {
 		delay, now = b.takeRestart(k)
 	}
 	if now {
 		InfoLogger.Printf("[%s] turn %d for chat %v restarting without cleared messages", b.config.ID, running.seq, k)
 	} else {
-		InfoLogger.Printf("[%s] turn %d for chat %v stopped without the deleted messages: past its restart budget, it reruns in %v",
+		InfoLogger.Printf("[%s] turn %d for chat %v stopped without the deleted or cleared messages: past its restart budget, it reruns in %v",
 			b.config.ID, running.seq, k, delay.Round(time.Second))
 		running.deferred, running.restartDelay = true, max(running.restartDelay, delay)
 	}

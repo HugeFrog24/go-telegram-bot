@@ -9,23 +9,27 @@ import (
 
 // L5 (Task B r2 carry): a deletion in a Business chat restarts the running
 // turn that read, or answers, a message it takes (stopForRemovalLocked),
-// at no cost to the customer, who can delete and resend at will. Such
-// restarts are bounded: per conversation, restartsPerConv in
+// at no cost to the customer, who can delete and resend at will; so does
+// the customer's own /clear there (HC2-64: a business owner's commands in a
+// Business chat are never run), which they can send and resend as freely.
+// Such restarts are bounded: per conversation, restartsPerConv in
 // restartWindow, and per customer across their conversations,
 // restartsPerUser. Past either bound the turn is still cancelled, before
-// the deleted messages leave memory, so nothing written from them is ever
-// sent; its rerun waits until both budgets give a token again, on a timer
-// of its own (deferRestart), unless an earlier flush of the conversation
-// (a message's batch or turn, an edit's rerun) answers its messages first,
-// as each reads all of memory; the rerun then finds nothing to answer.
+// the deleted or cleared messages leave memory, so nothing written from
+// them is ever sent; its rerun waits until both budgets give a token again,
+// on a timer of its own (deferRestart), unless an earlier flush of the
+// conversation (a message's batch or turn, an edit's rerun) answers its
+// messages first, as each reads all of memory; the rerun then finds nothing
+// to answer. A clear's restarts elsewhere (a group's, a private chat's, an
+// admin's /clear <user_id> anywhere) are not bounded.
 //
 // The per-customer budget spans that customer's chats with every business
 // one bot serves, by design: one person deleting and resending across
 // several businesses is still one person's load. The deferral's delay is
-// computed when the budgets are reserved (takeRestart, at the deletion),
-// but its timer starts only when the cancelled turn closes (closeTurn,
-// deferRestart), so the rerun can come a little later than the budgets
-// allow.
+// computed when the budgets are reserved (takeRestart, at the deletion or
+// the clear), but its timer starts only when the cancelled turn closes
+// (closeTurn, deferRestart), so the rerun can come a little later than the
+// budgets allow.
 const (
 	restartWindow   = 10 * time.Minute
 	restartsPerConv = 3
@@ -51,13 +55,13 @@ func (b *Bot) rules() restartRules {
 	}
 }
 
-// takeRestart takes a deletion-driven restart of conversation k's running
-// turn from its budgets, the conversation's and its customer's (k.chatID:
-// in a Business chat, the customer's own ID). It reports whether the turn
-// restarts now; if not, the budgets are reserved for its rerun, which
-// waits for delay. restartsMu is taken under turnsMu, and takes only
-// leaves: holdsMu (deferRestart's hold, stopDeferredRestarts' release) and
-// deferredRuns' mu.
+// takeRestart takes a restart of conversation k's running turn, which a
+// deletion or the customer's own clear drives, from its budgets, the
+// conversation's and its customer's (k.chatID: in a Business chat, the
+// customer's own ID). It reports whether the turn restarts now; if not,
+// the budgets are reserved for its rerun, which waits for delay. restartsMu
+// is taken under turnsMu, and takes only leaves: holdsMu (deferRestart's
+// hold, stopDeferredRestarts' release) and deferredRuns' mu.
 func (b *Bot) takeRestart(k convKey) (delay time.Duration, now bool) {
 	b.restartsMu.Lock()
 	defer b.restartsMu.Unlock()
@@ -100,14 +104,14 @@ type deferredRestart struct {
 	release func()
 }
 
-// deferRestart runs req, the rerun of a turn a deletion cancelled past its
-// restart budget, after delay, as a flush of its conversation k
-// (respondToChat), holding k in flight until then (L1's pending restart).
-// Nothing is deferred once the bot stops (stopDeferredRestarts), and a
-// rerun whose update's context ended returns at once. respondToChat reads
-// the conversation's memory generation afresh, so a clear during the
-// deferral does not drop the rerun: it finds nothing left to answer, or
-// answers what came after the clear.
+// deferRestart runs req, the rerun of a turn a deletion or the customer's
+// own clear cancelled past its restart budget, after delay, as a flush of
+// its conversation k (respondToChat), holding k in flight until then (L1's
+// pending restart). Nothing is deferred once the bot stops
+// (stopDeferredRestarts), and a rerun whose update's context ended returns
+// at once. respondToChat reads the conversation's memory generation afresh,
+// so a clear during the deferral does not drop the rerun: it finds nothing
+// left to answer, or answers what came after the clear.
 func (b *Bot) deferRestart(k convKey, req turnRequest, delay time.Duration) {
 	b.restartsMu.Lock()
 	defer b.restartsMu.Unlock()
