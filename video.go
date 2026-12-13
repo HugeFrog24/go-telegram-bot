@@ -2548,10 +2548,11 @@ const previewMaxScans = 3
 const previewQuality = 85
 
 // notWatchedPicture uploads the picture of album item item, a video the
-// bot did not watch (decision 1), through the photo path's two live checks
+// bot did not watch (decision 1), through the photo path's live checks
 // (mediaItemLive before its download, beforeFetch, and before its upload,
-// beforeUpload) and its upload (uploadItemImage), asked its update's end
-// (ctx) before that upload, and never within the limit on the bot's sheet
+// beforeUpload, asked again as its upload's journal entry is written) and
+// its upload (uploadItemImage), asked its update's end (ctx) with that
+// check, and never within the limit on the bot's sheet
 // uploads (uploadLimited; batch D2's ruling 3, which took these pictures
 // out of it): Telegram's preview frame of it (its thumbnail), re-encoded
 // (previewFrame), or, with none, or one whose download fails or that is no
@@ -2575,13 +2576,16 @@ func (b *Bot) notWatchedPicture(ctx context.Context, row Message, item *models.M
 		return "", err
 	}
 	data := b.previewFrame(ctx, row, item)
-	if err := b.mediaItemLive(row, item.ID, beforeUpload); err != nil {
+	live := func() error {
+		if err := b.mediaItemLive(row, item.ID, beforeUpload); err != nil {
+			return err
+		}
+		return ctx.Err()
+	}
+	if err := live(); err != nil {
 		return "", err
 	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	return b.uploadItemImage(ctx, row, item.ID, data)
+	return b.uploadItemImage(ctx, row, item.ID, data, live)
 }
 
 // previewFrame is album item item's preview frame, its video's thumbnail

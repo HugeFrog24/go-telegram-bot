@@ -300,9 +300,10 @@ func (b *Bot) refuseVoice(ctx context.Context, to replyTarget, notice string) {
 
 // uploadPhotoFromItem downloads the photo on ctx, then uploads it on a
 // context of its own (uploadItemImage). An upload does not start once ctx
-// has ended. The photo is checked on its own before its download and again
-// before its upload (mediaItemLive): one whose row is cleared, or whose own
-// message is deleted, by then is not fetched, or not uploaded
+// has ended. The photo is checked on its own before its download, again
+// before its upload (mediaItemLive), and once more as its upload's journal
+// entry is written (live, uploadItemImage): one whose row is cleared, or
+// whose own message is deleted, by then is not fetched, or not uploaded
 // (errPhotoCleared, errItemDeleted).
 func (b *Bot) uploadPhotoFromItem(ctx context.Context, item *models.Message, row Message) (string, error) {
 	if err := b.mediaItemLive(row, item.ID, beforeFetch); err != nil {
@@ -313,15 +314,21 @@ func (b *Bot) uploadPhotoFromItem(ctx context.Context, item *models.Message, row
 	if err != nil {
 		return "", fmt.Errorf("download %s: %w", photo.FileID, err)
 	}
-	if err := b.mediaItemLive(row, item.ID, beforeUpload); err != nil {
-		return "", err // cleared, deleted, or its connection disabled, during the download: nothing is uploaded
+	live := func() error {
+		if err := b.mediaItemLive(row, item.ID, beforeUpload); err != nil {
+			return err // cleared, deleted, or its connection disabled: nothing is uploaded
+		}
+		if err := ctx.Err(); err != nil {
+			// Its album failed, or was cleared, while it was checked: an upload
+			// started now would only be deleted again.
+			return fmt.Errorf("download %s: %w", photo.FileID, err)
+		}
+		return nil
 	}
-	if err := ctx.Err(); err != nil {
-		// Its album failed, or was cleared, while it was checked: an upload
-		// started now would only be deleted again.
-		return "", fmt.Errorf("download %s: %w", photo.FileID, err)
+	if err := live(); err != nil {
+		return "", err
 	}
-	return b.uploadItemImage(ctx, row, item.ID, data)
+	return b.uploadItemImage(ctx, row, item.ID, data, live)
 }
 
 // uploadItemImage uploads data, the JPEG of item itemID of media row row (a
@@ -331,7 +338,15 @@ func (b *Bot) uploadPhotoFromItem(ctx context.Context, item *models.Message, row
 // that never comes back. It finishes, or times out. It does not start
 // before its journal entry is committed (UploadJournal), and it expires as
 // every upload of the bot's does (uploadExpiry).
-func (b *Bot) uploadItemImage(ctx context.Context, row Message, itemID int, data []byte) (string, error) {
+//
+// live is its caller's check of the item (mediaItemLive, and the caller's
+// ctx), asked again once the entry is committed, which can take a while
+// (HC2-60): an item a clear or a deletion took while its entry was written
+// is not uploaded, and its entry is closed, as nothing was sent. live's
+// refusal is returned as it is (errPhotoCleared, errItemDeleted). What is
+// left between that check and the upload is the request's connect and
+// send: an item taken then is uploaded, then deleted again.
+func (b *Bot) uploadItemImage(ctx context.Context, row Message, itemID int, data []byte, live func() error) (string, error) {
 	uploadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), photoUploadTimeout)
 	defer cancel()
 	nonce, err := newUploadNonce()
@@ -344,6 +359,10 @@ func (b *Bot) uploadItemImage(ctx context.Context, row Message, itemID int, data
 	// entry is not committed is not made, and fails as any upload does.
 	entry, err := b.openJournal(filename)
 	if err != nil {
+		return "", err
+	}
+	if err := live(); err != nil {
+		b.closeJournalEntries([]uint{entry})
 		return "", err
 	}
 	fileID, err := b.uploadImageToAnthropic(uploadCtx, data, filename, "image/jpeg")
@@ -604,7 +623,8 @@ func (b *Bot) answerMedia(ctx context.Context, row Message, to replyTarget, req 
 // back, with its id or not, before the deletes run.
 //
 // A photo a /clear deleted is not uploaded (mediaItemLive, checked before
-// and after each download); it fails nothing else, and calls off the album's
+// and after each download, and again as its upload's journal entry is
+// written: uploadItemImage); it fails nothing else, and calls off the album's
 // other downloads (H2): the uploads already started finish, every one that
 // came back is deleted, and nothing is said. An upload already in flight
 // when the clear lands is not cancelled by it either: no clear reaches it

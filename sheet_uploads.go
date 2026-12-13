@@ -89,9 +89,11 @@ var errSheetUploadWait = errors.New("no upload of a video's picture ended in tim
 // sheet once an earlier item's wait ran out, prepareAlbumVideo; batch D2's
 // ruling 4) it only tries for a token: with none free it uploads nothing
 // (errSheetUploadWait), at once. live is the check made before the
-// upload (videoStopped): it and ctx are asked first, and again once a wait
-// for a token ends with one, so an item deleted or cleared, or whose update
-// ended, while it waited is not uploaded, and its token goes back at once.
+// upload (videoStopped): it and ctx are asked first, again once a wait
+// for a token ends with one, and once more as the upload's journal entry is
+// written (uploadItemImage), so an item deleted or cleared, or whose update
+// ended, while it waited or while that entry was written is not uploaded,
+// and its token goes back at once.
 //
 // The wait ends with ctx, or once sheetUploadWait has run out
 // (errSheetUploadWait): either way no token was taken, and none goes back.
@@ -124,7 +126,7 @@ func (b *Bot) uploadLimited(ctx context.Context, row Message, itemID int, data [
 			return "", err
 		}
 	}
-	return b.uploadItemImage(ctx, row, itemID, data)
+	return b.uploadItemImage(ctx, row, itemID, data, ready)
 }
 
 // takeSheetUpload takes one of the bot's sheet upload tokens
