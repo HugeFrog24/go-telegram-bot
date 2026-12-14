@@ -377,6 +377,33 @@ func TestKeptRows_ARowWhoseBlankingFailedIsBlankedAtTheNextSweepTick(t *testing.
 	}
 }
 
+// Scoped H-B1 r5b F-C (HC2-77a): the mark a failed blanking sets
+// (keptBlankFailed) is taken by the sweep tick that runs the pass again,
+// so the next ticks do not go over every kept row again: a row kept for its
+// uploads whose blanking failed as it was kept is blanked at a sweep tick
+// (the tidy tick, which blanks it by its ID too, a minute away), and the
+// mark is down after.
+func TestKeptRows_TheSweepTickTakesTheMarkAFailedBlankingSets(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	files := &filesListing{failDelete: map[string]bool{"f-kept-secret": true}}
+	b := reconcileBot(t, files)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	row := rowAged(t, b, shopChat, customer.ID, "SECRET-KEPT-CANARY", day, nil, "f-kept-secret")
+	arm := failNextBlanking(t, b)
+	b.jobs = jobSchedule{cleanup: time.Hour, hourly: 30 * time.Millisecond, catchUp: 30 * time.Millisecond, reconcile: time.Hour, heartbeat: time.Hour}
+	b.tgBot.(*MockTelegramClient).StartFunc = func(context.Context) {}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() { cancel(); b.maintaining.Wait() })
+	b.Start(ctx)
+	time.Sleep(100 * time.Millisecond) // a few sweep ticks with nothing left
+
+	arm.Store(true)
+	keptPaths["a deletion for good"](t, b, row)
+	require.False(t, arm.Load(), "its blanking was refused")
+	require.Eventually(t, func() bool { return notBlank(t, b) == 0 }, 5*time.Second, 5*time.Millisecond, "blanked at a sweep tick")
+	assert.Eventually(t, func() bool { return !b.keptBlankFailed().Load() }, 2*time.Second, 5*time.Millisecond, "the mark taken")
+}
+
 // K1: a database a round-5 build ran holds installs.kept_rows_blanked_at,
 // set once its pass found nothing left. This build's migration leaves the
 // column, nothing reads it, and the start blanks the kept rows all the
