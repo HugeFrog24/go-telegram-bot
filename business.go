@@ -328,7 +328,15 @@ func (b *Bot) logRefusedOnce(id string, userID int64) {
 // disabled connection's entry is dropped for one that says so, so every
 // later update through it is ignored without a lookup. An update older than
 // the one the entry came from changes nothing (applyConnectionUpdate).
+//
+// The bot handles these updates one at a time, each from its apply through
+// its stop (connUpdatesMu, HC2-65): an enable that comes while a disable's
+// stop runs is applied once that stop is done, so the stop cuts short
+// nothing the enable lets in. handleUpdate calls it on its update's own
+// goroutine, under no lock; the wait holds up no other update.
 func (b *Bot) handleBusinessConnection(conn *models.BusinessConnection, updateID int64) {
+	b.connUpdatesMu.Lock()
+	defer b.connUpdatesMu.Unlock()
 	entry, applied := b.applyConnectionUpdate(conn.ID, connFrom(conn, b.clock.Now()), updateID)
 	if !applied {
 		InfoLogger.Printf("[%s] business connection %s: update %d is older than update %d, which the bot applied; ignored",

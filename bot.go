@@ -337,6 +337,12 @@ type Bot struct {
 	connStops  map[string]connStop
 	connWorkMu sync.Mutex
 
+	// connUpdatesMu makes the bot handle its business_connection updates
+	// one at a time, each from its apply through its stop
+	// (handleBusinessConnection, HC2-65). It is taken under no other lock:
+	// every lock the stop takes is taken under it.
+	connUpdatesMu sync.Mutex
+
 	// businessLookups makes concurrent lookups of one connection one call
 	// (single flight), and lookupBackoff is the wait before a lookup's first
 	// retry (businessLookupBackoff when 0; a field so tests can shorten it).

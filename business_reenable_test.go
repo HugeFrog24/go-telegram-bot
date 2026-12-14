@@ -148,3 +148,80 @@ func TestBusiness_AnEnableDuringTheDisablesStopKeepsWorkHookedAfterIt(t *testing
 	time.Sleep(50 * time.Millisecond) // a cancellation would reach the later work by now
 	assert.NoError(t, after.Err(), "the work hooked after the enable goes on")
 }
+
+// HC2-65 (the batch G digest's probe, its enable sent as Telegram sends it,
+// an update of its own): an enable that comes while a disable is being
+// applied, here as the disable logs "served=false", before its stop took
+// the connection's work, waits until that stop is done
+// (handleBusinessConnection holds connUpdatesMu through it): work hooked
+// once the enable is applied goes on. At fdd197a the enable was applied at
+// once, and the disable's stop then cancelled that work.
+func TestBusiness_AnEnableBeforeTheDisablesStopKeepsWorkHookedAfterIt(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, newAnthropicStub(t))
+	_ = captureInfo(t)
+	b.handleUpdate(context.Background(), nil, connectionUpdateNumbered(1, "bc1", testShopID, true))
+	var after context.Context
+	doneAfter := context.CancelFunc(func() {})
+	enabled, hooked := make(chan struct{}), make(chan struct{})
+	prev := InfoLogger
+	InfoLogger = log.New(&infoHook{s: "served=false", also: func() {
+		go func() { // the enable, on an update of its own
+			defer close(enabled)
+			b.handleUpdate(context.Background(), nil, connectionUpdateNumbered(3, "bc1", testShopID, true))
+		}()
+		go func() { // work hooked once the enable is applied
+			defer close(hooked)
+			for deadline := time.Now().Add(5 * time.Second); b.connectionStopped("bc1"); time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					return
+				}
+			}
+			after, doneAfter = b.connectionWork(context.Background(), "bc1")
+		}()
+		time.Sleep(200 * time.Millisecond) // the disable's apply done, its stop not begun: the window held open
+	}}, "", 0)
+	t.Cleanup(func() { InfoLogger = prev })
+
+	b.handleUpdate(context.Background(), nil, connectionUpdateNumbered(2, "bc1", testShopID, false))
+	<-enabled
+	<-hooked
+	defer doneAfter()
+	require.NotNil(t, after, "the enable was applied")
+	require.False(t, b.connectionStopped("bc1"), "the connection is enabled")
+	time.Sleep(50 * time.Millisecond) // a cancellation would reach the work by now
+	assert.NoError(t, after.Err(), "the work hooked after the enable goes on")
+}
+
+// HC2-65: an enable that comes while a disable's stop runs (here, as the
+// stop drops an album buffered through the connection) is applied only
+// once that stop is done, from its apply through its stop
+// (handleBusinessConnection holds connUpdatesMu throughout), so nothing the
+// enable lets in is stopped by the stop before it; then it is applied, and
+// work hooked after it goes on.
+func TestBusiness_AnEnableDuringTheDisablesStopIsAppliedOnceItIsDone(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := historyTestBot(t, newAnthropicStub(t))
+	_ = captureInfo(t)
+	b.handleUpdate(context.Background(), nil, connectionUpdateNumbered(1, "bc1", testShopID, true))
+	b.handleUpdate(context.Background(), nil, businessAlbumItem("bc1", 20, customer, "alb", ""))
+	enabled := make(chan struct{})
+	var appliedDuringStop atomic.Bool
+	prev := InfoLogger
+	InfoLogger = log.New(&infoHook{s: "album in chat", also: func() {
+		go func() { // the enable, on an update of its own
+			defer close(enabled)
+			b.handleUpdate(context.Background(), nil, connectionUpdateNumbered(3, "bc1", testShopID, true))
+		}()
+		time.Sleep(200 * time.Millisecond) // the stop held open
+		appliedDuringStop.Store(!b.connectionStopped("bc1"))
+	}}, "", 0)
+	t.Cleanup(func() { InfoLogger = prev })
+
+	b.handleUpdate(context.Background(), nil, connectionUpdateNumbered(2, "bc1", testShopID, false))
+	<-enabled
+	assert.False(t, appliedDuringStop.Load(), "the enable waited for the stop")
+	require.False(t, b.connectionStopped("bc1"), "then it was applied")
+	after, doneAfter := b.connectionWork(context.Background(), "bc1")
+	defer doneAfter()
+	time.Sleep(50 * time.Millisecond) // a cancellation would reach the work by now
+	assert.NoError(t, after.Err(), "the work hooked after the enable goes on")
+}
