@@ -11,7 +11,9 @@ import (
 // turn that read, or answers, a message it takes (stopForRemovalLocked),
 // at no cost to the customer, who can delete and resend at will; so does
 // the customer's own /clear there (HC2-64: a business owner's commands in a
-// Business chat are never run), which they can send and resend as freely.
+// Business chat are never run), which they can send and resend too, as
+// often as their command limit lets them (commandAllowed: no one is exempt
+// in a Business chat).
 // Such restarts are bounded: per conversation, restartsPerConv in
 // restartWindow, and per customer across their conversations,
 // restartsPerUser. Past either bound the turn is still cancelled, before

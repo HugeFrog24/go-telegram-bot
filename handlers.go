@@ -2183,7 +2183,7 @@ func (b *Bot) clearChatHistory(ctx context.Context, to replyTarget, from profile
 	}
 	if err == nil {
 		var sentIn clearSent
-		if to.shared { // a group: the forms never run in a Business chat
+		if to.shared { // a group, a supergroup or a channel: the forms never run in a Business chat
 			sentIn = clearSent{chat: chatConn{conn: to.businessConnectionID, chatID: to.chatID}, msgID: msgID}
 		}
 		cutoff, more, err = b.clearUserMessages(ctx, hardDelete, userClear{userID: targetUserID, chatID: targetChatID, sentIn: sentIn})
