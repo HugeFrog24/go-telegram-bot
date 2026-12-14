@@ -179,7 +179,8 @@ type Bot struct {
 	mediaWaiters map[convKey][]*mediaWaiter
 
 	// noticesOut holds, per Business conversation, its notices whose send is
-	// out (noticeSending, HC2-73). Guarded by turnsMu.
+	// out, or whose mark is being written once it is (noticeSending,
+	// deliverNotice; HC2-73). Guarded by turnsMu.
 	noticesOut map[convKey]map[*noticeOut]bool
 
 	// textsOnWay holds, per conversation, the text messages that joined
@@ -3944,7 +3945,7 @@ func initTelegramBot(token string, b *Bot) (TelegramClient, error) {
 // chat the row records the messages it went out as, so a deletion of them
 // takes it (R2), and a deletion of a message no row stands for takes it
 // when it is PossiblyDelivered (ruling R-f), whether handled once it is
-// marked or while its send was out (noticeSending, HC2-73).
+// marked or while its send was out (deliverNotice, HC2-73).
 func (b *Bot) sendResponse(ctx context.Context, to replyTarget, text string) error {
 	notice := b.createMessage(to.conv(), 0, "", "assistant", text, false)
 	notice.Aside = true
@@ -3952,15 +3953,51 @@ func (b *Bot) sendResponse(ctx context.Context, to replyTarget, text string) err
 		ErrorLogger.Printf("Error storing notice: %v", err)
 		return err
 	}
-	var out *noticeOut
-	if to.businessConnectionID != "" {
-		out = b.noticeSending(to.conv()) // a deletion while it is out may be of it (HC2-73)
-	}
-	got, err := b.deliverText(ctx, to, text, newFloodBudget())
-	deleted := b.noticeSent(to.conv(), out)
+	got, deleted, err := b.deliverNotice(ctx, to, notice)
 	if got.text == "" {
 		b.dropNotice(notice) // it never went out
 		return err
+	}
+	if got.maybe && deleted != 0 {
+		// A deletion handled while the notice was registered (deliverNotice:
+		// its send out, or its mark being written) named a message no row
+		// stood for: it may be the notice's, as it may be a reply's
+		// (discardIfUnplaced, ruling R-f). One handled once the row is
+		// marked and the registration over finds it itself
+		// (possiblyDeliveredRows); one handled in between does both, and
+		// this second take finds nothing left to take.
+		InfoLogger.Printf("[%s] notice row %d in chat %v may have gone out as message %d, deleted while it was sent", b.config.ID, notice.ID, to.conv(), deleted)
+		notice.Text, notice.PossiblyDelivered = got.text, true
+		b.applyDeletion(context.Background(), to.conv(), map[int]bool{}, []Message{notice}, nil)
+		return err
+	}
+	if len(got.ids) > 0 && to.businessConnectionID != "" {
+		b.recordSentIDs(to.conv(), notice.ID, got.ids)
+		notice.TelegramMessageID, notice.TelegramMessageIDs = got.ids[0], got.ids
+		b.discardIfDeleted(notice) // a deletion of it handled before (R1)
+	}
+	return err
+}
+
+// deliverNotice sends notice, stored as it is about to go out
+// (sendResponse), and writes onto its row what of it went out: the text it
+// was cut to, and PossiblyDelivered when a message of it may have gone out
+// with no id. In a Business chat the notice is registered meanwhile as one
+// whose send is out (noticeSending), from before its send until that write
+// is done, on every path, a panic included: a deletion of a message no row
+// stands for, handled until then, is noted on it, and one handled after
+// finds its row marked (possiblyDeliveredRows), so none falls between the
+// two (F-C1). deleted is the newest message such a deletion named, 0 for
+// none (noticeSent).
+func (b *Bot) deliverNotice(ctx context.Context, to replyTarget, notice Message) (got delivered, deleted int, err error) {
+	var out *noticeOut
+	if to.businessConnectionID != "" {
+		out = b.noticeSending(to.conv()) // a deletion while it is out may be of it (HC2-73)
+		defer func() { deleted = b.noticeSent(to.conv(), out) }()
+	}
+	got, err = b.deliverText(ctx, to, notice.Text, newFloodBudget())
+	if got.text == "" {
+		return got, 0, err // it never went out: its row goes (dropNotice)
 	}
 	went := map[string]any{}
 	if got.text != notice.Text {
@@ -3978,22 +4015,7 @@ func (b *Bot) sendResponse(ctx context.Context, to replyTarget, text string) err
 			ErrorLogger.Printf("[%s] recording what of notice %d went out: %v", b.config.ID, notice.ID, updErr)
 		}
 	}
-	if got.maybe && deleted != 0 {
-		// A deletion handled while the send was out named a message no row
-		// stood for: it may be the notice's, as it may be a reply's
-		// (discardIfUnplaced, ruling R-f). One handled once the row is
-		// marked finds it itself (possiblyDeliveredRows).
-		InfoLogger.Printf("[%s] notice row %d in chat %v may have gone out as message %d, deleted while it was sent", b.config.ID, notice.ID, to.conv(), deleted)
-		notice.Text, notice.PossiblyDelivered = got.text, true
-		b.applyDeletion(context.Background(), to.conv(), map[int]bool{}, []Message{notice}, nil)
-		return err
-	}
-	if len(got.ids) > 0 && to.businessConnectionID != "" {
-		b.recordSentIDs(to.conv(), notice.ID, got.ids)
-		notice.TelegramMessageID, notice.TelegramMessageIDs = got.ids[0], got.ids
-		b.discardIfDeleted(notice) // a deletion of it handled before (R1)
-	}
-	return err
+	return got, 0, err
 }
 
 // dropNotice deletes the row of a notice that never went out, for good: the

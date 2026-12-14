@@ -204,15 +204,17 @@ func (b *Bot) noteUnplacedDeletion(k convKey, newest int) {
 	}
 }
 
-// noticeOut is a Business notice whose send is out (sendResponse), and the
-// newest message no row stands for that a deletion handled meanwhile named
+// noticeOut is a Business notice whose send is out, until what of it went
+// out is written onto its row (deliverNotice), and the newest message no
+// row stands for that a deletion handled meanwhile named
 // (noteUnplacedDeletion), 0 for none: should the send fail once its request
 // was out, that message may be the notice (ruling R-f, HC2-73). Guarded by
 // turnsMu.
 type noticeOut struct{ deletedUnplaced int }
 
 // noticeSending registers a notice of Business conversation k whose send is
-// about to go out, until noticeSent.
+// about to go out, until noticeSent (deliverNotice: once its row is marked,
+// or a panic).
 func (b *Bot) noticeSending(k convKey) *noticeOut {
 	b.turnsMu.Lock()
 	defer b.turnsMu.Unlock()
@@ -228,8 +230,9 @@ func (b *Bot) noticeSending(k convKey) *noticeOut {
 }
 
 // noticeSent ends notice n's registration in conversation k, its send
-// over, and returns the newest message no row stands for that a deletion
-// handled while it was out named, 0 for none (and for a nil n).
+// over and its row marked, and returns the newest message no row stands
+// for that a deletion handled while it was registered named, 0 for none
+// (and for a nil n).
 func (b *Bot) noticeSent(k convKey, n *noticeOut) int {
 	if n == nil {
 		return 0
