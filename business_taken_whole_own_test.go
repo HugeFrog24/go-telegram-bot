@@ -274,3 +274,30 @@ func TestBusiness_AClearNotesNoneOfItsRowsAsTheBotsOwn(t *testing.T) { //NOSONAR
 	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 900))
 	assert.True(t, storedAnywhere(t, b, uncertainReply), "900 is still the bot's own: the uncertain reply stays")
 }
+
+// The same for a clear that takes the bot's rows (a pin): with the user role
+// given history:clear_hard:any, a customer's /clear_hard clears the Business
+// chat whole (clearWholeChat), the bot's 64 replies there with it. None of
+// what they went out as is noted as the bot's own, so 900 still is.
+func TestBusiness_AWholeChatClearNotesNoneOfTheBotsRowsAsItsOwn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const reply = "BOT: a reply the clear takes"
+	b, _ := setupBotForTest(t, 123)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	grantUserScope(t, b, ScopeHistoryClearHardAny)
+	to := replyTarget{chatID: customer.ID, businessConnectionID: "bc1", shared: true}
+	b.noteOwnMessages(to, 900)
+	for i := range ownMessagesPerChat {
+		m := b.createMessage(shopChat, 0, "", "assistant", reply, false)
+		m.TelegramMessageID, m.TelegramMessageIDs = 100+i, []int{100 + i}
+		require.NoError(t, b.storeMessage(&m))
+	}
+
+	b.handleUpdate(context.Background(), nil, businessCommandFrom(customer, 300, "/clear_hard"))
+	waitAllIdle(t, b)
+	require.False(t, storedAnywhere(t, b, reply), "the clear takes the bot's rows too, for good")
+
+	maybeRow(t, b, shopChat, uncertainReply, 1)
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 900))
+	assert.True(t, storedAnywhere(t, b, uncertainReply), "900 is still the bot's own: the uncertain reply stays")
+}
