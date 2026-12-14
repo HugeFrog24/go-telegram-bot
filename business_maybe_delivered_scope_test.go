@@ -216,3 +216,71 @@ func TestBusiness_APossiblyDeliveredNoticeIsTakenByAnUnplacedDeletion(t *testing
 	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 4300))
 	assert.False(t, storedAnywhere(t, b, notice), "a deletion of a message no row stands for takes it")
 }
+
+// shopNotice is a notice the bot sends the customer through bc1.
+const shopNotice = "Rate limit exceeded. Please try again later."
+
+// sendShopNotice sends shopNotice to the customer through bc1, during
+// whose send during runs, which returns what the send returns.
+func sendShopNotice(b *Bot, during func(ctx context.Context) (*models.Message, error)) error {
+	mock := b.tgBot.(*MockTelegramClient)
+	installSends(mock, nil)
+	mock.SendMessageFunc = func(ctx context.Context, _ *bot.SendMessageParams) (*models.Message, error) {
+		return during(ctx)
+	}
+	return b.sendResponse(context.Background(), replyTarget{chatID: customer.ID, businessConnectionID: "bc1", shared: true}, shopNotice)
+}
+
+// HC2-73 (the batch G digest's probe): a Business notice whose send times
+// out once its request is out, and a deletion of a message no row stands
+// for, handled while that send is out: the deletion may be of the notice
+// (noteUnplacedDeletion notes it on the notice in flight), so it takes it,
+// as it takes one marked possibly delivered before it. At fdd197a the
+// notice's row stayed, marked possibly delivered.
+func TestBusiness_ADeletionWhileANoticesSendIsOutTakesIt(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := setupBotForTest(t, 123)
+	_ = captureInfo(t)
+	err := sendShopNotice(b, func(ctx context.Context) (*models.Message, error) {
+		b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 4300)) // the customer deletes it at once
+		return nil, wroteThenFailed(ctx, context.DeadlineExceeded)
+	})
+	require.Error(t, err)
+	assert.False(t, storedAnywhere(t, b, shopNotice), "the deletion may be of it: it goes")
+}
+
+// A notice whose send returns its message's id went out as that message: a
+// deletion of another message no row stands for, handled while its send is
+// out, leaves it.
+func TestBusiness_ANoticeThatWentOutWithAnIDSurvivesADeletionDuringItsSend(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := setupBotForTest(t, 123)
+	_ = captureInfo(t)
+	err := sendShopNotice(b, func(context.Context) (*models.Message, error) {
+		b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 4300))
+		return &models.Message{ID: 4400}, nil
+	})
+	require.NoError(t, err)
+	require.True(t, storedAnywhere(t, b, shopNotice), "not the deleted message: it stays")
+	row := rowByText(t, b, shopNotice)
+	assert.False(t, row.PossiblyDelivered)
+	assert.Equal(t, 4400, row.TelegramMessageID)
+}
+
+// The possibly delivered mark reaches a notice's row a delete soft-deleted
+// while its send was out (its delete for good still to come), so a later
+// deletion of a message no row stands for still finds it, and takes it for
+// good (possiblyDeliveredRows reads soft-deleted rows too).
+func TestBusiness_ANoticeSoftDeletedDuringItsSendIsStillMarkedPossiblyDelivered(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := setupBotForTest(t, 123)
+	_ = captureInfo(t)
+	err := sendShopNotice(b, func(ctx context.Context) (*models.Message, error) {
+		require.NoError(t, b.db.Where("text = ?", shopNotice).Delete(&Message{}).Error)
+		return nil, wroteThenFailed(ctx, context.DeadlineExceeded)
+	})
+	require.Error(t, err)
+	var row Message
+	require.NoError(t, b.db.Unscoped().Where("text = ?", shopNotice).First(&row).Error)
+	assert.True(t, row.PossiblyDelivered, "marked though soft-deleted")
+
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 4300))
+	assert.False(t, storedAnywhere(t, b, shopNotice), "the later deletion takes it for good")
+}

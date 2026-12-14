@@ -189,15 +189,58 @@ func newestUnplaced(ids []int, rows []Message) int {
 	return newest
 }
 
-// noteUnplacedDeletion notes on conversation k's running turn, if any, that
-// a deletion named message newest, which no row stands for (deletedUnplaced),
-// under turnsMu.
+// noteUnplacedDeletion notes on conversation k's running turn, if any, and
+// on each of its notices whose send is out (noticeSending), that a deletion
+// named message newest, which no row stands for (deletedUnplaced), under
+// turnsMu.
 func (b *Bot) noteUnplacedDeletion(k convKey, newest int) {
 	b.turnsMu.Lock()
 	defer b.turnsMu.Unlock()
 	if running := b.turns[k]; running != nil {
 		running.deletedUnplaced = max(running.deletedUnplaced, newest)
 	}
+	for n := range b.noticesOut[k] {
+		n.deletedUnplaced = max(n.deletedUnplaced, newest)
+	}
+}
+
+// noticeOut is a Business notice whose send is out (sendResponse), and the
+// newest message no row stands for that a deletion handled meanwhile named
+// (noteUnplacedDeletion), 0 for none: should the send fail once its request
+// was out, that message may be the notice (ruling R-f, HC2-73). Guarded by
+// turnsMu.
+type noticeOut struct{ deletedUnplaced int }
+
+// noticeSending registers a notice of Business conversation k whose send is
+// about to go out, until noticeSent.
+func (b *Bot) noticeSending(k convKey) *noticeOut {
+	b.turnsMu.Lock()
+	defer b.turnsMu.Unlock()
+	if b.noticesOut == nil {
+		b.noticesOut = make(map[convKey]map[*noticeOut]bool)
+	}
+	if b.noticesOut[k] == nil {
+		b.noticesOut[k] = make(map[*noticeOut]bool)
+	}
+	n := &noticeOut{}
+	b.noticesOut[k][n] = true
+	return n
+}
+
+// noticeSent ends notice n's registration in conversation k, its send
+// over, and returns the newest message no row stands for that a deletion
+// handled while it was out named, 0 for none (and for a nil n).
+func (b *Bot) noticeSent(k convKey, n *noticeOut) int {
+	if n == nil {
+		return 0
+	}
+	b.turnsMu.Lock()
+	defer b.turnsMu.Unlock()
+	delete(b.noticesOut[k], n)
+	if len(b.noticesOut[k]) == 0 {
+		delete(b.noticesOut, k)
+	}
+	return n.deletedUnplaced
 }
 
 // possiblyDeliveredRows is conversation k's possibly delivered replies,

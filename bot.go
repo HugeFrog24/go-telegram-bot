@@ -178,6 +178,10 @@ type Bot struct {
 	// no order (beginMediaTurn). Guarded by turnsMu.
 	mediaWaiters map[convKey][]*mediaWaiter
 
+	// noticesOut holds, per Business conversation, its notices whose send is
+	// out (noticeSending, HC2-73). Guarded by turnsMu.
+	noticesOut map[convKey]map[*noticeOut]bool
+
 	// textsOnWay holds, per conversation, the text messages that joined
 	// memory but whose batch or turn is not on record yet (joinText,
 	// landText). Guarded by intakeBuffersMu.
@@ -3939,7 +3943,8 @@ func initTelegramBot(token string, b *Bot) (TelegramClient, error) {
 // sent, so a clear handled meanwhile reaches it by its row id. In a Business
 // chat the row records the messages it went out as, so a deletion of them
 // takes it (R2), and a deletion of a message no row stands for takes it
-// when it is PossiblyDelivered (ruling R-f).
+// when it is PossiblyDelivered (ruling R-f), whether handled once it is
+// marked or while its send was out (noticeSending, HC2-73).
 func (b *Bot) sendResponse(ctx context.Context, to replyTarget, text string) error {
 	notice := b.createMessage(to.conv(), 0, "", "assistant", text, false)
 	notice.Aside = true
@@ -3947,7 +3952,12 @@ func (b *Bot) sendResponse(ctx context.Context, to replyTarget, text string) err
 		ErrorLogger.Printf("Error storing notice: %v", err)
 		return err
 	}
+	var out *noticeOut
+	if to.businessConnectionID != "" {
+		out = b.noticeSending(to.conv()) // a deletion while it is out may be of it (HC2-73)
+	}
 	got, err := b.deliverText(ctx, to, text, newFloodBudget())
+	deleted := b.noticeSent(to.conv(), out)
 	if got.text == "" {
 		b.dropNotice(notice) // it never went out
 		return err
@@ -3962,9 +3972,21 @@ func (b *Bot) sendResponse(ctx context.Context, to replyTarget, text string) err
 		went["possibly_delivered"] = true
 	}
 	if len(went) > 0 {
-		if updErr := b.db.Model(&Message{}).Where("id = ?", notice.ID).Updates(went).Error; updErr != nil {
+		// Unscoped: a delete that soft-deleted the row while the send was
+		// out, its delete for good still to come, must find it marked too.
+		if updErr := b.db.Unscoped().Model(&Message{}).Where("id = ?", notice.ID).Updates(went).Error; updErr != nil {
 			ErrorLogger.Printf("[%s] recording what of notice %d went out: %v", b.config.ID, notice.ID, updErr)
 		}
+	}
+	if got.maybe && deleted != 0 {
+		// A deletion handled while the send was out named a message no row
+		// stood for: it may be the notice's, as it may be a reply's
+		// (discardIfUnplaced, ruling R-f). One handled once the row is
+		// marked finds it itself (possiblyDeliveredRows).
+		InfoLogger.Printf("[%s] notice row %d in chat %v may have gone out as message %d, deleted while it was sent", b.config.ID, notice.ID, to.conv(), deleted)
+		notice.Text, notice.PossiblyDelivered = got.text, true
+		b.applyDeletion(context.Background(), to.conv(), map[int]bool{}, []Message{notice}, nil)
+		return err
 	}
 	if len(got.ids) > 0 && to.businessConnectionID != "" {
 		b.recordSentIDs(to.conv(), notice.ID, got.ids)
