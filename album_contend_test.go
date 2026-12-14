@@ -123,7 +123,8 @@ func TestAlbum_ATrimThatGivesUpLeavesNothingOfItsDeletion(t *testing.T) { //NOSO
 	waitAllIdle(t, b)
 
 	require.EqualValues(t, trimAttempts, misses.Load(), "the first trim gave up")
-	assert.Contains(t, logged.String(), fmt.Sprintf("taking deleted messages [11 20] out of album row %d", album.ID), "logged by ids")
+	assert.Contains(t, logged.String(), fmt.Sprintf("taking deleted messages [11] out of album row %d in chat %v (2 deleted in all)", album.ID, shopChat),
+		"logged by the row's own ids, and how many the deletion named (HC2-67c)")
 	assert.False(t, storedAnywhere(t, b, "CUSTOMER-TEXT-20-DELETED"), "the text the deletion named goes")
 	assert.NotContains(t, memoryIn(b, shopChat), "CUSTOMER-TEXT-20-DELETED")
 	left := albumRow(t, b, album.ID)
@@ -152,7 +153,7 @@ func TestAlbum_AnAlbumRowThatKeepsChangingLeavesTheRestOfItsDeletion(t *testing.
 	assert.NotContains(t, memoryIn(b, shopChat), "Q20: DELETED-TEXT", "and leaves memory")
 	assert.False(t, slices.ContainsFunc(memoryIn(b, shopChat), func(s string) bool { return strings.HasPrefix(s, "ALBUM-CAPTION-SECRET") }),
 		"the album's copy loses the deleted caption")
-	assert.Contains(t, logged.String(), fmt.Sprintf("taking deleted messages [10 20] out of album row %d", album.ID))
+	assert.Contains(t, logged.String(), fmt.Sprintf("taking deleted messages [10] out of album row %d in chat %v (2 deleted in all)", album.ID, shopChat))
 	assert.Contains(t, logged.String(), fmt.Sprintf("album row %d in chat %v still holds deleted messages [10]", album.ID, shopChat),
 		"applied again, it fails again: logged by ids")
 }

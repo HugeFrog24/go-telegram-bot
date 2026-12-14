@@ -568,9 +568,12 @@ func (b *Bot) applyDeletionOnce(ctx context.Context, k convKey, gone map[int]boo
 		if _, _, all := cutRow(row, gone); !all {
 			cut, dropped, kept, err := b.trimAlbumRowAsRead(row, storedOrWritten(stored, row), gone)
 			if err != nil {
-				ErrorLogger.Printf("[%s] taking deleted messages %v out of album row %d in chat %v: %v",
-					b.config.ID, slices.Sorted(maps.Keys(gone)), row.ID, k, err)
-				b.owe(k, owedTrim, []uint{row.ID}, owedWrite{gone: goneOf(row, gone)})
+				// The row's own messages of the deletion, which may name
+				// thousands, and how many it named (HC2-67c).
+				own := goneOf(row, gone)
+				ErrorLogger.Printf("[%s] taking deleted messages %v out of album row %d in chat %v (%d deleted in all): %v",
+					b.config.ID, slices.Sorted(maps.Keys(own)), row.ID, k, len(gone), err)
+				b.owe(k, owedTrim, []uint{row.ID}, owedWrite{gone: own})
 				failed, broken.any = append(failed, row), true
 				continue
 			}
