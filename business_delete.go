@@ -521,6 +521,14 @@ func (b *Bot) applyDeletion(ctx context.Context, k convKey, gone map[int]bool, r
 // not stay because one trim gave up. A second failure is logged by ids. A
 // row kept for uploads whose cleanup records could not be stored is owed a
 // delete for good, as applyDeletion owes it (HC2-55).
+//
+// The failed deletion's own messages of the row are owed already (owedTrim,
+// applyDeletionOnce), and the tidy tick tries their trim again until it
+// goes through, so nothing is lost when this pass misses them: it reads
+// tombstones alone (buriedOf), which hold them only if the deletion laid
+// them and they are kept still (quotas, caps, expiry). What it adds is
+// applying sooner the tombstones it finds, other deletions' among them
+// (HC2-67b).
 func (b *Bot) reapplyTombstones(ctx context.Context, k convKey, row Message) {
 	now, stored, err := readStored(b.db.Unscoped().Where("id = ?", row.ID).Limit(1))
 	if err != nil {
