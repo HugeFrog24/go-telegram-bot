@@ -94,8 +94,11 @@ type Bot struct {
 	// after that clear's command in the chat it was sent in (HC2-63). Each
 	// clear is held for clearKeep after it, or for the process's life once
 	// its delete failed (sweepClears), at most maxHeldClears per user, past
-	// which two merge into one that reaches what both did (heldClears.with);
-	// guarded by chatMemoriesMu.
+	// which two merge into one that reaches at least what both did by their
+	// cutoffs (heldClears.with, heldClear.merge). In the chat its command was
+	// sent in, a clear also takes a message of theirs sent before it though
+	// stored after its cutoff (clearSent.before, blind G1 F3); guarded by
+	// chatMemoriesMu.
 	allChatsCutoffs map[int64]heldClears
 
 	// chatCutoffs holds, per chat ID and user, the admin's clears of that
@@ -1970,10 +1973,16 @@ func (c clearReach) leavesNoneOf(mem *ChatMemory, p *pendingIntake) bool {
 // it though its row came after the clear's cutoff: its sender (anyone, for a
 // whole clear) sent it before the /clear command, by Telegram's message ids,
 // which grow in a chat, and it was handled after the clear, as two updates
-// of one batch can be (R1). It returns that clear: a /clear_hard among those
-// that cover it, if any. The caller holds chatMemoriesMu.
+// of one batch can be (R1). A user's message is sent before it only if each
+// of its Telegram messages is (newestSentID, as sentAfter reads it): an
+// album with a photo sent after the clear stays, as the clear's delete left
+// it (leavingAlbums). It returns that clear: a /clear_hard among those that
+// cover it, if any. The caller holds chatMemoriesMu.
 func siblingCleared(chatMemory *ChatMemory, message Message) (clearMark, bool) {
 	sent := sentID(message)
+	if message.IsUser {
+		sent = newestSentID(message)
+	}
 	if sent == 0 {
 		return clearMark{}, false
 	}
@@ -1991,7 +2000,10 @@ func siblingCleared(chatMemory *ChatMemory, message Message) (clearMark, bool) {
 // (siblingCleared) goes as that clear deleted the rest, whether it would
 // join or stay aside (a command, a message the rate limit refused, media the
 // bot does not read; S12). It reports whether the row went, and returns what
-// is left of it otherwise. Only a loaded memory holds a clear's mark.
+// is left of it otherwise. Only a loaded memory holds a clear's mark (and the
+// clears kept while it is unloaded); an admin's /clear <user_id> [chat_id]
+// held bot-wide covers one in its chat not in memory when it ran too
+// (heldSiblingLocked).
 func (b *Bot) discardIfGone(row Message) (Message, bool) {
 	row, deleted := b.discardIfDeleted(row)
 	if deleted {
@@ -2016,11 +2028,33 @@ func (b *Bot) discardIfCleared(row Message) bool {
 
 // clearedSibling is siblingCleared in row's conversation, by its memory if
 // it is loaded, or by its clears kept while it is unloaded (keptClears, L1),
-// taking chatMemoriesMu.
+// and by the admin's clears of its sender held bot-wide (heldSiblingLocked):
+// a /clear_hard among those that cover it, if any. It takes
+// chatMemoriesMu.
 func (b *Bot) clearedSibling(row Message) (clearMark, bool) {
 	b.chatMemoriesMu.RLock()
 	defer b.chatMemoriesMu.RUnlock()
-	return siblingCleared(b.clearStateLocked(row.conv()), row)
+	mark, cleared := siblingCleared(b.clearStateLocked(row.conv()), row)
+	if held, ok := b.heldSiblingLocked(row); ok && (!cleared || held.hard && !mark.hard) {
+		return held, true
+	}
+	return mark, cleared
+}
+
+// heldSiblingLocked is siblingCleared for the admin's clears of row's sender
+// held bot-wide (allChatsCutoffs, chatCutoffs): one whose command was sent
+// in row's chat after row (clearSent.before) covers it, whatever its row,
+// though its conversation, not in memory when that clear ran, holds no
+// mark of it (beginUserClear; blind G1 F3). It returns that clear, a
+// /clear_hard among them if any. The caller holds chatMemoriesMu.
+func (b *Bot) heldSiblingLocked(row Message) (clearMark, bool) {
+	var mark clearMark
+	for _, h := range slices.Concat(b.allChatsCutoffs[row.UserID], b.chatCutoffs[chatUser{chatID: row.ChatID, userID: row.UserID}]) {
+		if h.sent.before(row) && (mark.msgID == 0 || h.hard && !mark.hard) {
+			mark = clearMark{msgID: h.sent.msgID, hard: h.hard}
+		}
+	}
+	return mark, mark.msgID != 0
 }
 
 // deleteSibling deletes the row of a message a /clear covered though it was
@@ -2133,8 +2167,9 @@ func (b *Bot) keepJoined(chatMemory *ChatMemory, held Message, result *gorm.DB) 
 // an admin's clear of its whole chat (chatClears), up to that clear's
 // cutoff; a clear sent in this conversation, or an admin's clear of its
 // sender sent in any conversation of its chat, never deletes a message sent
-// after it (clearReach, heldClear.reaches). The caller holds
-// chatMemoriesMu.
+// after it (clearReach, heldClear.reaches), and the latter takes one sent
+// before it though stored after its cutoff (clearSent.before). The caller
+// holds chatMemoriesMu.
 func (b *Bot) deletedByClear(chatMemory *ChatMemory, message Message) bool {
 	return message.ID != 0 && (message.ID <= chatMemory.clearedThrough || chatMemory.sentClear.reaches(message) ||
 		chatMemory.userCutoffs[message.UserID].reaches(message) || b.deletedEverywhere(message) ||
@@ -2171,8 +2206,9 @@ type chatConn struct {
 // (/clear <user_id> [chat_id]): the chat it was sent in (every conversation
 // of it: a chat's topics share one run of Telegram message ids) and its
 // message there; none (msgID 0) for a clear with no command. In that chat
-// the clear never deletes a message sent after it, as any clear sent there
-// (V1, HC2-63); elsewhere it goes by its cutoff alone.
+// the clear never deletes a message sent after it, and takes one sent
+// before it though handled after it, as any clear sent there (V1, HC2-63,
+// blind G1 F3); elsewhere it goes by its cutoff alone.
 type clearSent struct {
 	chat  chatConn
 	msgID int
@@ -2187,6 +2223,15 @@ func (s clearSent) in(k convKey) bool {
 // after it (sentAfter).
 func (s clearSent) after(m Message) bool {
 	return s.in(m.conv()) && sentAfter(m, s.msgID)
+}
+
+// before reports whether m is a message of the chat s was sent in, sent
+// before it (not sentAfter: a user's message by each of its Telegram
+// messages, as siblingCleared reads it): one a clear sent there takes
+// though it is handled after it, whatever its row. A row that knows no
+// message of its own never is.
+func (s clearSent) before(m Message) bool {
+	return s.msgID != 0 && s.in(m.conv()) && sentID(m) != 0 && !sentAfter(m, s.msgID)
 }
 
 // unseenThread is a thread ID no topic has: a clear whose match takes a
@@ -2204,8 +2249,9 @@ func everyTopic(match func(convKey) bool, k convKey) bool {
 // deletedEverywhere reports whether an admin's clear of its sender's
 // messages, in every chat or in every conversation with its chat ID, deleted
 // message: any of those held, each up to its cutoff, but for a message sent
-// after its command in the chat it was sent in (heldClears.reaches,
-// HC2-63). The caller holds chatMemoriesMu.
+// after its command in the chat it was sent in, where it also deleted one
+// sent before it though stored after its cutoff (heldClears.reaches, HC2-63,
+// blind G1 F3). The caller holds chatMemoriesMu.
 func (b *Bot) deletedEverywhere(message Message) bool {
 	return b.allChatsCutoffs[message.UserID].reaches(message) ||
 		b.chatCutoffs[chatUser{chatID: message.ChatID, userID: message.UserID}].reaches(message)
@@ -3130,8 +3176,13 @@ func (c userClear) rows(b *Bot) (string, []any) {
 // user and chat ID (chatCutoffs) or the same user in every chat
 // (allChatsCutoffs), as it also covers conversations not loaded yet, with
 // its command (c.sentIn): in the chat it was sent in, it leaves what the
-// user sent after it (HC2-63). A failed delete leaves nothing to undo: the
-// rows it missed stay out of memory.
+// user sent after it (HC2-63), and, as an own clear does there, takes what
+// they sent before it though it is handled after it: by its mark in each
+// conversation of that chat in memory (userClearedBefore, siblingCleared),
+// and by its held clear in one not in memory, as it is stored
+// (heldSiblingLocked) or at its join or load (clearSent.before; blind G1
+// F3). A failed delete leaves nothing to undo: the rows it missed stay out
+// of memory.
 func (b *Bot) beginUserClear(c userClear) (uint, error) {
 	if c.conv != nil {
 		b.getOrCreateChatMemory(*c.conv)
@@ -3167,9 +3218,14 @@ func (b *Bot) beginUserClear(c userClear) (uint, error) {
 		if !c.covers(k) {
 			continue
 		}
-		reach := clearReach{through: cutoff}
+		reach, mark := clearReach{through: cutoff}, c.mark // an own clear's command, sent in conv
 		if c.sentIn.in(k) {
-			reach.msgID = c.sentIn.msgID // an admin's form: nothing of theirs sent after it in this chat goes (V1, HC2-63)
+			// An admin's form, in the chat it was sent in, as an own clear
+			// there: nothing of theirs sent after it goes (V1, HC2-63), and
+			// what they sent before it that is handled after it goes as it
+			// deleted the rest (its mark: siblingCleared, blind G1 F3).
+			reach.msgID, mark = c.sentIn.msgID, clearMark{msgID: c.sentIn.msgID, hard: c.hard}
+			chatMemory.clearedAt = now
 		}
 		if c.conv != nil {
 			reach.msgID = c.mark.msgID // nothing of theirs sent after it goes (V1)
@@ -3177,12 +3233,12 @@ func (b *Bot) beginUserClear(c userClear) (uint, error) {
 				chatMemory.userCutoffs = make(map[int64]clearReach)
 			}
 			chatMemory.userCutoffs[c.userID], chatMemory.clearedAt = reach, now
-			if c.mark.msgID != 0 {
-				if chatMemory.userClearedBefore == nil {
-					chatMemory.userClearedBefore = make(map[int64]clearMarks)
-				}
-				chatMemory.userClearedBefore[c.userID] = chatMemory.userClearedBefore[c.userID].with(c.mark)
+		}
+		if mark.msgID != 0 {
+			if chatMemory.userClearedBefore == nil {
+				chatMemory.userClearedBefore = make(map[int64]clearMarks)
 			}
+			chatMemory.userClearedBefore[c.userID] = chatMemory.userClearedBefore[c.userID].with(mark)
 		}
 		budgeted := c.conv != nil && c.conv.businessConnectionID != "" // an own clear in a Business chat (L5)
 		b.stopForRemovalLocked(k, chatMemory, userClearRemoval(chatMemory, c.userID, reach, budgeted))

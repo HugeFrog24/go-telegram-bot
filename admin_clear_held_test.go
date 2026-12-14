@@ -180,19 +180,28 @@ func inGroup(id uint, sent int) Message {
 	return Message{ID: id, ChatID: groupChatID, UserID: 7001, IsUser: true, TelegramMessageID: sent}
 }
 
+// inOtherGroup is the member's message stored as row id in another group,
+// where every clear here was sent elsewhere.
+func inOtherGroup(id uint) Message {
+	return Message{ID: id, ChatID: otherGroupID, UserID: 7001, IsUser: true, TelegramMessageID: 3}
+}
+
 // Each held clear reaches by its own cutoff and command, and a /clear_hard
 // by its own: a soft clear handled after a /clear_hard leaves the
-// /clear_hard's reach as it was, and the other way round.
+// /clear_hard's reach as it was, and the other way round. In the chat its
+// command was sent in, a clear also takes what was sent before it, stored
+// after its cutoff (blind G1 F3).
 func TestHeldClears_EachClearReachesByItsOwnCutoffAndCommand(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	hard := heldClear{cutoff: 50, low: 50, sent: groupSent(100), hard: true}
 	soft := heldClear{cutoff: 60, low: 60, sent: groupSent(90)}
 	for _, held := range []heldClears{{hard, soft}, {soft, hard}} {
 		assert.True(t, held.reaches(inGroup(45, 97)), "sent before the /clear_hard's command, at or below its cutoff")
 		assert.True(t, held.reachesHard(inGroup(45, 97)), "the /clear_hard deleted it")
-		assert.True(t, held.reaches(inGroup(55, 80)), "the soft clear's cutoff, sent before its command")
-		assert.False(t, held.reachesHard(inGroup(55, 80)), "above the /clear_hard's cutoff: softly")
+		assert.True(t, held.reachesHard(inGroup(55, 97)), "sent before the /clear_hard's command, stored after its cutoff")
+		assert.True(t, held.reaches(inOtherGroup(55)), "in another chat: the soft clear's cutoff")
+		assert.False(t, held.reachesHard(inOtherGroup(55)), "above the /clear_hard's cutoff: softly")
+		assert.False(t, held.reaches(inOtherGroup(65)), "above both cutoffs")
 		assert.True(t, held.reaches(inGroup(45, 95)), "sent after the soft clear's command, before the /clear_hard's")
-		assert.False(t, held.reaches(inGroup(55, 95)), "sent after the soft clear's command, above the /clear_hard's cutoff")
 		assert.False(t, held.reaches(inGroup(45, 101)), "sent after both commands")
 	}
 	later := heldClear{cutoff: 60, low: 60, sent: groupSent(90), hard: true}
@@ -238,12 +247,11 @@ func TestHeldClears_PastTheBoundTwoMergeAndReachWhatEitherReached(t *testing.T) 
 	require.Len(t, held, maxHeldClears)
 	assert.Equal(t, heldClear{cutoff: 60, low: 40, sent: groupSent(100)}, held[0], "A and B, sent in one chat: the higher cutoff, the later command")
 	assert.Equal(t, before[1:3], held[1:3], "the others as they were")
-	for _, m := range []Message{inGroup(35, 97), inGroup(55, 85), inGroup(35, 99)} {
-		assert.True(t, before[0].reaches(m) || before[3].reaches(m), "A or B reached it: %+v", m)
-		assert.True(t, held[0].reaches(m), "so does the merged clear: %+v", m)
+	for _, m := range []Message{inGroup(35, 97), inGroup(55, 85), inGroup(35, 99), inGroup(55, 95), inGroup(75, 95), inOtherGroup(50),
+		inGroup(55, 101), inOtherGroup(65), {ID: 50, ChatID: groupChatID, UserID: 7001, IsUser: true}} {
+		assert.Equal(t, before[0].reaches(m) || before[3].reaches(m), held[0].reaches(m), "the merged clear reaches what A or B did: %+v", m)
 	}
-	assert.False(t, before[0].reaches(inGroup(55, 95)) || before[3].reaches(inGroup(55, 95)))
-	assert.True(t, held[0].reaches(inGroup(55, 95)), "what the merge can refuse that neither did: sent after B's command")
+	assert.True(t, held[0].reaches(inGroup(75, 95)), "sent before A's command, stored after both cutoffs")
 	assert.False(t, held[0].reaches(inGroup(55, 101)), "sent after both")
 
 	held.fail(40, false)

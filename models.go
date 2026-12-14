@@ -315,11 +315,13 @@ type ChatMemory struct {
 
 	// clearedBefore are the /clear commands of the whole conversation, by
 	// their Telegram messages: the one that created this memory, and those
-	// that created the memories it replaced; userClearedBefore are each
-	// sender's own /clear commands here. A message of the clear's sender
-	// (anyone's, for a whole clear) sent before the command but handled after
-	// it, which no row cutoff covers, was cleared all the same
-	// (siblingCleared, R1). Guarded by chatMemoriesMu.
+	// that created the memories it replaced; userClearedBefore are, per
+	// sender, the /clear commands sent here of their messages alone: their
+	// own, and an admin's /clear <user_id> [chat_id] (beginUserClear, blind
+	// G1 F3). A message of a sender such a clear covers (anyone's, for a
+	// whole clear) sent before the command but handled after it, which no
+	// row cutoff covers, was cleared all the same (siblingCleared, R1).
+	// Guarded by chatMemoriesMu.
 	clearedBefore     clearMarks
 	userClearedBefore map[int64]clearMarks
 

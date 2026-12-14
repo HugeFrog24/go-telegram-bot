@@ -352,18 +352,24 @@ type heldClear struct {
 }
 
 // reaches reports whether clear h deleted m: m is at or below its cutoff,
-// and not sent after its command in the chat it was sent in.
+// and not sent after its command in the chat it was sent in; or takes it:
+// a message of that chat sent before its command, though stored after the
+// cutoff (handled after it: clearSent.before, blind G1 F3).
 func (h heldClear) reaches(m Message) bool {
-	return m.ID != 0 && m.ID <= h.cutoff && !h.sent.after(m)
+	return m.ID != 0 && (m.ID <= h.cutoff && !h.sent.after(m) || h.sent.before(m))
 }
 
 // merge is one clear of h's kind (hard, or not) that reaches everything h
-// and o reach: the higher cutoff, the earlier low, the later time, failed
-// if either failed. Sent in one chat, it keeps the later command; sent in
-// two (or one of them in none), none: it then goes by its cutoff alone. It
-// can refuse what neither did: a message sent after one of their commands,
-// at or below the higher cutoff (sent between the two, or after the only
-// one there is in its chat).
+// and o reached by their cutoffs: the higher cutoff, the earlier low, the
+// later time, failed if either failed. Sent in one chat, it keeps the later
+// command: it then reaches just what they did, as what either took sent
+// before its command there the later one's takes too. Sent in two chats (or
+// one of them in none), it keeps none and goes by its cutoff alone: it can
+// refuse what neither did, a message sent after one of their commands in
+// its chat, at or below the higher cutoff; and it no longer takes, at its
+// join or load, a message sent before one of their commands but stored
+// after the higher cutoff (one of a conversation of that chat in memory
+// when the command ran is still taken by its mark there).
 func (h heldClear) merge(o heldClear) heldClear {
 	merged := heldClear{cutoff: max(h.cutoff, o.cutoff), low: min(h.low, o.low), hard: h.hard, at: max(h.at, o.at), failed: h.failed || o.failed}
 	if h.sent.chat == o.sent.chat {
@@ -399,8 +405,8 @@ func (hs heldClears) live(now time.Duration) heldClears {
 // with is hs once clear h, taken at now, is added: live, then h last. One
 // past maxHeldClears, two of the same kind are merged (heldClear.merge): the
 // oldest two sent in one chat, or in none, which the merged clear reaches
-// exactly as they did but for what merge says it can refuse; else the
-// oldest two, whose commands it then drops. It reports whether it merged.
+// just as they did; else the oldest two, whose commands it then drops. It
+// reports whether it merged.
 func (hs heldClears) with(h heldClear, now time.Duration) (heldClears, bool) {
 	hs = append(hs.live(now), h)
 	if len(hs) <= maxHeldClears {

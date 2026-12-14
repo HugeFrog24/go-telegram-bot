@@ -264,6 +264,27 @@ func groupAlbumItem(msgID int, from *models.User, group, caption string) *models
 // handled, during the album's download, is left, as a clear of the member's
 // own would leave it (leavingAlbums): its row stays, and it is answered.
 func TestClear_AnAdminsUserClearLeavesAnAlbumSentAfterItInFlight(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, form := range []string{"/clear 7001", "/clear_hard 7001 -100500"} {
+		t.Run(form, func(t *testing.T) { clearAcrossAnAlbumInFlight(t, form, true) })
+	}
+}
+
+// The same with the member's own /clear (blind G1 F3: the form now marks
+// the chat it is sent in as their own clear does there): the album, whose
+// second photo was sent after the clear, is no sibling the clear handled
+// after it took (siblingCleared, by each of its messages), so it is left at
+// its join too. Before, the own clear took it there, unanswered.
+func TestClear_AMembersOwnClearLeavesAnAlbumSentAfterItInFlight(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, form := range []string{"/clear", "/clear_hard"} {
+		t.Run(form, func(t *testing.T) { clearAcrossAnAlbumInFlight(t, form, false) })
+	}
+}
+
+// clearAcrossAnAlbumInFlight runs command, from the admin or the member, as
+// 10 across the member's album in flight (9 and 11), and checks the album is
+// left and answered.
+func clearAcrossAnAlbumInFlight(t *testing.T, command string, byAdmin bool) {
+	t.Helper()
 	b, stub, admin, member := adminClearBot(t, 1)
 	_ = captureInfo(t)
 	held := heldFetch{entered: make(chan struct{}), release: make(chan struct{})}
@@ -280,6 +301,10 @@ func TestClear_AnAdminsUserClearLeavesAnAlbumSentAfterItInFlight(t *testing.T) {
 		}
 	}))
 	t.Cleanup(func() { _ = b.db.Callback().Update().Remove("test:slow_item_record") })
+	from := member
+	if byAdmin {
+		from = admin
+	}
 
 	b.handleUpdate(context.Background(), nil, groupAlbumItem(9, member, "alb", "ALBUM-CAPTION: the first photo"))
 	arrived := make(chan struct{})
@@ -289,7 +314,7 @@ func TestClear_AnAdminsUserClearLeavesAnAlbumSentAfterItInFlight(t *testing.T) {
 	}()
 	await(t, recording, "its second item's record") // its message is not on the row yet
 	await(t, held.entered, "the album's download")  // the album was flushed: it downloads
-	b.handleUpdate(context.Background(), nil, commandUpdate(groupChatID, 10, admin, "/clear 7001"))
+	b.handleUpdate(context.Background(), nil, commandUpdate(groupChatID, 10, from, command))
 	close(record)
 	close(held.release)
 	await(t, arrived, "its second item's update")
