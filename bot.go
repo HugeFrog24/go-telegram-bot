@@ -329,8 +329,8 @@ type Bot struct {
 	tombstonesMu sync.Mutex
 
 	// ownMessages holds the ids of the bot's own messages in each Business
-	// chat that no row stands for, as its status line's, and of those it
-	// deleted itself (noteOwnMessages), under a lock of its own, taken
+	// chat that no row stands for, as its status line's or a reply's that was
+	// not stored, and of those it deleted itself (noteOwnMessages), under a lock of its own, taken
 	// under no other: a deletion of one of them takes no possibly delivered
 	// reply.
 	ownMessages ownMessages
@@ -4444,6 +4444,13 @@ func (b *Bot) recordTurnReply(turn *chatTurn, k convKey, response string) (Messa
 	// model alone (buildContextMessages, appendReply).
 	assistantMessage.LookupNote = note
 	answered, err := b.fileReply(chatMemory, &assistantMessage, frontier, covered, memoryGen, turn)
+	if (err != nil || assistantMessage.ID == 0) && k.businessConnectionID != "" {
+		// Not stored (a clear or a deletion stopped it, a clear wants it
+		// nowhere, or its write failed), what it went out as is still the
+		// bot's own: a deletion of it takes no possibly delivered reply
+		// (ownMessages, HC2-72 F2).
+		b.noteOwnMessages(replyTarget{chatID: k.chatID, businessConnectionID: k.businessConnectionID}, sent.ids...)
+	}
 	if err != nil {
 		return Message{}, err
 	}

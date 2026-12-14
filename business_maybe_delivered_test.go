@@ -278,3 +278,32 @@ func TestBusiness_RefusedMessagesAreKeptBounded(t *testing.T) { //NOSONAR go:S10
 	b.noteRefused(replyTarget{chatID: customer.ID}, 5) // outside a Business chat: nothing
 	assert.Equal(t, []int{5}, b.notOwn(convKey{chatID: customer.ID}, []int{5}))
 }
+
+// HC2-72 F2: a Business turn whose part went out as 2001 is stopped by the
+// customer's own /clear, which takes the question it answers, before the
+// turn files its reply: nothing of the reply is stored, but 2001 is noted
+// as the bot's own message (noteOwnMessages). A later deletion of 2001 is
+// then the bot's own, and takes no possibly delivered reply. At fdd197a it
+// named a message no row stood for, and took one answering an older
+// message.
+func TestBusiness_ADeletionOfAReplyAClearStoppedTakesNoUncertainReply(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const stopped, uncertain = "REPLY: order 78 ships Tuesday", "Order 77 ships Monday."
+	b, _ := setupBotForTest(t, 123)
+	_ = captureInfo(t)
+	joinedQuestion(t, b, shopChat, customer, 5, "When does order 78 ship?")
+	req := turnRequest{ctx: context.Background(), chatID: customer.ID, businessConnectionID: "bc1", userID: customer.ID}
+	turn, _, ok := b.beginTextTurn(req, b.newestAnswerableSeqInChat(shopChat))
+	require.True(t, ok)
+	b.snapshotForTurn(turn, b.getOrCreateChatMemory(shopChat))
+	require.NoError(t, b.claimReply(turn, replyPart))
+	b.noteSent(turn, delivered{text: stopped, ids: []int{2001}})
+	b.handleUpdate(context.Background(), nil, businessCommand(customer.ID, 10, customer, "/clear"))
+	b.recordDelivered(turn, shopChat)
+	b.finishTurn(turn)
+	require.False(t, storedAnywhere(t, b, stopped), "the clear stopped it: nothing of it is stored")
+	maybeRow(t, b, shopChat, uncertain, 1)
+
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 2001))
+	assert.True(t, storedAnywhere(t, b, uncertain), "2001 is the bot's own: the uncertain reply stays")
+	assert.Contains(t, memoryIn(b, shopChat), uncertain)
+}
