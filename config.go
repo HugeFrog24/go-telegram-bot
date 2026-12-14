@@ -217,6 +217,12 @@ type BusinessConfig struct {
 	// owner's hand reply answers the customer's messages before it, and the
 	// bot stands down on them (user decision D1, recordOwnerMessage).
 	AnswerAfterOwnerReply bool `json:"answer_after_owner_reply,omitempty"`
+	// VoiceNotes has the bot answer a customer's voice notes in a Business
+	// chat, every sender there being a customer (T8), as it answers an
+	// admin's in their own chat with it, up to a cap (businessVoiceMaxLength,
+	// businessVoiceMaxBytes). Off by default: a customer's note is refused.
+	// It needs elevenlabs_api_key (HC2-66).
+	VoiceNotes bool `json:"voice_notes,omitempty"`
 }
 
 // validate checks that every allowed connection user is a Telegram user ID,
@@ -571,6 +577,9 @@ func validateConfig(config *BotConfig, ids, tokens map[string]bool) error {
 	if config.Business != nil {
 		if err := config.Business.validate(); err != nil {
 			return err
+		}
+		if config.Business.VoiceNotes && config.ElevenLabsAPIKey == "" {
+			return fmt.Errorf("'business.voice_notes' needs 'elevenlabs_api_key'")
 		}
 	}
 

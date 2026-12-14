@@ -89,13 +89,13 @@ func voiceGone(t *testing.T, b *Bot, how string, k convKey, noteID int) {
 
 // voiceCase is where a voice note of C4's tests comes from: the owner's
 // private chat with the bot, or (for a deletion) the Business chat, its
-// customer granted voice there (the opt-in a later task adds).
+// customer's voice notes answered there (business.voice_notes, HC2-66).
 func voiceCase(t *testing.T, b *Bot, how string) (*models.Message, replyTarget) {
 	t.Helper()
 	if !strings.HasPrefix(how, "a deletion") {
 		return voiceMessage(123, 40), replyTarget{chatID: 123}
 	}
-	grantUserScope(t, b, ScopeTTSUse)
+	b.config.Business.VoiceNotes = true
 	return &models.Message{ID: 40, Chat: models.Chat{ID: customer.ID, Type: models.ChatTypePrivate}, From: customer,
 		BusinessConnectionID: "bc1", Voice: &models.Voice{FileID: "voice-file"}}, shopTarget
 }

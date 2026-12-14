@@ -159,7 +159,7 @@ func TestStandDown_AnOwnerReplyWhileAVoiceNoteIsTranscribed(t *testing.T) { //NO
 	stub := newAnthropicStub(t, candleFarmStream())
 	b, tg := historyTestBot(t, stub)
 	mock := b.tgBot.(*MockTelegramClient)
-	grantUserScope(t, b, ScopeTTSUse) // customers may use voice here (T8: in a Business chat everyone is an ordinary user)
+	b.config.Business.VoiceNotes = true // customers' voice notes are answered here (business.voice_notes, HC2-66)
 	release := make(chan struct{})
 	(&voiceStubs{text: transcript, release: release}).install(t, b, mock)
 	entered := make(chan struct{})

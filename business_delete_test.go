@@ -387,7 +387,7 @@ func TestDeleted_AVoiceReplyLeavesWithItsAudio(t *testing.T) { //NOSONAR go:S100
 	stub := newAnthropicStub(t, evStream(evTextBlock(0, "Table booked."), evMessageEnd("end_turn")))
 	b, _ := historyTestBot(t, stub)
 	mock := b.tgBot.(*MockTelegramClient)
-	grantUserScope(t, b, ScopeTTSUse) // customers may use voice here: in a Business chat everyone is an ordinary user (T8)
+	b.config.Business.VoiceNotes = true // customers' voice notes are answered here (business.voice_notes, HC2-66)
 	(&voiceStubs{text: transcript}).install(t, b, mock)
 	tts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)

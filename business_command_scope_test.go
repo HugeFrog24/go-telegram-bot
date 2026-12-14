@@ -129,9 +129,10 @@ func TestBusiness_NoRawAPIErrorInABusinessChat(t *testing.T) { //NOSONAR go:S100
 
 // Scoped r4 N3 and blind r4 #3 inverted (TestProbeB4_OwnerVoiceInBusiness
 // UsesElevatedTTSScope): voice notes need tts:use, which only admins and the
-// owner have. In a Business chat no sender has it: the bot's owner, writing
-// as a customer, is refused as any customer is, and neither note is
-// transcribed or answered.
+// owner have, but in a Business chat business.voice_notes alone decides
+// (HC2-66), off here: the bot's owner, writing as a customer, is refused as
+// any customer is, in a customer's words, and neither note is transcribed
+// or answered.
 func TestBusiness_AVoiceNoteIsCheckedWithTheOrdinaryUsersScope(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	stub := newAnthropicStub(t, candleFarmStream(), candleFarmStream())
 	b, tg := historyTestBot(t, stub)
@@ -149,7 +150,7 @@ func TestBusiness_AVoiceNoteIsCheckedWithTheOrdinaryUsersScope(t *testing.T) { /
 	waitAllIdle(t, b)
 
 	assert.Empty(t, stub.requestBetas(), "neither note is transcribed and answered")
-	refused := "You don't have permission to use voice features."
+	refused := "I can't listen to voice messages here. Please type your message."
 	assert.Equal(t, []string{refused, refused}, sentTexts(tg.sent), "the owner is refused as a customer is")
 }
 

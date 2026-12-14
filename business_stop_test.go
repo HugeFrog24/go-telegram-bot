@@ -327,7 +327,7 @@ func TestBusiness_ADisableDropsAVoiceNoteBeingTranscribed(t *testing.T) { //NOSO
 	stub := newAnthropicStub(t, candleFarmStream())
 	b, tg := historyTestBot(t, stub)
 	mock := b.tgBot.(*MockTelegramClient)
-	grantUserScope(t, b, ScopeTTSUse) // customers may use voice here (T8: in a Business chat everyone is an ordinary user)
+	b.config.Business.VoiceNotes = true // customers' voice notes are answered here (business.voice_notes, HC2-66)
 	release := make(chan struct{})
 	(&voiceStubs{text: transcript, release: release}).install(t, b, mock)
 	var asked atomic.Bool
@@ -399,7 +399,7 @@ func TestBusiness_NoAudioThroughAStoppedConnection(t *testing.T) { //NOSONAR go:
 	stub := newAnthropicStub(t, evStream(evTextBlock(0, "Table booked."), evMessageEnd("end_turn")))
 	b, tg := historyTestBot(t, stub)
 	mock := b.tgBot.(*MockTelegramClient)
-	grantUserScope(t, b, ScopeTTSUse) // customers may use voice here (T8: in a Business chat everyone is an ordinary user)
+	b.config.Business.VoiceNotes = true // customers' voice notes are answered here (business.voice_notes, HC2-66)
 	(&voiceStubs{text: transcript}).install(t, b, mock)
 	var once atomic.Bool
 	tts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -485,39 +485,28 @@ func TestBusiness_ADisableKeepsARunningPhotoTurnsUploads(t *testing.T) { //NOSON
 }
 
 // S13: a disable that lands after the voice note's own check, before its
-// transcription is hooked to the connection's stop, stops it all the same.
+// transcription is hooked to the connection's stop, stops it all the same:
+// the note's check before its download refuses it (mediaItemLive), and work
+// hooked to a connection already stopped is cancelled at once
+// (connectionWork), so no audio goes to ElevenLabs. Since HC2-66 nothing in
+// that window reads the database in a Business chat (business.voice_notes,
+// not the sender's scopes, opens it there), so no hook can land the disable
+// in it, as the scopes' read did: the two guards are checked directly.
 func TestBusiness_ADisableJustBeforeATranscriptionStopsIt(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	stub := newAnthropicStub(t, candleFarmStream())
-	b, _ := historyTestBot(t, stub)
-	mock := b.tgBot.(*MockTelegramClient)
-	grantUserScope(t, b, ScopeTTSUse) // customers may use voice here (T8: in a Business chat everyone is an ordinary user)
-	(&voiceStubs{text: transcript}).install(t, b, mock)
-	var heard atomic.Int32
-	stt := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		heard.Add(1)
-		_, _ = io.Copy(io.Discard, r.Body)
-		_, _ = io.WriteString(w, `{"text":`+jsonString(transcript)+`}`)
-	}))
-	t.Cleanup(stt.Close)
-	b.sttURL = stt.URL
-	var once atomic.Bool
-	// The voice permission check reads the user's scopes, after the note's
-	// own check of its connection: the disable lands there.
-	require.NoError(t, b.db.Callback().Query().Before("gorm:query").Register("test:disable_at_scopes", func(db *gorm.DB) {
-		if db.Statement.Table == "scopes" && once.CompareAndSwap(false, true) {
-			b.handleBusinessConnection(&models.BusinessConnection{ID: "bc1", User: models.User{ID: testShopID}, IsEnabled: false,
-				Rights: fullBusinessRights()}, 0)
-		}
-	}))
+	b, _ := historyTestBot(t, newAnthropicStub(t))
+	_ = captureInfo(t)
+	b.config.Business.VoiceNotes = true // customers' voice notes are answered here (business.voice_notes, HC2-66)
+	before, doneBefore := b.connectionWork(context.Background(), "bc1")
+	defer doneBefore()
+	require.NoError(t, before.Err(), "served: work through it goes on")
 
-	b.handleUpdate(context.Background(), nil, &models.Update{BusinessMessage: &models.Message{ID: 5,
-		Chat: models.Chat{ID: customer.ID, Type: models.ChatTypePrivate}, From: customer, BusinessConnectionID: "bc1",
-		Voice: &models.Voice{FileID: "voice-file"}}})
-	waitAllIdle(t, b)
+	b.handleUpdate(context.Background(), nil, connectionUpdate("bc1", testShopID, false))
 
-	require.True(t, once.Load(), "the disable landed at the permission check")
-	assert.Zero(t, heard.Load(), "no audio went to ElevenLabs")
-	assert.Empty(t, stub.requestBetas())
+	note := Message{ID: 1, ChatID: customer.ID, BusinessConnectionID: "bc1", IsUser: true}
+	assert.ErrorIs(t, b.mediaItemLive(note, 5, beforeFetch), errPhotoCleared, "the note's check before its download refuses it")
+	work, done := b.connectionWork(context.Background(), "bc1")
+	defer done()
+	assert.Error(t, work.Err(), "its transcription, hooked once the connection is stopped, is cancelled at once")
 }
 
 // S14 (scoped r2 mutation S8): a batch a media turn took over but did not
@@ -583,7 +572,7 @@ func TestBusiness_ADisableCancelsAVoiceNotesTranscription(t *testing.T) { //NOSO
 	stub := newAnthropicStub(t, candleFarmStream())
 	b, _ := historyTestBot(t, stub)
 	mock := b.tgBot.(*MockTelegramClient)
-	grantUserScope(t, b, ScopeTTSUse) // customers may use voice here (T8: in a Business chat everyone is an ordinary user)
+	b.config.Business.VoiceNotes = true // customers' voice notes are answered here (business.voice_notes, HC2-66)
 	release := make(chan struct{})
 	(&voiceStubs{text: transcript, release: release}).install(t, b, mock)
 	var heard atomic.Int32

@@ -31,8 +31,18 @@ func (b *Bot) handleVoiceMessage(ctx context.Context, message *models.Message, u
 		return
 	}
 
-	if !b.hasScopeIn(to, userID, ScopeTTSUse) { // in a Business chat, an ordinary user's (T8)
-		b.refuseVoice(ctx, to, "You don't have permission to use voice features.")
+	// In a Business chat, business.voice_notes; elsewhere, the tts:use scope
+	// (voiceAllowed, HC2-66).
+	if !b.voiceAllowed(to, userID) {
+		b.refuseVoice(ctx, to, voiceRefusal(to))
+		return
+	}
+	// A Business chat's cap, as the note's sender states its length and
+	// size: over it, it is not even downloaded (voiceOverCap).
+	if voiceOverCap(to, message.Voice) {
+		InfoLogger.Printf("[%s] voice note %d in chat %v not transcribed: over the cap as its sender states it (%d s, %d bytes)",
+			b.config.ID, userMsg.ID, to.conv(), message.Voice.Duration, message.Voice.FileSize)
+		b.refuseVoice(ctx, to, voiceTooLong)
 		return
 	}
 
@@ -56,7 +66,7 @@ func (b *Bot) handleVoiceMessage(ctx context.Context, message *models.Message, u
 	// never goes to ElevenLabs after it (S13).
 	transcribeCtx, transcribed := b.connectionWork(ctx, to.businessConnectionID)
 	transcript, err := b.withTyping(transcribeCtx, to, func() (string, error) {
-		return b.transcribeVoice(transcribeCtx, message.Voice.FileID, time.Duration(message.Voice.Duration)*time.Second,
+		return b.transcribeVoiceUpTo(transcribeCtx, message.Voice.FileID, b.voiceDownloadLimit(to), time.Duration(message.Voice.Duration)*time.Second,
 			func() error { return b.mediaItemLive(userMsg, message.ID, beforeUpload) })
 	})
 	transcribed()
@@ -80,6 +90,12 @@ func (b *Bot) handleVoiceMessage(ctx context.Context, message *models.Message, u
 		// audio went out, nor any later one's. Nothing is said, as when a
 		// check on this goroutine panics (recoverPanic).
 		InfoLogger.Printf("[%s] voice note %d in chat %v not transcribed: its check failed: %v", b.config.ID, userMsg.ID, to.conv(), err)
+		return
+	case to.businessConnectionID != "" && errors.Is(err, errTooLarge):
+		// Its download ran past a Business chat's cap (voiceDownloadLimit),
+		// whatever length its sender stated: cut off there, none of it sent.
+		InfoLogger.Printf("[%s] voice note %d in chat %v not transcribed: its download is over the cap: %v", b.config.ID, userMsg.ID, to.conv(), err)
+		b.refuseVoice(ctx, to, voiceTooLong)
 		return
 	case errors.Is(err, errPhotoCleared):
 		// The transcription's own check refused the note (transcribeVoice's

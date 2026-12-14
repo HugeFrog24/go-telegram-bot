@@ -116,7 +116,14 @@ func (b *Bot) generateSpeech(ctx context.Context, text string) ([]byte, error) {
 // The call is bounded by media.sttTimeoutFor(duration), and its answer by
 // media.sttBytes.
 func (b *Bot) transcribeVoice(ctx context.Context, fileID string, duration time.Duration, live func() error) (string, error) {
-	audioBytes, err := b.downloadTelegramFile(ctx, fileID)
+	return b.transcribeVoiceUpTo(ctx, fileID, b.media.downloadBytes, duration, live)
+}
+
+// transcribeVoiceUpTo is transcribeVoice with the note's download bounded at
+// limit bytes (downloadTelegramFileUpTo): a larger note is errTooLarge, and
+// none of its audio is sent (a Business chat's cap, businessVoiceMaxBytes).
+func (b *Bot) transcribeVoiceUpTo(ctx context.Context, fileID string, limit int64, duration time.Duration, live func() error) (string, error) {
+	audioBytes, err := b.downloadTelegramFileUpTo(ctx, fileID, limit)
 	if err != nil {
 		return "", err
 	}

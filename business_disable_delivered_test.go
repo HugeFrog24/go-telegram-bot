@@ -172,7 +172,7 @@ func TestBusiness_ASpokenPieceThatWentOutBeforeADisableIsFiled(t *testing.T) { /
 	stub := newAnthropicStub(t, answerStream(response))
 	b, _ := historyTestBot(t, stub)
 	mock := b.tgBot.(*MockTelegramClient)
-	grantUserScope(t, b, ScopeTTSUse) // in a Business chat everyone is an ordinary user (T8)
+	b.config.Business.VoiceNotes = true // customers' voice notes are answered here (business.voice_notes, HC2-66)
 	(&voiceStubs{text: transcript}).install(t, b, mock)
 	b.config.ElevenLabsModel = "eleven_v3" // 5,000 characters a request: two pieces
 	var spoken atomic.Int32
