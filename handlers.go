@@ -719,8 +719,9 @@ func (b *Bot) uploadPhotoItems(ctx context.Context, items []*models.Message, row
 	var videos []Video // the album's videos watched, saved and linked; the video items' goroutine's until the Wait
 	if slices.ContainsFunc(items, func(m *models.Message) bool { _, ok := b.albumVideo(m); return ok }) {
 		// Each video item is one message to its sender's limits (decision 1,
-		// round 2): the album's own admission, as its first item arrived,
-		// paid for its photos, or, with none, for its first video item. Once
+		// round 2): the album's own admission, as its first item arrived (or
+		// at its flush, when a /clear covered that item: admitAtFlush), paid
+		// for its photos, or, with none, for its first video item. Once
 		// an item is busy, the rest are busy at once (round 3, A): its wait
 		// for a slot ran out; its sender's own place in the video line was
 		// taken; or, a sender chat's, its wait for the line's shared place

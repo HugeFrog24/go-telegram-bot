@@ -43,6 +43,12 @@ type pendingAlbum struct {
 	// nothing of it is stored, and each later item is dropped as it arrives,
 	// until the album's window closes.
 	refused bool
+	// unpaid: a /clear handled first covered its first item as it arrived
+	// (clearedSibling), so it took no token then; its flush puts it to the
+	// rate limit if it keeps it (admitAtFlush). limit is the key its first
+	// item takes from.
+	unpaid bool
+	limit  limitKey
 	// release releases the hold that keeps the album's conversation in
 	// flight while it is buffered and flushed (L1): by its flush once done,
 	// or by the disable that drops it (dropAlbumsOf).
@@ -142,10 +148,13 @@ func (b *Bot) bufferAlbumItem(
 	messageTime int,
 ) {
 	key := albumKey{conv: to.conv(), mediaGroupID: msg.MediaGroupID}
-	// An album sent before a /clear that was handled first goes with that
-	// clear (siblingCleared, S12), and costs no token: its flush clears it
-	// (discardIfGone), as before.
+	// An album whose first item was sent before a /clear handled first takes
+	// no token as that item arrives (siblingCleared, S12). Its flush clears
+	// it, at no token, when each of its items was sent before the clear
+	// (discardIfGone), as before; one it keeps, an item of it sent after the
+	// clear, is put to the rate limit then (admitAtFlush).
 	_, cleared := b.clearedSibling(b.mediaArrival(msg, to, msg.ID, []int{msg.ID}))
+	limit := senderOf(msg).limitIn(to)
 	var notify, refused bool
 	var first, full *pendingAlbum
 	// A later item goes into the album's copy under the lock, and onto its
@@ -164,10 +173,12 @@ func (b *Bot) bufferAlbumItem(
 			// of it is stored. Refused, none of its items is (B1-1). It pays
 			// for the album's photos, or, with none, for its first video
 			// item; each other video item is a message of its own, taken as
-			// it is prepared (prepareAlbumVideo; decision 1, round 2).
+			// it is prepared (prepareAlbumVideo; decision 1, round 2). One
+			// whose first item a clear covered is put to it at its flush
+			// instead, if the flush keeps it (unpaid).
 			allowed := true
 			if !cleared {
-				allowed, notify = b.admitMessage(senderOf(msg).limitIn(to))
+				allowed, notify = b.admitMessage(limit)
 			}
 			b.albumSeq++
 			held := b.hold(key.conv)
@@ -175,6 +186,8 @@ func (b *Bot) bufferAlbumItem(
 				seq:          b.albumSeq,
 				release:      held,
 				refused:      !allowed,
+				unpaid:       cleared,
+				limit:        limit,
 				to:           to,
 				userID:       userID,
 				username:     username,
@@ -450,9 +463,36 @@ func (b *Bot) flushTaken(ctx context.Context, captured pendingAlbum) {
 	if gone || len(items) == 0 {
 		return
 	}
+	if captured.unpaid && !b.admitAtFlush(ctx, captured, row) {
+		return
+	}
 
 	b.handleAlbumMessage(ctx, items, row, captured.to, mediaRequest(ctx, captured.to, captured.userID,
 		captured.username, captured.firstName, captured.lastName, captured.isPremium, captured.languageCode, captured.messageTime), captured.edits)
+}
+
+// admitAtFlush puts album to the rate limit at its flush, once, by the key
+// and with the notice its first item would have taken (admitMessage): a
+// /clear handled first covered that item as it arrived, so the album took
+// no token then (unpaid), and its flush keeps it, an item of it sent after
+// that clear (blind G1 round 2 N1). Refused, nothing of it is answered, and
+// row, stored as it arrived, goes for good, as a refused album never stores
+// one; it holds no Files API upload yet, as those are made only as it is
+// answered (handleMediaItems). Its items count as refused in a Business
+// chat, as a refused album's do (noteRefused).
+func (b *Bot) admitAtFlush(ctx context.Context, album pendingAlbum, row Message) bool {
+	allowed, notify := b.admitMessage(album.limit)
+	if allowed {
+		return true
+	}
+	InfoLogger.Printf("[%s] album row %d in chat %v, whose first item a /clear covered as it arrived, refused by the rate limit at its flush: it goes for good",
+		b.config.ID, row.ID, row.conv())
+	b.deleteAsCleared(row, true, false)
+	b.noteRefused(album.to, album.sent...)
+	if notify {
+		b.sendRateLimitExceededMessage(ctx, album.to)
+	}
+	return false
 }
 
 // takeAlbum removes the album's buffer and returns it, under albumBuffersMu,
