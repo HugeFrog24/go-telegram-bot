@@ -267,8 +267,9 @@ func (b *Bot) sweepIdleChunk(keys []convKey, idle time.Duration) int {
 // is unloaded (keptClears): the row cutoffs of the clear that created it and
 // of the clears sent in it, the highest of those a /clear_hard set
 // (clearedHard), its senders' own clears' cutoffs, and the marks of its
-// clears (siblingCleared); when the newest of them was taken, and whether
-// one's delete failed.
+// clears (siblingCleared), an admin's form's too; when the newest of them
+// was taken, and whether one's delete failed (but for a form's, which its
+// clear held bot-wide keeps: userClearFailed).
 type convClears struct {
 	clearedThrough    uint
 	clearedHard       uint

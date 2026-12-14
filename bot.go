@@ -2024,8 +2024,9 @@ func (b *Bot) discardIfGone(row Message) (Message, bool) {
 }
 
 // discardIfCleared deletes row, just stored, as a /clear in its
-// conversation deleted the rest, when that clear covers it though it was
-// handled after it (siblingCleared), and reports whether it did.
+// conversation, or an admin's form held bot-wide whose command was sent in
+// its chat, deleted the rest, when that clear covers it though it was
+// handled after it (clearedSibling), and reports whether it did.
 func (b *Bot) discardIfCleared(row Message) bool {
 	mark, cleared := b.clearedSibling(row)
 	if cleared {
@@ -3138,7 +3139,9 @@ type userClear struct {
 	// (siblingCleared).
 	mark clearMark
 	// sentIn is an admin's form's command: in the conversations of the chat
-	// it was sent in, nothing of the user's sent after it goes (HC2-63).
+	// it was sent in, nothing of the user's sent after it goes (HC2-63), and
+	// what they sent before it, handled after it, goes, by its mark there
+	// and its clear held bot-wide (blind G1 F3).
 	sentIn clearSent
 	// hard is whether it deletes for good (/clear_hard), which its clear
 	// held bot-wide says (heldClear.hard, deletedHard).

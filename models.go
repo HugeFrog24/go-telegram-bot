@@ -342,8 +342,9 @@ type ChatMemory struct {
 	// trimmedThrough is the highest sequence of a user message the window
 	// trimmed out of this memory (trimLocked). A message a turn read
 	// unanswered that is gone from memory since counts for what its reply
-	// answers when at or below it (trimmedOf, HC2-67a). Guarded by
-	// chatMemoriesMu.
+	// answers when at or below it (trimmedOf, HC2-67a), and for what a clear
+	// or a deletion that runs meanwhile judges the turn by
+	// (stopForRemovalLocked, scoped G1 F1). Guarded by chatMemoriesMu.
 	trimmedThrough uint64
 
 	// pinnedSeq is the media message that joined and that its turn has not

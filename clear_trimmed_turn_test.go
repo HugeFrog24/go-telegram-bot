@@ -162,7 +162,8 @@ func TestDeleted_TheTurnOfATrimmedQuestionStops(t *testing.T) { //NOSONAR go:S10
 // made live, and runs in place. Its delete reads that row's
 // AnswersTelegramID (clearReach.rows), which the first step wrote as 50,
 // the question the window trimmed (planFiling, trimmedOf): the row goes
-// with the question, and the second step leaves it gone.
+// with the question, and the second step leaves it gone (the clear also
+// stops the turn, which answers only that question: scoped G1 F1).
 func TestClear_AWholeClearBetweenTheFilingStepsTakesTheReplyToATrimmedQuestion(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	const reply = "Open the Farm tab."
 	k := chatKey(groupChatID)
@@ -198,12 +199,13 @@ func TestClear_AWholeClearBetweenTheFilingStepsTakesTheReplyToATrimmedQuestion(t
 }
 
 // Scoped G1 F2 (a pin of the reply row's AnswersTelegramID as its first
-// step writes it, which R2-3's stop no longer decides): in a Business chat
-// the reply's sends time out once out, so its row is possibly delivered,
-// and the customer deletes a message the bot holds no row of, sent as 45,
-// between the filing's steps. That message is older than the question the
-// reply answers, 50, which the window trimmed (planFiling, trimmedOf), so
-// it cannot be the reply's (possiblyDeliveredRows): the reply stays, filed.
+// step writes it, which the pin above no longer decides, as the clear stops
+// the turn there, scoped G1 F1): in a Business chat the reply's sends time
+// out once out, so its row is possibly delivered, and the customer deletes
+// a message the bot holds no row of, sent as 45, between the filing's
+// steps. That message is older than the question the reply answers, 50,
+// which the window trimmed (planFiling, trimmedOf), so it cannot be the
+// reply's (possiblyDeliveredRows): the reply stays, filed.
 func TestDeleted_AnOlderUnknownMessageDeletedBetweenTheFilingStepsLeavesAReplyToATrimmedQuestion(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	const reply = "Open the Farm tab."
 	b, _, open, done := trimmedTurn(t, shopChat, businessText("bc1", 50, customer, "C50: the question"), customer)
