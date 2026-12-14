@@ -179,3 +179,25 @@ func TestClear_AnAdminsClearOfAUserReachesTheirChatsLegacyRows(t *testing.T) { /
 	_, live := rowExists(t, b, other.ID)
 	assert.True(t, live)
 }
+
+// Scoped G1 F3 (a pin, README:665): an admin's /clear <user_id> [chat_id]
+// sent in the group takes the member's legacy rows there, which have no
+// connection (the rest of its delete split at the chat it is sent in,
+// business_connection_id IS NULL), and leaves alice's.
+func TestClear_AnAdminsUserClearSentInAGroupTakesTheTargetsLegacyRowsThere(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, form := range []string{"/clear 7001", "/clear 7001 -100500", "/clear_hard 7001"} {
+		t.Run(form, func(t *testing.T) {
+			b, _, admin, member := adminClearBot(t, 1)
+			theirs := legacyRow(t, b, groupChatID, member.ID, true, "LEGACY-G: the member's old row in the group")
+			others := legacyRow(t, b, groupChatID, alice.ID, true, "LEGACY-G: alice's old row in the group")
+
+			b.handleUpdate(context.Background(), nil, commandUpdate(groupChatID, 10, admin, form))
+			waitAllIdle(t, b)
+
+			_, live := rowExists(t, b, theirs.ID)
+			assert.False(t, live, "the member's legacy row in the chat the clear is sent in goes")
+			_, live = rowExists(t, b, others.ID)
+			assert.True(t, live, "alice's stays")
+		})
+	}
+}

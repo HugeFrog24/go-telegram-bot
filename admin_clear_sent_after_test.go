@@ -324,3 +324,122 @@ func clearAcrossAnAlbumInFlight(t *testing.T, command string, byAdmin bool) {
 
 	assert.True(t, liveRow(t, b, "ALBUM-CAPTION: the first photo"), "its row stays")
 }
+
+// Scoped G1 F4 (a pin): the same with the all-chats forms (allChatsCutoffs),
+// /clear_hard 7001 (10) and then /clear 7001 (30): the all-chats
+// /clear_hard's reach honours its command too, so the refused join deletes
+// the member's message sent between them (20) softly. The all-chats form
+// clears the member's private chat first (clearDirectChat), before its
+// clear is held: the delete held is one that runs once the /clear's is (a
+// message sent as 25, between the commands, which only the /clear reaches).
+func TestClear_AnAdminsHeldAllChatsClearHardLeavesSoftAMessageSentAfterItAtItsRefusedJoin(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, stub, admin, member := adminClearBot(t, 1)
+	const text = "M20: sent between the clears"
+	var armed, held atomic.Bool
+	entered, release := make(chan struct{}), make(chan struct{})
+	clearHeld := func() bool {
+		if !b.chatMemoriesMu.TryRLock() {
+			return false
+		}
+		defer b.chatMemoriesMu.RUnlock()
+		return b.deletedEverywhere(Message{ID: 1, ChatID: groupChatID, UserID: member.ID, IsUser: true, TelegramMessageID: 25})
+	}
+	require.NoError(t, b.db.Callback().Delete().Before("gorm:begin_transaction").Register("test:hold_clear_delete_all", func(*gorm.DB) {
+		if armed.Load() && clearHeld() && held.CompareAndSwap(false, true) {
+			close(entered)
+			select {
+			case <-release:
+			case <-time.After(10 * time.Second): // bounded: the test fails on what it finds, never hangs
+			}
+		}
+	}))
+	t.Cleanup(func() { _ = b.db.Callback().Delete().Remove("test:hold_clear_delete_all") })
+	cleared := make(chan struct{})
+	var fired atomic.Bool
+	require.NoError(t, b.db.Callback().Create().After("gorm:commit_or_rollback_transaction").Register("test:late_admin_clears_all", func(db *gorm.DB) {
+		if m, ok := db.Statement.Dest.(*Message); ok && m.Text == text && fired.CompareAndSwap(false, true) {
+			b.handleUpdate(context.Background(), nil, commandUpdate(groupChatID, 10, admin, "/clear_hard 7001"))
+			armed.Store(true)
+			go func() {
+				defer close(cleared)
+				b.handleUpdate(context.Background(), nil, commandUpdate(groupChatID, 30, admin, "/clear 7001"))
+			}()
+			select { // the /clear's clear is held; its delete waits
+			case <-entered:
+			case <-time.After(10 * time.Second):
+			}
+		}
+	}))
+	t.Cleanup(func() { _ = b.db.Callback().Create().Remove("test:late_admin_clears_all") })
+
+	b.handleUpdate(context.Background(), nil, textUpdate(groupChatID, 20, member, text))
+	close(release)
+	<-cleared
+	waitAllIdle(t, b)
+
+	require.True(t, held.Load(), "the /clear's delete waited for the join")
+	assert.False(t, liveRow(t, b, text), "the /clear sent after it takes it")
+	assert.True(t, storedAnywhere(t, b, text), "softly: the /clear_hard sent before it does not reach it")
+	assert.NotContains(t, memoryIn(b, chatKey(groupChatID)), text)
+	assert.Zero(t, requestsEndingWith(t, stub, text), "not answered")
+}
+
+// Scoped G1 F4 at the join itself (a pin of heldClears.reachesHard, which
+// the message of the pin above no longer reaches: the clears' marks and
+// held entries take it at its intake). The member's photo, sent as 20, its
+// row aside as at its arrival, joins only after the admin's /clear_hard
+// 7001 (10), in every chat or in this one, ran and while the same form's
+// /clear (30), sent after it, holds its delete back, as a photo's join
+// after its download can: the /clear reaches it, and the join deletes its
+// row as the clears that reach it did (deletedHard). The /clear_hard's
+// reach honours its command, so softly, its upload kept.
+func TestClear_AnAdminsHeldClearHardLeavesSoftAPhotoSentAfterItAtItsJoin(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, chat := range []string{"", " -100500"} {
+		t.Run("/clear_hard 7001"+chat, func(t *testing.T) {
+			b, stub, admin, member := adminClearBot(t, 0)
+			row := photoAside(t, b, chatKey(groupChatID), member.ID, "PHOTO-M20: sent between the clears", "f-between")
+			var armed, held atomic.Bool
+			entered, release := make(chan struct{}), make(chan struct{})
+			clearHeld := func() bool { // the /clear's clear is held: it reaches a message sent as 25, the /clear_hard's not
+				if !b.chatMemoriesMu.TryRLock() {
+					return false
+				}
+				defer b.chatMemoriesMu.RUnlock()
+				return b.deletedEverywhere(Message{ID: 1, ChatID: groupChatID, UserID: member.ID, IsUser: true, TelegramMessageID: 25})
+			}
+			require.NoError(t, b.db.Callback().Delete().Before("gorm:begin_transaction").Register("test:hold_clear_delete_join", func(*gorm.DB) {
+				if armed.Load() && clearHeld() && held.CompareAndSwap(false, true) {
+					close(entered)
+					select {
+					case <-release:
+					case <-time.After(10 * time.Second): // bounded: the test fails on what it finds, never hangs
+					}
+				}
+			}))
+			t.Cleanup(func() { _ = b.db.Callback().Delete().Remove("test:hold_clear_delete_join") })
+			b.handleUpdate(context.Background(), nil, commandUpdate(groupChatID, 10, admin, "/clear_hard 7001"+chat))
+			armed.Store(true)
+			cleared := make(chan struct{})
+			go func() {
+				defer close(cleared)
+				b.handleUpdate(context.Background(), nil, commandUpdate(groupChatID, 30, admin, "/clear 7001"+chat))
+			}()
+			select { // the /clear's delete waits
+			case <-entered:
+			case <-time.After(10 * time.Second):
+			}
+
+			_, joined := b.joinConversation(row)
+			close(release)
+			<-cleared
+			waitAllIdle(t, b)
+
+			require.True(t, held.Load(), "the /clear's delete waited for the join")
+			assert.False(t, joined, "the /clear sent after it reaches it")
+			stored, live := rowExists(t, b, row.ID)
+			assert.False(t, live)
+			assert.True(t, stored, "softly: the /clear_hard sent before it does not reach it")
+			assert.Zero(t, filesDeleted(stub, "f-between"), "its upload kept")
+		})
+	}
+}

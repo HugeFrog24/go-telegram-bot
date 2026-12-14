@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -153,4 +155,88 @@ func TestDeleted_TheTurnOfATrimmedQuestionStops(t *testing.T) { //NOSONAR go:S10
 	assert.False(t, storedAnywhere(t, b, reply), "nothing filed")
 	assert.NotContains(t, deliveredTexts(sends), reply, "nor sent")
 	assert.Equal(t, []string{"A60: chatter", "A61: more chatter"}, memoryIn(b, shopChat))
+}
+
+// Scoped G1 F2 (a pin): the same whole /clear (55) lands between the
+// filing's steps, after the reply's row is written aside and before it is
+// made live, and runs in place. Its delete reads that row's
+// AnswersTelegramID (clearReach.rows), which the first step wrote as 50,
+// the question the window trimmed (planFiling, trimmedOf): the row goes
+// with the question, and the second step leaves it gone.
+func TestClear_AWholeClearBetweenTheFilingStepsTakesTheReplyToATrimmedQuestion(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const reply = "Open the Farm tab."
+	k := chatKey(groupChatID)
+	b, _, open, done := trimmedTurn(t, k, textUpdate(groupChatID, 50, groupMember, "M50: the question"), alice)
+	var once sync.Once
+	var cleared bool
+	hook := func(*chatTurn) {
+		once.Do(func() {
+			finished := make(chan struct{})
+			go func() {
+				defer close(finished)
+				b.handleUpdate(context.Background(), nil, commandUpdate(groupChatID, 55, groupAdmin, "/clear"))
+			}()
+			select {
+			case <-finished:
+				cleared = true
+			case <-time.After(10 * time.Second): // bounded: the test fails on what it finds, never hangs
+			}
+		})
+	}
+	b.afterFileWrite.Store(&hook)
+	t.Cleanup(func() { b.afterFileWrite.Store(nil) })
+	open()
+	<-done
+	waitAllIdle(t, b)
+
+	require.True(t, cleared, "the clear ran between the filing's steps")
+	assert.False(t, liveRow(t, b, "M50: the question"))
+	assert.False(t, liveRow(t, b, reply), "the reply to the cleared question goes with it")
+	assert.True(t, liveRow(t, b, "A60: chatter"), "sent after the clear: it stays")
+	dropMemory(b, k)
+	assert.NotContains(t, memoryIn(b, k), reply, "a reload agrees")
+}
+
+// Scoped G1 F2 (a pin of the reply row's AnswersTelegramID as its first
+// step writes it, which R2-3's stop no longer decides): in a Business chat
+// the reply's sends time out once out, so its row is possibly delivered,
+// and the customer deletes a message the bot holds no row of, sent as 45,
+// between the filing's steps. That message is older than the question the
+// reply answers, 50, which the window trimmed (planFiling, trimmedOf), so
+// it cannot be the reply's (possiblyDeliveredRows): the reply stays, filed.
+func TestDeleted_AnOlderUnknownMessageDeletedBetweenTheFilingStepsLeavesAReplyToATrimmedQuestion(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const reply = "Open the Farm tab."
+	b, _, open, done := trimmedTurn(t, shopChat, businessText("bc1", 50, customer, "C50: the question"), customer)
+	b.tgBot.(*MockTelegramClient).SendMessageFunc = func(ctx context.Context, _ *bot.SendMessageParams) (*models.Message, error) {
+		return nil, wroteThenFailed(ctx, context.DeadlineExceeded) // Telegram posted it, but its answer was lost
+	}
+	var once sync.Once
+	var deleted bool
+	hook := func(*chatTurn) {
+		once.Do(func() {
+			finished := make(chan struct{})
+			go func() {
+				defer close(finished)
+				b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 45))
+			}()
+			select {
+			case <-finished:
+				deleted = true
+			case <-time.After(10 * time.Second): // bounded: the test fails on what it finds, never hangs
+			}
+		})
+	}
+	b.afterFileWrite.Store(&hook)
+	t.Cleanup(func() { b.afterFileWrite.Store(nil) })
+	open()
+	<-done
+	waitAllIdle(t, b)
+
+	require.True(t, deleted, "the deletion ran between the filing's steps")
+	assert.True(t, storedAnywhere(t, b, reply), "message 45 cannot be the reply's: it stays")
+	assert.True(t, liveRow(t, b, reply), "filed (the window of two trims it out of memory at once)")
+	row := rowByText(t, b, reply)
+	assert.False(t, row.Aside)
+	assert.True(t, row.PossiblyDelivered)
+	assert.Equal(t, 50, row.AnswersTelegramID, "it answers the trimmed question")
 }

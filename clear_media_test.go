@@ -793,3 +793,35 @@ func TestClear_PhotoDownloadingAcrossTheClearIsNotUploaded(t *testing.T) { //NOS
 		})
 	}
 }
+
+// Scoped G1 F5 (a pin; HC2-68, the digest's 5b M3 reading b): Mallory's
+// photo turn has shown the first segment of its answer when an admin's
+// whole /clear (911) lands. Nothing in memory was sent after it, so the
+// clear swaps the memory (beginClearHolding), which stops every turn whose
+// message it clears: the shown answer is cut short. Clearing in place would
+// treat the turn as a clear of one sender's messages does, and finish it.
+func TestClear_AWholeClearCutsShortAShownMediaReply(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	stub, open := newGatedAnthropicStub(t, pinStream(), 4) // the first segment shows
+	b, tg := setupBotForTest(t, 123)
+	useAnthropicStub(b, stub)
+	oneConnection(t, b)
+	admin := createUserWithRole(t, b, 301, "groupadmin", "admin")
+	sent := recordSends(tg)
+	serveTelegramFiles(t, tg, nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.handleUpdate(context.Background(), nil, &models.Update{Message: &models.Message{
+			ID: 910, Chat: models.Chat{ID: groupChatID, Type: models.ChatTypeSupergroup}, From: mallory,
+			Photo: []models.PhotoSize{{FileID: "p", Width: 1, Height: 1}}}})
+	}()
+	require.Eventually(t, func() bool { return lastIndex(sentTexts(sent), "Noted,") >= 0 }, 5*time.Second, time.Millisecond)
+
+	b.handleUpdate(context.Background(), nil, commandUpdate(groupChatID, 911, admin, "/clear"))
+	open()
+	<-done
+	waitIdle(t, b, groupChatID)
+
+	assert.Equal(t, []string{"Noted,", clearedNotice}, sentTexts(sent), "the swap cuts the shown answer short")
+	assert.Empty(t, memoryTexts(b, groupChatID))
+}
