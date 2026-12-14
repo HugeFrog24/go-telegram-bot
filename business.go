@@ -333,7 +333,8 @@ func (b *Bot) logRefusedOnce(id string, userID int64) {
 // its stop (connUpdatesMu, HC2-65): an enable that comes while a disable's
 // stop runs is applied once that stop is done, so the stop cuts short
 // nothing the enable lets in. handleUpdate calls it on its update's own
-// goroutine, under no lock; the wait holds up no other update.
+// goroutine, under no lock; the wait holds up no update but the bot's other
+// business_connection updates.
 func (b *Bot) handleBusinessConnection(conn *models.BusinessConnection, updateID int64) {
 	b.connUpdatesMu.Lock()
 	defer b.connUpdatesMu.Unlock()

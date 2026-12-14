@@ -524,7 +524,8 @@ func (b *Bot) applyDeletion(ctx context.Context, k convKey, gone map[int]bool, r
 //
 // The failed deletion's own messages of the row are owed already (owedTrim,
 // applyDeletionOnce), and the tidy tick tries their trim again until it
-// goes through, so nothing is lost when this pass misses them: it reads
+// goes through (while the bot runs: the debt is kept in memory only), so
+// nothing is lost when this pass misses them: it reads
 // tombstones alone (buriedOf), which hold them only if the deletion laid
 // them and they are kept still (quotas, caps, expiry). What it adds is
 // applying sooner the tombstones it finds, other deletions' among them
@@ -827,10 +828,11 @@ func readStored(q *gorm.DB) ([]Message, map[uint]storedJSON, error) {
 // the same step it applies the deletion to the turn and the batch that hold
 // them, as the sender's own clear of those messages would (R9,
 // stopForRemovalLocked): a turn answering only deleted messages stops
-// silently, one that also answers others, or that read a deleted reply, an
-// answered message deleted or a photo or caption of an album, restarts
-// without them, or, having shown its answer, finishes with its reply set
-// aside; a batch of deleted messages alone is dropped.
+// silently, one that also answers others, or that read a deleted reply (not
+// one the bot only guesses was deleted: guessed, HC2-72 F1), an answered
+// message deleted or a photo or caption of an album, restarts without them,
+// or, having shown its answer, finishes with its reply set aside; a batch of
+// deleted messages alone is dropped.
 func (b *Bot) deleteFromMemory(k convKey, gone map[int]bool, wholeIDs []uint) {
 	b.chatMemoriesMu.Lock()
 	defer b.chatMemoriesMu.Unlock()

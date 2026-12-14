@@ -538,10 +538,11 @@ func standingIn(rows []Message, gone map[int]bool) []int {
 // made later has the wider bound): one filed later went out later, and
 // cannot be a message the deletion named; one in
 // flight finds the note its caller left on the running turn first
-// (noteUnplacedDeletion). It takes them out of memory now, restarting a
-// turn that read them, as the deletion would have (deleteFromMemory): a
-// message the deletion leaves nothing of goes, an album loses the photos
-// deleted, a reply that may have gone out as one goes whole. A settle owed
+// (noteUnplacedDeletion). It takes them out of memory now, as the deletion
+// would have (deleteFromMemory): a message the deletion leaves nothing of
+// goes, an album loses the photos deleted, a reply that may have gone out
+// as one goes whole; a turn that read what goes restarts, as there, but for
+// such a reply, which the bot only guesses was deleted (HC2-72 F1). A settle owed
 // live of a reply it covers is put aside (asideCoveredSettles).
 func (b *Bot) oweUnread(k convKey, gone map[int]bool, notOwn []int, maybeBefore int) {
 	b.fileUnread(k, gone, notOwn, maybeBefore, false)

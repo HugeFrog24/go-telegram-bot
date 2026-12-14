@@ -8,8 +8,8 @@ import (
 )
 
 // L5 (Task B r2 carry): a deletion in a Business chat restarts the running
-// turn that read, or answers, a message it takes (stopForRemovalLocked),
-// at no cost to the customer, who can delete and resend at will; so does
+// turn that read, or answers, a message it takes (stopForRemovalLocked; not
+// a reply it takes only on a guess, HC2-72 F1), at no cost to the customer, who can delete and resend at will; so does
 // the customer's own /clear there (HC2-64: a business owner's commands in a
 // Business chat are never run), which they can send and resend too, as
 // often as their command limit lets them (commandAllowed: no one is exempt
