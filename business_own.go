@@ -106,6 +106,34 @@ func (b *Bot) noteOwnMessages(to replyTarget, ids ...int) {
 	b.ownMessages.note(tombstoneChat{conn: to.businessConnectionID, chatID: to.chatID}, ids)
 }
 
+// noteOwnTaken records as the bot's own (noteOwnMessages) the messages that
+// rows of the bot's, replies and notices, went out as, which a deletion
+// takes whole, before they go: on a guess, by a message they went out as,
+// or by their tombstone as they are filed. All but those gone names: a
+// message a row stood for that the deletion did not name stays on screen
+// with no row standing for it, and a deletion of it later takes no
+// possibly delivered reply (R3-1). A nil gone names none. The customer's
+// rows and the owner's are not the bot's own, and nothing in a chat that
+// is no Business chat is noted.
+func (b *Bot) noteOwnTaken(rows []Message, gone map[int]bool) {
+	for _, row := range rows {
+		if row.IsUser || ownerSide(row) {
+			continue
+		}
+		var ids []int
+		for _, id := range append([]int{row.TelegramMessageID}, row.TelegramMessageIDs...) {
+			if id > 0 && !gone[id] {
+				ids = append(ids, id)
+			}
+		}
+		if len(ids) == 0 {
+			continue
+		}
+		k := row.conv()
+		b.noteOwnMessages(replyTarget{chatID: k.chatID, businessConnectionID: k.businessConnectionID}, ids...)
+	}
+}
+
 func (o *ownMessages) note(c tombstoneChat, ids []int) {
 	o.mu.Lock()
 	defer o.mu.Unlock()

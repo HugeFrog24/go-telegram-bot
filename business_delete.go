@@ -595,6 +595,9 @@ func (b *Bot) applyDeletionOnce(ctx context.Context, k convKey, gone map[int]boo
 		}
 		whole, wholeIDs = append(whole, row), append(wholeIDs, row.ID)
 	}
+	// What the bot's rows taken whole went out as and the deletion did not
+	// name stays on screen: the bot's own from before they go (R3-1).
+	b.noteOwnTaken(whole, gone)
 	if err := deleteRowsByID(wholeIDs, func(chunk []uint) error {
 		return b.db.Where("id IN ?", chunk).Delete(&Message{}).Error
 	}); err != nil {
@@ -1432,6 +1435,11 @@ func (b *Bot) discardIfDeletedAsRead(row Message, stored map[uint]storedJSON) (M
 	}
 	InfoLogger.Printf("[%s] message row %d in chat %v was deleted before it was stored", b.config.ID, row.ID, row.conv())
 	cut, _, whole := cutRow(row, gone)
+	// A row of the bot's: every message it went out as, those its tombstones
+	// name too, is the bot's own from before it goes. The deletion that laid
+	// them may read its rows only once this one is gone, and find nothing
+	// of what it deleted (R3-1).
+	b.noteOwnTaken([]Message{row}, nil)
 	b.applyDeletion(context.Background(), row.conv(), gone, []Message{row}, stored)
 	return cut, whole
 }

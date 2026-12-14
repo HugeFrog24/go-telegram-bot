@@ -1033,14 +1033,17 @@ func TestDeletionDebt_ARefusedMessagesDeletionIsPaidAsItWasOwed(t *testing.T) { 
 // the rows read) or owed unread while the rows' read fails and paid after
 // (F); the possibly delivered reply is kept as the handler keeps it reading
 // the rows as each deletion comes: taken when no row stood for a message
-// deleted then. Each owed scenario ends as its twin, handled: every F an H,
-// except where the deletion applied first took the row whole while the
-// other's was owed with the row standing for its message (both owed, or
-// the second handled): there the twin is both at once, "H {10,11}", as the
-// deletion applied counts both messages placed (placedBy, R2-2; at 6d56dae
-// those four took the reply, as "H 11; H 10" and "H 10; H 11" do). Each
-// subtest runs its twin itself, on a bot of its own (the scoped F1a round 2
-// review's N2), so a run of any one subtest alone checks it too.
+// deleted then that is not the bot's own. Each owed scenario ends as its
+// twin, handled: every F an H, except where the deletion applied first took
+// the row whole while the other's was owed with the row standing for its
+// message (both owed, or the second handled): there the twin is both at
+// once, "H {10,11}", as the deletion applied counts both messages placed
+// (placedBy, R2-2; at 6d56dae those four took the reply). "H 11; H 10" and
+// "H 10; H 11" took it too until round 3's R3-1: the second deletion's
+// message, left on screen when the first took the row whole, is the bot's
+// own since, noted before the row went (noteOwnTaken). Each subtest runs
+// its twin itself, on a bot of its own (the scoped F1a round 2 review's N2),
+// so a run of any one subtest alone checks it too.
 func TestDeletionDebt_ARowThatGoesWholeKeepsTheReplyAsItsHandlerWould(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	type step struct {
 		owed bool
@@ -1059,10 +1062,10 @@ func TestDeletionDebt_ARowThatGoesWholeKeepsTheReplyAsItsHandlerWould(t *testing
 		{"F 10", "H 10", []step{f(10)}, true},
 		{"H {10,11}", "", []step{h(10, 11)}, true},
 		{"F {10,11}", "H {10,11}", []step{f(10, 11)}, true},
-		{"H 11; H 10", "", []step{h(11), h(10)}, false}, // 10's deletion came with the row gone
+		{"H 11; H 10", "", []step{h(11), h(10)}, true}, // 10's deletion came with the row gone: 10 the bot's own (R3-1)
 		{"F 11; H 10", "H {10,11}", []step{f(11), h(10)}, true},
 		{"F 11; F 10", "H {10,11}", []step{f(11), f(10)}, true},
-		{"H 10; H 11", "", []step{h(10), h(11)}, false},
+		{"H 10; H 11", "", []step{h(10), h(11)}, true},
 		{"F 10; H 11", "H {10,11}", []step{f(10), h(11)}, true},
 		{"F 10; F 11", "H {10,11}", []step{f(10), f(11)}, true},
 	}

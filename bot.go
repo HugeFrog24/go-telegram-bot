@@ -3971,7 +3971,9 @@ func (b *Bot) sendResponse(ctx context.Context, to replyTarget, text string) err
 		notice.Text, notice.PossiblyDelivered = got.text, true
 		// What of it went out under an id stays on screen with no row
 		// standing for it once it is taken: a deletion of that is the
-		// bot's own, and takes no possibly delivered reply (R2-4).
+		// bot's own, and takes no possibly delivered reply (R2-4). Noted
+		// here: notice as held records none of them yet, so the noting of
+		// what a deletion takes whole (noteOwnTaken, R3-1) finds none.
 		b.noteOwnMessages(to, got.ids...)
 		b.applyDeletion(context.Background(), to.conv(), map[int]bool{}, []Message{notice}, nil)
 		return err
