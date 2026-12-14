@@ -667,7 +667,8 @@ func TestReconcile_NoFilesDateAndAFastHostClockKeepTheGrace(t *testing.T) { //NO
 // has no time but the host's to go by: it deletes nothing, logged once,
 // and the next run with a time to go by goes on from the same page (K5,
 // scoped H-B1 r5 F2: the list has a page after it, and the run keeps its
-// own).
+// own). Scoped H-B1 r5b F-E: nor does such a run list a page, a Files API
+// call spent on nothing it could delete.
 func TestReconcile_NoDateAndNoTelegramTimeDeleteNothing(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	files := &filesListing{noDate: true}
 	b := reconcileBot(t, files)
@@ -686,11 +687,14 @@ func TestReconcile_NoDateAndNoTelegramTimeDeleteNothing(t *testing.T) { //NOSONA
 	assert.Equal(t, 1, strings.Count(logs.String(), "no time to check its uploads' age by"), "logged once")
 	assert.Equal(t, []string{upload(b, customer.ID, 5)}, journalNames(t, b), "its entry stays open")
 	assert.Empty(t, b.reconcilePage, "the run keeps its page")
-	assert.Equal(t, []string{"", ""}, files.listCalls(), "the first page, each run")
+	assert.Empty(t, files.listCalls(), "no run lists a page while it can delete nothing")
 
 	b.serverTime = known
 	assert.Equal(t, 1, b.reconcileUploads(context.Background()))
 	assert.Equal(t, []string{"file_orphan"}, files.deletes())
+	calls := files.listCalls()
+	require.NotEmpty(t, calls)
+	assert.Empty(t, calls[0], "once the time is known, a run lists from the first page")
 }
 
 // listOfTwoPages adds to files 100 uploads older than the others, of no
@@ -705,9 +709,9 @@ func listOfTwoPages(files *filesListing, now time.Time) {
 // rule): while Telegram's time is not known, a run deletes nothing even
 // when the Files API's answer has a Date: the host clock and that Date both
 // two hours fast would take an upload a minute old, in flight. It logs once
-// and keeps its page; once Telegram's time is known, and right, the
-// upload in flight is still kept and the orphan goes. The Date only ever
-// lowers the time.
+// and keeps its page, and lists none (scoped H-B1 r5b F-E); once
+// Telegram's time is known, and right, the upload in flight is still kept
+// and the orphan goes. The Date only ever lowers the time.
 func TestReconcile_ADateWithNoTelegramTimeDeletesNothing(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	files := &filesListing{}
 	b := reconcileBot(t, files)
@@ -731,6 +735,7 @@ func TestReconcile_ADateWithNoTelegramTimeDeletesNothing(t *testing.T) { //NOSON
 	assert.Equal(t, 1, strings.Count(logs.String(), "no time to check its uploads' age by"), "logged once")
 	assert.Len(t, journalNames(t, b), 2, "their entries stay open")
 	assert.Empty(t, b.reconcilePage, "the run keeps its page")
+	assert.Empty(t, files.listCalls(), "no run lists a page while it can delete nothing")
 
 	b.serverTime = known // Telegram's time, right
 	assert.Equal(t, 1, b.reconcileUploads(context.Background()))

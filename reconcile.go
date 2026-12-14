@@ -40,9 +40,9 @@ import (
 //     Telegram's time (earlierNow), as any decision that deletes is (the
 //     clock rule), so a host clock running fast cuts the grace short never
 //     (blind H-B1 #7), with a Date or without one (scoped H-B1 r4 F2,
-//     blind r4 #2); a run while Telegram's time is not known deletes
-//     nothing (logged once), with a Date or without one, as the host's
-//     clock and the Date wrong the same way would take an upload in flight
+//     blind r4 #2); a run while Telegram's time is not known lists no page
+//     and deletes nothing (logged once; scoped H-B1 r5b F-E), as the host's
+//     clock and a Date wrong the same way would take an upload in flight
 //     (blind r5's check), and the next goes on from the same page: the
 //     Date only ever lowers the time;
 //   - held by no row of the chat its name carries, the only rows that can
@@ -77,6 +77,9 @@ const (
 // files it deleted.
 func (b *Bot) reconcileUploads(ctx context.Context) (deleted int) {
 	b.dropStaleJournal()
+	if _, known := b.reconcileNow(); !known {
+		return 0 // and lists nothing (scoped H-B1 r5b F-E): the next run starts at the page this one would have
+	}
 	tried := 0
 	prefix := uploadPrefix(b.install, b.botID)
 	for range reconcilePages {
@@ -91,11 +94,8 @@ func (b *Bot) reconcileUploads(ctx context.Context) (deleted int) {
 			}
 			return deleted
 		}
-		now, known := b.earlierNow()
+		now, known := b.reconcileNow()
 		if !known {
-			if b.reconcileWaitLogged.CompareAndSwap(false, true) {
-				InfoLogger.Printf("[%s] reconcile: no time to check its uploads' age by (Telegram has sent no time yet): it deletes nothing until it does", b.config.ID)
-			}
 			return deleted // this page again next run
 		}
 		if !served.IsZero() && served.Before(now) {
@@ -151,6 +151,17 @@ func (b *Bot) reconcileUploads(ctx context.Context) (deleted int) {
 		}
 	}
 	return deleted
+}
+
+// reconcileNow is the time a run of the reconcile ages the uploads it lists
+// by (earlierNow), and whether Telegram has told one: until it has, the run
+// deletes nothing, and logs that once.
+func (b *Bot) reconcileNow() (now time.Time, known bool) {
+	now, known = b.earlierNow()
+	if !known && b.reconcileWaitLogged.CompareAndSwap(false, true) {
+		InfoLogger.Printf("[%s] reconcile: no time to check its uploads' age by (Telegram has sent no time yet): it deletes nothing until it does", b.config.ID)
+	}
+	return now, known
 }
 
 // errNoFileList is a Files API list answered with no list: a JSON null.

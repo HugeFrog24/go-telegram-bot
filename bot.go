@@ -277,7 +277,7 @@ type Bot struct {
 	// clockUnknownLogged whether the sweep logged its wait for a first one,
 	// heartbeatWaitLogged whether the heartbeat logged its (heartbeat), and
 	// reconcileWaitLogged whether the reconcile logged a run with no time
-	// to go by (reconcileUploads).
+	// to go by (reconcileNow).
 	serverTime          *serverTime
 	clockUnknownLogged  atomic.Bool
 	heartbeatWaitLogged atomic.Bool
