@@ -330,10 +330,11 @@ type Bot struct {
 	tombstonesMu sync.Mutex
 
 	// ownMessages holds the ids of the bot's own messages in each Business
-	// chat that no row stands for, as its status line's or a reply's that was
-	// not stored, and of those it deleted itself (noteOwnMessages), under a lock of its own, taken
-	// under no other: a deletion of one of them takes no possibly delivered
-	// reply.
+	// chat that no row stands for, as its status line's, a reply's that was
+	// not stored, or a notice's that a deletion took on a guess as it went
+	// out (sendResponse), and of those it deleted itself (noteOwnMessages),
+	// under a lock of its own, under which no other is taken: a deletion of
+	// one of them takes no possibly delivered reply.
 	ownMessages ownMessages
 
 	// connStops holds, per Business connection, what its stop cancels of the
@@ -3968,6 +3969,10 @@ func (b *Bot) sendResponse(ctx context.Context, to replyTarget, text string) err
 		// this second take finds nothing left to take.
 		InfoLogger.Printf("[%s] notice row %d in chat %v may have gone out as message %d, deleted while it was sent", b.config.ID, notice.ID, to.conv(), deleted)
 		notice.Text, notice.PossiblyDelivered = got.text, true
+		// What of it went out under an id stays on screen with no row
+		// standing for it once it is taken: a deletion of that is the
+		// bot's own, and takes no possibly delivered reply (R2-4).
+		b.noteOwnMessages(to, got.ids...)
 		b.applyDeletion(context.Background(), to.conv(), map[int]bool{}, []Message{notice}, nil)
 		return err
 	}

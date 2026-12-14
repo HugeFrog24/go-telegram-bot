@@ -479,7 +479,9 @@ func (b *Bot) flushTaken(ctx context.Context, captured pendingAlbum) {
 // row, stored as it arrived, goes for good, as a refused album never stores
 // one; it holds no Files API upload yet, as those are made only as it is
 // answered (handleMediaItems). Its items count as refused in a Business
-// chat, as a refused album's do (noteRefused).
+// chat, as a refused album's do (noteRefused), from before its row goes: a
+// deletion of one, handled as the row is deleted, never finds a message no
+// row stands for and the bot does not know it refused (R2-4).
 func (b *Bot) admitAtFlush(ctx context.Context, album pendingAlbum, row Message) bool {
 	allowed, notify := b.admitMessage(album.limit)
 	if allowed {
@@ -487,8 +489,8 @@ func (b *Bot) admitAtFlush(ctx context.Context, album pendingAlbum, row Message)
 	}
 	InfoLogger.Printf("[%s] album row %d in chat %v, whose first item a /clear covered as it arrived, refused by the rate limit at its flush: it goes for good",
 		b.config.ID, row.ID, row.conv())
-	b.deleteAsCleared(row, true, false)
 	b.noteRefused(album.to, album.sent...)
+	b.deleteAsCleared(row, true, false)
 	if notify {
 		b.sendRateLimitExceededMessage(ctx, album.to)
 	}

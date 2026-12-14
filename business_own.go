@@ -17,9 +17,10 @@ const (
 )
 
 // ownMessages holds, per Business chat, the Telegram ids of the bot's own
-// messages there that no row stands for, as its status line's or what a
-// reply went out as that was not stored (recordTurnReply), and of those it
-// deleted itself, newest last (noteOwnMessages); and, in a table of their
+// messages there that no row stands for, as its status line's, what a
+// reply went out as that was not stored (recordTurnReply), or what a notice
+// went out as that a deletion took on a guess (sendResponse), and of those
+// it deleted itself, newest last (noteOwnMessages); and, in a table of their
 // own, those of the messages it refused before storing anything of them,
 // for a tombstone's life (noteRefused). A deletion that names one of them
 // is the bot's own, or of a message that was never a reply: it takes no
