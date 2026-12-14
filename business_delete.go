@@ -843,6 +843,13 @@ func (b *Bot) deleteFromMemory(k convKey, gone map[int]bool, wholeIDs []uint) {
 		return all
 	}
 	whole := func(m Message) bool { return m.ID != 0 && (wholeSet[m.ID] || emptied(m)) }
+	// A possibly delivered reply the deletion takes though it names none of
+	// its messages: the bot only guesses it was deleted (ruling R-f,
+	// possiblyDeliveredRows).
+	guessed := func(m Message) bool {
+		return !m.IsUser && m.PossiblyDelivered && wholeSet[m.ID] && !gone[m.TelegramMessageID] &&
+			!slices.ContainsFunc(m.TelegramMessageIDs, func(id int) bool { return gone[id] })
+	}
 	answered := mem.answeredThrough.Load()
 	b.stopForRemovalLocked(k, mem, removal{
 		budgeted: true, // its restarts are bounded (L5)
@@ -860,10 +867,14 @@ func (b *Bot) deleteFromMemory(k convKey, gone map[int]bool, wholeIDs []uint) {
 		// and an album the deletion changes: one that loses a photo, its
 		// caption, or a note it showed (notesText: one that counts, N1). An
 		// album it leaves as the turn read it is untouched, a cut that drops
-		// a note that did not count, which no turn read, included.
+		// a note that did not count, which no turn read, included, and so is
+		// a reply the bot only guesses was deleted (guessed): it is taken,
+		// but the reply being written goes on (HC2-72 F1). A deletion owed
+		// since its messages could not be looked up comes here too
+		// (fileUnread), and leaves that reply alike.
 		touched: func(m Message) bool {
 			if whole(m) {
-				return !m.IsUser || m.Seq <= answered
+				return !guessed(m) && (!m.IsUser || m.Seq <= answered)
 			}
 			cut, lost, all := cutRow(m, gone)
 			return !all && (len(lost) > 0 || cut.Text != m.Text || notesText(cut) != notesText(m))
