@@ -133,7 +133,7 @@ func TestBusiness_NoRawAPIErrorInABusinessChat(t *testing.T) { //NOSONAR go:S100
 // (HC2-66), off here: the bot's owner, writing as a customer, is refused as
 // any customer is, in a customer's words, and neither note is transcribed
 // or answered.
-func TestBusiness_AVoiceNoteIsCheckedWithTheOrdinaryUsersScope(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+func TestBusiness_TheVoiceScopeOpensNoBusinessChat(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	stub := newAnthropicStub(t, candleFarmStream(), candleFarmStream())
 	b, tg := historyTestBot(t, stub)
 	b.config.MessagePerHour, b.config.MessagePerDay = 100, 100

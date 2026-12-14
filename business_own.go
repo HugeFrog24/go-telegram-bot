@@ -147,21 +147,38 @@ func (b *Bot) noteRefused(to replyTarget, ids ...int) {
 }
 
 // notOwn is ids without those noted as the bot's own in conversation k's
-// chat (noteOwnMessages), and those it refused there within tombstoneTTL
-// (noteRefused).
+// chat (noteOwnMessages), those the reply of k's running turn has gone out
+// as so far, not filed yet (runningSentIDs, R2-6), and those it refused
+// there within tombstoneTTL (noteRefused).
 func (b *Bot) notOwn(k convKey, ids []int) []int {
+	sent := b.runningSentIDs(k) // read apart, before o.mu: no other lock is taken under that one
 	o := &b.ownMessages
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	c := tombstoneChat{conn: k.businessConnectionID, chatID: k.chatID}
 	own, refused := o.chats.get(c), o.refused.get(c)
-	if own == nil && refused == nil {
+	if own == nil && refused == nil && len(sent) == 0 {
 		return ids
 	}
 	now := b.clock.Now()
-	isOwn := func(id int) bool { return own != nil && slices.Contains(*own, id) }
+	isOwn := func(id int) bool { return slices.Contains(sent, id) || own != nil && slices.Contains(*own, id) }
 	wasRefused := func(id int) bool {
 		return refused != nil && slices.ContainsFunc(*refused, func(r refusedMessage) bool { return r.id == id && now.Sub(r.at) < tombstoneTTL })
 	}
 	return slices.DeleteFunc(slices.Clone(ids), func(id int) bool { return isOwn(id) || wasRefused(id) })
+}
+
+// runningSentIDs is the messages the reply of conversation k's running turn
+// has gone out as so far (noteSent), a copy read under turnsMu, nil when no
+// turn runs there: a deletion of one is the bot's own, not of a reply it
+// holds no row of. Once the reply is filed its row stands for them; a part
+// deleted before then still takes the reply as it is filed (its tombstone,
+// discardIfDeleted).
+func (b *Bot) runningSentIDs(k convKey) []int {
+	b.turnsMu.Lock()
+	defer b.turnsMu.Unlock()
+	if running := b.turns[k]; running != nil {
+		return slices.Clone(running.sentIDs)
+	}
+	return nil
 }
