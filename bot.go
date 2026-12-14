@@ -3946,7 +3946,7 @@ func initTelegramBot(token string, b *Bot) (TelegramClient, error) {
 // chat the row records the messages it went out as, so a deletion of them
 // takes it (R2), and a deletion of a message no row stands for takes it
 // when it is PossiblyDelivered (ruling R-f), whether handled once it is
-// marked or while its send was out (deliverNotice, HC2-73).
+// marked or before that, from its send on (deliverNotice, HC2-73).
 func (b *Bot) sendResponse(ctx context.Context, to replyTarget, text string) error {
 	notice := b.createMessage(to.conv(), 0, "", "assistant", text, false)
 	notice.Aside = true

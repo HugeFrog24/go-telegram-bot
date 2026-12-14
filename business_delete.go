@@ -213,8 +213,9 @@ func (b *Bot) noteUnplacedDeletion(k convKey, newest int) {
 type noticeOut struct{ deletedUnplaced int }
 
 // noticeSending registers a notice of Business conversation k whose send is
-// about to go out, until noticeSent (deliverNotice: once its row is marked,
-// or a panic).
+// about to go out, until noticeSent (deliverNotice: once what of it went
+// out is written onto its row, once its send is over when nothing went out,
+// or on a panic).
 func (b *Bot) noticeSending(k convKey) *noticeOut {
 	b.turnsMu.Lock()
 	defer b.turnsMu.Unlock()
@@ -230,9 +231,10 @@ func (b *Bot) noticeSending(k convKey) *noticeOut {
 }
 
 // noticeSent ends notice n's registration in conversation k, its send
-// over and its row marked, and returns the newest message no row stands
-// for that a deletion handled while it was registered named, 0 for none
-// (and for a nil n).
+// over and what of it went out, if anything, written onto its row (or its
+// send panicked), and returns the newest message no row stands for that a
+// deletion handled while it was registered named, 0 for none (and for a
+// nil n).
 func (b *Bot) noticeSent(k convKey, n *noticeOut) int {
 	if n == nil {
 		return 0
