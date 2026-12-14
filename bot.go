@@ -2374,12 +2374,14 @@ func trimLocked(chatMemory *ChatMemory) {
 // so the clear's cutoff stays exact, and errStaleReply tells the caller not
 // to send it either.
 //
-// A turn a clear of one sender's messages stopped (cancelClear) files
-// nothing either, with errStaleReply, nor one of a Business connection the
-// bot no longer serves (R6) that delivered nothing. One that delivered a
-// part of its reply before that connection's disable stopped it files that
-// part as any reply (ruling R-a: a disable stops new work and sends, but
-// never erases what the customer read). One whose reply that clear wants aside
+// A turn a clear or a deletion stopped (cancelClear: one that took all it
+// answers, whether a clear of one sender's messages or of the whole
+// conversation, or a Business deletion) files nothing either, with
+// errStaleReply, nor one of a Business connection the bot no longer serves
+// (R6) that delivered nothing. One that delivered a part of its reply
+// before that connection's disable stopped it files that part as any reply
+// (ruling R-a: a disable stops new work and sends, but never erases what
+// the customer read). One whose reply that clear wants aside
 // (replyAside) has it stored aside instead, and not put into memory, and one
 // whose reply a clear of the whole conversation wants nowhere (replyNowhere,
 // D7) has it neither stored nor put into memory: its ID stays 0. What it
@@ -3272,8 +3274,9 @@ func (b *Bot) beginUserClear(c userClear) (uint, error) {
 //   - recorded: whether it takes out a user message the running turn read
 //     unanswered that the window trimmed out of memory since (trimmedOf),
 //     judged by what the turn recorded of it (readMessage: its row, its
-//     newest Telegram message and its sender); nil for a removal that
-//     cannot judge one, which then counts as one it leaves;
+//     newest Telegram message and its sender); nil for none: those
+//     messages then count neither as taken nor as left (every removal
+//     stopForRemovalLocked applies sets it);
 //   - touched: a message it changes (an album that loses a photo), or a
 //     message it takes out that the turn may not answer (the bot's reply,
 //     the owner's message, a user message already answered): a turn that
@@ -4382,7 +4385,7 @@ func (b *Bot) storeIncoming(message *models.Message, to replyTarget, userMessage
 func (b *Bot) recordTurnReply(turn *chatTurn, k convKey, response string) (Message, error) {
 	note := "" // the record of what the turn's last call looked at (turnLookupNote)
 	if turn != nil {
-		b.markCommitted(turn) // about to be filed and sent: a clear from here on sets it aside
+		b.markCommitted(turn) // about to be filed and sent: a clear from here on restarts it no more (markCommitted)
 		note = b.turnLookupNote(turn)
 	}
 	frontier, covered, memoryGen := b.contextEnd(turn)

@@ -2104,9 +2104,9 @@ func countedNote(files []string, one, many string) string {
 //   - bare (or naming the sender, and this chat or none) in a private chat
 //     with the bot: the whole conversation, which is the sender's own
 //     history (own);
-//   - bare in a chat other people share (a group, a supergroup, a Business
-//     chat): the whole conversation (any), or else the sender's own messages
-//     there (own; clearOwnMessages);
+//   - bare in a chat other people share (a group, a supergroup, a channel,
+//     a Business chat): the whole conversation (any), or else the sender's
+//     own messages there (own; clearOwnMessages);
 //   - /clear <user_id> [chat_id]: that user's own rows, in every conversation
 //     with that chat ID (every Business connection's and every topic's) or in
 //     every chat, never anyone else's (any; clearUserMessages); a form that
@@ -2123,8 +2123,9 @@ func countedNote(files []string, one, many string) string {
 // msgID is the /clear command's Telegram message, in the conversation it
 // clears: a message of the senders it covers sent before it but handled
 // after it is cleared too (siblingCleared, R1). An admin's /clear <user_id>
-// form sent in a group keeps what the user sent after it in every
-// conversation of that group (clearSent, HC2-63), as any clear sent there;
+// form sent in a group, a supergroup or a channel keeps what the user sent
+// after it in every conversation of that chat (clearSent, HC2-63), as any
+// clear sent there;
 // in the chats it is not sent in it has no such message, and covers only
 // rows stored before its cutoff. Sent in a private chat it keeps nothing
 // there: a private chat holds no one's messages but its own user's, and the
@@ -2174,11 +2175,12 @@ func (b *Bot) clearChatHistory(ctx context.Context, to replyTarget, from profile
 	// and no Business connection) is wholly theirs: a form that covers it
 	// clears it whole, the bot's replies, which echo what was deleted,
 	// included (F3). A Business chat with the target as the customer has the
-	// same chat ID but is shared with the business: there, as in a group,
-	// only the target's own rows go (B3). Only a user has a private chat with
-	// the bot: a negative ID is a sender chat (a channel posting in a group,
-	// or the group itself for its anonymous admins), whose ID is the chat's
-	// own or no chat's, so only that sender's rows go (R8).
+	// same chat ID but is shared with the business: there, as in a group, a
+	// supergroup or a channel, only the target's own rows go (B3). Only a
+	// user has a private chat with the bot: a negative ID is a sender chat
+	// (a channel posting in a group, or the group itself for its anonymous
+	// admins), whose ID is the chat's own or no chat's, so only that
+	// sender's rows go (R8).
 	if targetUserID > 0 && (targetChatID == 0 || targetChatID == targetUserID) {
 		cutoff, pending, err = b.clearDirectChat(ctx, hardDelete, targetUserID)
 	}

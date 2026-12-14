@@ -396,8 +396,10 @@ func (b *Bot) markCovered(turn *chatTurn, coveredSeq uint64) {
 
 // markCommitted flags that the turn's answer is on its way to the user: its
 // draft or first segment is out, or its reply is about to be filed and sent.
-// The turn can no longer be restarted, only collected behind, and a clear
-// from here on sets its reply aside rather than stopping it.
+// The turn can no longer be restarted, only collected behind: a clear or a
+// deletion from here on that takes all it answers still stops it, and one
+// that takes part of that, or a message it read, sets its reply aside
+// rather than restarting it (stopForRemovalLocked).
 func (b *Bot) markCommitted(turn *chatTurn) {
 	b.turnsMu.Lock()
 	defer b.turnsMu.Unlock()
@@ -635,8 +637,10 @@ const (
 // (broken), with errDeliveryBroken, but for its error reply (replyError,
 // ruling R-d: only the reply's content stops there); any other is
 // committed and shown from here on (as markCommitted), so a clear that
-// lands while its reply goes out sets the reply aside, as one landing after
-// it does, rather than stopping a turn whose answer the user is reading.
+// lands while its reply goes out does as one landing after it does: it
+// stops the turn only when it takes all the turn answers, and otherwise
+// sets the reply aside rather than restarting a turn whose answer the user
+// is reading.
 // nil for a nil turn.
 //
 // A reply the turn holds whole before any of it goes out (replyWhole, an
