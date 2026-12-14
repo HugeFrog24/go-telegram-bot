@@ -26,14 +26,21 @@ func (b *Bot) handleVoiceMessage(ctx context.Context, message *models.Message, u
 	if b.connectionDropped(to, "voice note") {
 		return
 	}
+	// In a Business chat business.voice_notes decides, and first: off, the
+	// customer gets its refusal whether or not the bot has an ElevenLabs key
+	// (on, it has one: validateConfig). Elsewhere a bot with no key
+	// understands no voice note, and the tts:use scope decides after that
+	// (voiceAllowed, HC2-66).
+	business := to.businessConnectionID != ""
+	if business && !b.voiceAllowed(to, userID) {
+		b.refuseVoice(ctx, to, voiceRefusal(to))
+		return
+	}
 	if b.config.ElevenLabsAPIKey == "" {
 		b.refuseVoice(ctx, to, "I don't understand voice messages.")
 		return
 	}
-
-	// In a Business chat, business.voice_notes; elsewhere, the tts:use scope
-	// (voiceAllowed, HC2-66).
-	if !b.voiceAllowed(to, userID) {
+	if !business && !b.voiceAllowed(to, userID) {
 		b.refuseVoice(ctx, to, voiceRefusal(to))
 		return
 	}

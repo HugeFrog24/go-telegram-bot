@@ -154,6 +154,40 @@ func TestBusiness_AVoiceNoteIsRefusedWhileVoiceNotesAreOff(t *testing.T) { //NOS
 	assert.Equal(t, []string{customerVoiceOff}, sentTexts(tg.sent))
 }
 
+// R2-2 (the controller's R-C2; the blind review's P7 inverted, red at
+// 72efa3e): with no elevenlabs_api_key at all (business.voice_notes then
+// off: on, the config does not load), a customer's voice note in a Business
+// chat still gets the customer's refusal, business.voice_notes deciding
+// before the key, where 72efa3e told them "I don't understand voice
+// messages.". Outside a Business chat the key is checked first as before: a
+// user without the tts:use scope is told the bot understands no voice note
+// (a pin).
+func TestVoice_WithNoElevenLabsKeyBusinessVoiceNotesDecidesFirst(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	t.Run("a customer's note in a Business chat", func(t *testing.T) {
+		b, stub, tg, fetched, heard := voiceNoteBot(t, false)
+		b.config.ElevenLabsAPIKey = ""
+		b.handleUpdate(context.Background(), nil, customerVoiceNote(5, 3, 0))
+		waitAllIdle(t, b)
+		assert.Zero(t, fetched.Load())
+		assert.Zero(t, heard.Load())
+		assert.Empty(t, stub.requestBetas())
+		assert.Equal(t, []string{customerVoiceOff}, sentTexts(tg.sent))
+	})
+	t.Run("a user's note in their own chat", func(t *testing.T) {
+		b, stub, tg, fetched, heard := voiceNoteBot(t, false)
+		b.config.ElevenLabsAPIKey = ""
+		member := createUserWithRole(t, b, 4242, "member4242", "user")
+		b.handleUpdate(context.Background(), nil, &models.Update{Message: &models.Message{ID: 7,
+			Chat: models.Chat{ID: member.ID, Type: models.ChatTypePrivate}, From: member,
+			Voice: &models.Voice{FileID: "voice-file", Duration: 3}}})
+		waitAllIdle(t, b)
+		assert.Zero(t, fetched.Load())
+		assert.Zero(t, heard.Load())
+		assert.Empty(t, stub.requestBetas())
+		assert.Equal(t, []string{"I don't understand voice messages."}, sentTexts(tg.sent))
+	})
+}
+
 // HC2-66: outside a Business chat nothing changes. A user without the
 // tts:use scope is refused as before, in their own chat with the bot and in
 // a group, and business.voice_notes opens neither; the cap is a Business
