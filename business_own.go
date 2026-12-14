@@ -18,13 +18,17 @@ const (
 
 // ownMessages holds, per Business chat, the Telegram ids of the bot's own
 // messages there that no row stands for, as its status line's, what a
-// reply went out as that was not stored (recordTurnReply), or what a notice
-// went out as that a deletion took on a guess (sendResponse), and of those
-// it deleted itself, newest last (noteOwnMessages); and, in a table of their
-// own, those of the messages it refused before storing anything of them,
-// for a tombstone's life (noteRefused). A deletion that names one of them
-// is the bot's own, or of a message that was never a reply: it takes no
-// possibly delivered reply (blind H-A r3 #4, ruling R-f, scoped H-B1 M6).
+// reply went out as that was not stored (recordTurnReply), or what a reply
+// or a notice went out as that a deletion took whole and did not name, all
+// of it when the deletion was handled before the row recorded them
+// (noteOwnTaken; sendResponse, for a notice taken on a guess as it went
+// out), and of those it deleted itself, newest last (noteOwnMessages);
+// and, in a table of their own, those of the messages it refused before
+// storing anything of them, and the items of an album the rate limit
+// refused at its flush, for a tombstone's life (noteRefused). A deletion
+// that names one of them is the bot's own, or of a message that was never a
+// reply: it takes no possibly delivered reply (blind H-A r3 #4, ruling R-f,
+// scoped H-B1 M6).
 // The tables are bounded apart, so refusals in more chats than one holds
 // push out only other refusals, never a chat's own ids (blind H-B1 r2 #5).
 // Guarded by mu, which nothing else is taken under: it may be taken under
@@ -148,12 +152,15 @@ func (o *ownMessages) note(c tombstoneChat, ids []int) {
 	}
 }
 
-// noteRefused records ids as messages the bot refused in to's Business chat
-// before storing anything of them (the rate limit, the command limit, a
-// command for another bot), for tombstoneTTL: their row never existed, but
-// a customer's deletion of one is not of a message the bot knows nothing of
-// (scoped H-B1 M6). None outside a Business chat, where no unplaced
-// deletion is applied. The newest ownMessagesPerChat are kept a chat.
+// noteRefused records ids as messages the bot refused in to's Business chat,
+// for tombstoneTTL: before storing anything of them (the rate limit, the
+// command limit, a command for another bot), or, the items of an album the
+// rate limit refused at its flush, before its row, stored as it arrived,
+// goes for good (admitAtFlush). No row stands for them, but a customer's
+// deletion of one is not of a message the bot knows nothing of (scoped
+// H-B1 M6). None outside a Business chat, where no unplaced deletion is
+// applied. The newest ownMessagesPerChat are kept a chat, in at most
+// ownMessageChats chats.
 func (b *Bot) noteRefused(to replyTarget, ids ...int) {
 	if to.businessConnectionID == "" {
 		return

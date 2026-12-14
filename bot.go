@@ -331,8 +331,8 @@ type Bot struct {
 
 	// ownMessages holds the ids of the bot's own messages in each Business
 	// chat that no row stands for, as its status line's, a reply's that was
-	// not stored, or a notice's that a deletion took on a guess as it went
-	// out (sendResponse), and of those it deleted itself (noteOwnMessages),
+	// not stored, or a reply's or a notice's that a deletion took whole
+	// (noteOwnTaken), and of those it deleted itself (noteOwnMessages),
 	// under a lock of its own, under which no other is taken: a deletion of
 	// one of them takes no possibly delivered reply.
 	ownMessages ownMessages
