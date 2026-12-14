@@ -804,6 +804,13 @@ func (b *Bot) deleteFromMemory(k convKey, gone map[int]bool, wholeIDs []uint) {
 	b.stopForRemovalLocked(k, mem, removal{
 		budgeted: true, // its restarts are bounded (L5)
 		theirs:   func(m Message) bool { return m.IsUser && whole(m) },
+		// A message the turn read that the window trimmed since goes by its
+		// row: the deletion found the rows it takes whole by their Telegram
+		// messages (wholeIDs). One it only cuts (an album that loses a photo
+		// or its caption) cannot be told from what the turn recorded (its
+		// newest Telegram message alone): it counts as one it leaves
+		// (scoped G1 F1).
+		recorded: func(m readMessage) bool { return wholeSet[m.id] },
 		// What a turn that read m must not keep what it wrote from (S8): a
 		// message not the user's that goes (the bot's reply, the owner's), a
 		// user message already answered that goes (one unanswered is theirs),

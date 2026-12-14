@@ -1924,6 +1924,14 @@ func (c clearReach) reaches(m Message) bool {
 	return m.ID <= c.through && !sentAfter(m, c.msgID)
 }
 
+// reachesRead reports whether the clear deletes m, a user message a turn read
+// unanswered, by the row and the newest Telegram message the turn recorded
+// of it (readMessage), as reaches would: the window may have trimmed it out
+// of memory since (scoped G1 F1).
+func (c clearReach) reachesRead(m readMessage) bool {
+	return m.id <= c.through && (c.msgID == 0 || m.sent <= c.msgID)
+}
+
 // reachesMedia reports whether the clear deletes the media message of the
 // media turn running, by the row and the Telegram message the turn recorded
 // at its admission: its message may not have joined yet, or the window may
@@ -2681,12 +2689,15 @@ func trimmedOf(chatMemory *ChatMemory, read []readMessage) []readMessage {
 }
 
 // readMessage is a user message a turn read unanswered (readUnanswered): its
-// memory sequence, its row id and its newest Telegram message
-// (newestSentID).
+// memory sequence, its row id, its newest Telegram message (newestSentID)
+// and its sender: what a clear or a deletion that runs while the turn waits
+// judges it by once the window trimmed it out of memory
+// (stopForRemovalLocked).
 type readMessage struct {
 	seq  uint64
 	id   uint
 	sent int
+	user int64
 }
 
 // replyFiling is what fileReply reads of a turn: whether a clear stopped it
@@ -3093,11 +3104,12 @@ func (b *Bot) clearInPlaceLocked(k convKey, mem *ChatMemory, sent clearReach, ma
 	mem.sentClear, mem.clearedAt = sent, b.monotonic()
 	mem.clearedBefore = mem.clearedBefore.with(mark)
 	b.stopForRemovalLocked(k, mem, removal{
-		theirs:  func(m Message) bool { return m.IsUser && sent.reaches(m) },
-		touched: sent.reaches,
-		media:   sent.reachesMedia,
-		batch:   func(p *pendingIntake) bool { return sent.leavesNoneOf(mem, p) },
-		nowhere: true,
+		theirs:   func(m Message) bool { return m.IsUser && sent.reaches(m) },
+		recorded: sent.reachesRead,
+		touched:  sent.reaches,
+		media:    sent.reachesMedia,
+		batch:    func(p *pendingIntake) bool { return sent.leavesNoneOf(mem, p) },
+		nowhere:  true,
 	})
 	mem.Messages = slices.DeleteFunc(mem.Messages, sent.reaches)
 }
@@ -3254,6 +3266,11 @@ func (b *Bot) beginUserClear(c userClear) (uint, error) {
 // batch that hold it:
 //
 //   - theirs: a user message it takes out;
+//   - recorded: whether it takes out a user message the running turn read
+//     unanswered that the window trimmed out of memory since (trimmedOf),
+//     judged by what the turn recorded of it (readMessage: its row, its
+//     newest Telegram message and its sender); nil for a removal that
+//     cannot judge one, which then counts as one it leaves;
 //   - touched: a message it changes (an album that loses a photo), or a
 //     message it takes out that the turn may not answer (the bot's reply,
 //     the owner's message, a user message already answered): a turn that
@@ -3269,6 +3286,7 @@ func (b *Bot) beginUserClear(c userClear) (uint, error) {
 //     /clear there; beginUserClear).
 type removal struct {
 	theirs   func(Message) bool
+	recorded func(readMessage) bool
 	touched  func(Message) bool
 	media    func(*chatTurn) bool
 	batch    func(*pendingIntake) bool
@@ -3306,9 +3324,10 @@ func (b *Bot) userClearFailed(c userClear, cutoff uint) {
 func userClearRemoval(mem *ChatMemory, userID int64, reach clearReach, budgeted bool) removal {
 	mine := func(m Message) bool { return m.UserID == userID && reach.reaches(m) }
 	return removal{
-		theirs:  mine,
-		touched: mine,
-		media:   func(running *chatTurn) bool { return running.mediaFrom == userID && reach.reachesMedia(running) },
+		theirs:   mine,
+		recorded: func(m readMessage) bool { return m.user == userID && reach.reachesRead(m) },
+		touched:  mine,
+		media:    func(running *chatTurn) bool { return running.mediaFrom == userID && reach.reachesMedia(running) },
 		batch: func(p *pendingIntake) bool {
 			return !p.mixed && p.from.userID == userID && reach.leavesNoneOf(mem, p)
 		},
@@ -3334,19 +3353,34 @@ func userClearRemoval(mem *ChatMemory, userID int64, reach clearReach, budgeted 
 //     r's messages are dropped. Mixed work stays, and reads memory without
 //     them.
 //
+// What the turn answers is the user messages it read unanswered: those
+// memory holds, and those the window trimmed out of it since, which r
+// judges by what the turn recorded of them (r.recorded, trimmedOf; scoped
+// G1 F1), counted as memory's are (senders). readTouched reads memory
+// alone.
+//
 // The caller holds chatMemoriesMu; it takes turnsMu, then intakeBuffersMu.
 func (b *Bot) stopForRemovalLocked(k convKey, chatMemory *ChatMemory, r removal) {
 	answered := chatMemory.answeredThrough.Load()
-	senders := func(from, to uint64) (theirs, others bool) {
-		for _, m := range chatMemory.Messages {
-			if !m.IsUser || m.Seq <= answered || m.Seq < from || m.Seq > to {
-				continue
-			}
-			if r.theirs(m) {
+	// senders reports whether the user messages from to to not answered
+	// yet, memory's and those of trimmed, are r's (theirs) or not (others).
+	senders := func(from, to uint64, trimmed []readMessage) (theirs, others bool) {
+		count := func(seq uint64, taken bool) {
+			switch {
+			case seq <= answered || seq < from || seq > to:
+			case taken:
 				theirs = true
-			} else {
+			default:
 				others = true
 			}
+		}
+		for _, m := range chatMemory.Messages {
+			if m.IsUser {
+				count(m.Seq, r.theirs(m))
+			}
+		}
+		for _, m := range trimmed {
+			count(m.seq, r.recorded(m))
 		}
 		return theirs, others
 	}
@@ -3359,15 +3393,22 @@ func (b *Bot) stopForRemovalLocked(k convKey, chatMemory *ChatMemory, r removal)
 	}
 	b.turnsMu.Lock()
 	defer b.turnsMu.Unlock()
-	if running := b.turns[k]; running != nil && running.disabled {
-		disabledForRemovalLocked(running, r, senders, readTouched(running))
+	running := b.turns[k]
+	var trimmed []readMessage // the running turn's recorded messages the window trimmed
+	if running != nil && r.recorded != nil {
+		trimmed = trimmedOf(chatMemory, running.readUnanswered)
+	}
+	if running != nil && running.disabled {
+		theirs, others := senders(0, running.coveredSeq, trimmed)
+		disabledForRemovalLocked(running, r, theirs, others, readTouched(running))
 	} else if running != nil && running.reason != cancelClear {
 		if running.rerun != nil {
-			if theirs, others := senders(running.rerunFirst, running.rerunWant); theirs && !others {
+			// A rerun reads memory again: what it would answer is there.
+			if theirs, others := senders(running.rerunFirst, running.rerunWant, nil); theirs && !others {
 				running.rerun, running.rerunWant, running.rerunFirst = nil, 0, 0
 			}
 		}
-		theirs, others := senders(0, running.coveredSeq)
+		theirs, others := senders(0, running.coveredSeq, trimmed)
 		switch touched := readTouched(running); {
 		case b.stopMediaForRemovalLocked(chatMemory, running, r):
 		case !theirs && !touched:
@@ -3419,12 +3460,12 @@ func (b *Bot) restartForRemovalLocked(k convKey, running *chatTurn, r removal) {
 // disabledForRemovalLocked applies removal r to running, a turn its
 // connection's disable stopped, which still files what of its reply went
 // out (R-a), as stopForRemovalLocked would to a committed turn, but starts
-// nothing: one that answers only what r takes files nothing (no longer
-// disabled, it is a turn a clear stopped); one that also answers others, or
-// read a message r touches, or whose own media message r takes, files its
-// reply aside or nowhere (setAside). The caller holds turnsMu.
-func disabledForRemovalLocked(running *chatTurn, r removal, senders func(from, to uint64) (theirs, others bool), touched bool) {
-	theirs, others := senders(0, running.coveredSeq)
+// nothing: one that answers only what r takes (theirs, not others) files
+// nothing (no longer disabled, it is a turn a clear stopped); one that also
+// answers others, or read a message r touches, or whose own media message r
+// takes, files its reply aside or nowhere (setAside). The caller holds
+// turnsMu.
+func disabledForRemovalLocked(running *chatTurn, r removal, theirs, others, touched bool) {
 	switch {
 	case theirs && !others:
 		running.disabled = false

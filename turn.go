@@ -182,11 +182,12 @@ type chatTurn struct {
 	// snapshot.
 	heldStoodDown map[uint]bool
 	// readUnanswered are the user messages its context held unanswered
-	// (above answeredThrough as it read them), each by its sequence, row
-	// and newest Telegram message: what its reply answers, which later
-	// messages can trim out of the window before the reply is filed, so
-	// fileReply reads those trimmed since here too (trimmedOf, answersID,
-	// HC2-67a). Set with its snapshot.
+	// (above answeredThrough as it read them), each by its sequence, row,
+	// newest Telegram message and sender: what its reply answers, which
+	// later messages can trim out of the window before the reply is filed,
+	// so fileReply reads those trimmed since here too (trimmedOf, answersID,
+	// HC2-67a), and so does a clear or a deletion that runs meanwhile
+	// (stopForRemovalLocked, scoped G1 F1). Set with its snapshot.
 	readUnanswered []readMessage
 	// redos is how often the turn wrote its reply again (claimReply).
 	redos int
@@ -343,7 +344,7 @@ func (b *Bot) markContext(turn *chatTurn, messages []Message, frontierSeq, memor
 			stood[m.ID] = true
 		}
 		if m.IsUser && m.Seq > answered {
-			unanswered = append(unanswered, readMessage{seq: m.Seq, id: m.ID, sent: newestSentID(m)})
+			unanswered = append(unanswered, readMessage{seq: m.Seq, id: m.ID, sent: newestSentID(m), user: m.UserID})
 		}
 	}
 	b.markSnapshot(turn, newestAnswerableSeq(messages), frontierSeq, memoryGen)
