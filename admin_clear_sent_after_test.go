@@ -203,7 +203,7 @@ func TestClear_AnAdminsClearHardLeavesSoftWhatWasSentAfterIt(t *testing.T) { //N
 // but not yet in memory, and the /clear's delete waits until the message's
 // join is refused. The refused join deletes the row as the clears that
 // reach it do (deleteCleared): softly, as only the /clear reaches it; the
-// /clear_hard, sent before it, does not (heldCutoff.reachesHard).
+// /clear_hard, sent before it, does not (heldClears.reachesHard).
 func TestClear_AnAdminsHeldClearHardLeavesSoftAMessageSentAfterItAtItsRefusedJoin(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, stub, admin, member := adminClearBot(t, 1)
 	const text = "M20: sent between the clears"

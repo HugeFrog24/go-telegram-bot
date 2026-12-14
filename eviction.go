@@ -309,47 +309,16 @@ func (b *Bot) keptClearsLocked(k convKey, now time.Duration) *convClears {
 	return c
 }
 
-// heldCutoff is a bot-wide cutoff of an admin's clear of a user's messages
-// (allChatsCutoffs, chatCutoffs) or of their whole private chat
-// (chatClears): the clear's cutoff, when it was taken, and whether its
-// delete failed (never expired then); hard is the highest cutoff among
-// those of its clears that were /clear_hard, 0 for none (deletedHard).
-// sent is the newest clear's command, and hardSent the newest /clear_hard's:
-// the chat it was sent in and its message there, in which that clear never
-// deleted a message sent after it (clearSent, HC2-63); none for a whole
-// private chat's (chatClears).
+// heldCutoff is a bot-wide cutoff of an admin's clear of a user's whole
+// private chat (chatClears): the clear's cutoff, when it was taken, and
+// whether its delete failed (never expired then); hard is the highest
+// cutoff among those of its clears that were /clear_hard, 0 for none
+// (deletedHard).
 type heldCutoff struct {
-	cutoff   uint
-	at       time.Duration
-	failed   bool
-	hard     uint
-	sent     clearSent
-	hardSent clearSent
-}
-
-// heldAfter is h once a clear of a user's messages whose cutoff is cutoff,
-// taken at at, sent as sent, and which deletes for good when hard is set, is
-// added to it: the newest clear's cutoff and command, and the newest
-// /clear_hard's (hardFor).
-func (h heldCutoff) heldAfter(cutoff uint, at time.Duration, hard bool, sent clearSent) heldCutoff {
-	next := heldCutoff{cutoff: cutoff, at: at, sent: sent, hard: h.hardFor(cutoff, hard), hardSent: h.hardSent}
-	if hard {
-		next.hardSent = sent
-	}
-	return next
-}
-
-// reaches reports whether the newest clear h holds deleted m: m is at or
-// below its cutoff, and not sent after its command in the chat it was sent
-// in.
-func (h heldCutoff) reaches(m Message) bool {
-	return m.ID != 0 && m.ID <= h.cutoff && !h.sent.after(m)
-}
-
-// reachesHard is reaches for the newest /clear_hard h holds (hard,
-// hardSent).
-func (h heldCutoff) reachesHard(m Message) bool {
-	return m.ID != 0 && m.ID <= h.hard && !h.hardSent.after(m)
+	cutoff uint
+	at     time.Duration
+	failed bool
+	hard   uint
 }
 
 // hardFor is h's hard cutoff once a clear whose cutoff is cutoff, and which
@@ -361,9 +330,130 @@ func (h heldCutoff) hardFor(cutoff uint, hard bool) uint {
 	return h.hard
 }
 
+// maxHeldClears is how many of an admin's clears of one user's messages a
+// key of chatCutoffs or allChatsCutoffs holds at most: one more merges two
+// of them into one (heldClears.with).
+const maxHeldClears = 8
+
+// heldClear is an admin's clear of a user's messages (/clear <user_id>
+// [chat_id], beginUserClear) held bot-wide (chatCutoffs, allChatsCutoffs):
+// its cutoff; its command (sent: the chat it was sent in and its message
+// there, none for one sent in a private chat), in which it never deleted a
+// message sent after it (clearSent, HC2-63); whether it deleted for good
+// (hard, a /clear_hard); when it was taken (at); and whether its delete
+// failed (held for the process's life then). low is the lowest cutoff of
+// the clears merged into it (heldClear.merge), its own if none were.
+type heldClear struct {
+	cutoff, low uint
+	sent        clearSent
+	hard        bool
+	at          time.Duration
+	failed      bool
+}
+
+// reaches reports whether clear h deleted m: m is at or below its cutoff,
+// and not sent after its command in the chat it was sent in.
+func (h heldClear) reaches(m Message) bool {
+	return m.ID != 0 && m.ID <= h.cutoff && !h.sent.after(m)
+}
+
+// merge is one clear of h's kind (hard, or not) that reaches everything h
+// and o reach: the higher cutoff, the earlier low, the later time, failed
+// if either failed. Sent in one chat, it keeps the later command; sent in
+// two (or one of them in none), none: it then goes by its cutoff alone. It
+// can refuse what neither did: a message sent after one of their commands,
+// at or below the higher cutoff (sent between the two, or after the only
+// one there is in its chat).
+func (h heldClear) merge(o heldClear) heldClear {
+	merged := heldClear{cutoff: max(h.cutoff, o.cutoff), low: min(h.low, o.low), hard: h.hard, at: max(h.at, o.at), failed: h.failed || o.failed}
+	if h.sent.chat == o.sent.chat {
+		merged.sent = h.sent
+		if o.sent.msgID > h.sent.msgID {
+			merged.sent = o.sent
+		}
+	}
+	return merged
+}
+
+// heldClears are an admin's clears of one user's messages held bot-wide for
+// one chat ID, or for every chat, oldest first: each by its own cutoff and
+// command, as clears handled in any order (T1) each deleted what it deleted.
+type heldClears []heldClear
+
+// reaches reports whether any clear of hs deleted m.
+func (hs heldClears) reaches(m Message) bool {
+	return slices.ContainsFunc(hs, func(h heldClear) bool { return h.reaches(m) })
+}
+
+// reachesHard reports whether any /clear_hard of hs deleted m.
+func (hs heldClears) reachesHard(m Message) bool {
+	return slices.ContainsFunc(hs, func(h heldClear) bool { return h.hard && h.reaches(m) })
+}
+
+// live is hs without the clears that decide nothing at now any more: taken
+// clearKeep ago or more, their deletes done.
+func (hs heldClears) live(now time.Duration) heldClears {
+	return slices.DeleteFunc(hs, func(h heldClear) bool { return !h.failed && now-h.at >= clearKeep })
+}
+
+// with is hs once clear h, taken at now, is added: live, then h last. One
+// past maxHeldClears, two of the same kind are merged (heldClear.merge): the
+// oldest two sent in one chat, or in none, which the merged clear reaches
+// exactly as they did but for what merge says it can refuse; else the
+// oldest two, whose commands it then drops. It reports whether it merged.
+func (hs heldClears) with(h heldClear, now time.Duration) (heldClears, bool) {
+	hs = append(hs.live(now), h)
+	if len(hs) <= maxHeldClears {
+		return hs, false
+	}
+	i, j := hs.mergeable(func(a, b heldClear) bool { return a.sent.chat == b.sent.chat })
+	if j < 0 {
+		i, j = hs.mergeable(func(heldClear, heldClear) bool { return true })
+	}
+	hs[i] = hs[i].merge(hs[j])
+	return slices.Delete(hs, j, j+1), true
+}
+
+// mergeable is the oldest pair of clears of hs of the same kind (hard, or
+// not) that also match: j -1 for none. Of more than two kinds' worth of
+// clears, two are of one kind.
+func (hs heldClears) mergeable(match func(a, b heldClear) bool) (i, j int) {
+	for j := 1; j < len(hs); j++ {
+		for i := 0; i < j; i++ {
+			if hs[i].hard == hs[j].hard && match(hs[i], hs[j]) {
+				return i, j
+			}
+		}
+	}
+	return 0, -1
+}
+
+// fail marks failed the clear of hs whose cutoff is cutoff and whose kind is
+// hard's, or the merged one holding it (from its low to its cutoff): it is
+// held for the process's life (sweepClears).
+func (hs heldClears) fail(cutoff uint, hard bool) {
+	for i, h := range hs {
+		if h.hard == hard && h.low <= cutoff && cutoff <= h.cutoff {
+			hs[i].failed = true
+		}
+	}
+}
+
+// sweepHeld drops from held, at now, the clears that decide nothing any
+// more (heldClears.live), and the keys left with none.
+func sweepHeld[K comparable](held map[K]heldClears, now time.Duration) {
+	for k, hs := range held {
+		if hs = hs.live(now); len(hs) == 0 {
+			delete(held, k)
+		} else {
+			held[k] = hs
+		}
+	}
+}
+
 // sweepClears drops the clear state kept apart for unloaded memories, and
-// the bot-wide cutoffs, that decide nothing any more: older than clearKeep,
-// their deletes done.
+// the bot-wide cutoffs and held clears, that decide nothing any more: older
+// than clearKeep, their deletes done.
 func (b *Bot) sweepClears() {
 	b.chatMemoriesMu.Lock()
 	defer b.chatMemoriesMu.Unlock()
@@ -371,19 +461,10 @@ func (b *Bot) sweepClears() {
 	for k := range b.keptClears {
 		b.keptClearsLocked(k, now)
 	}
-	expired := func(c heldCutoff) bool { return !c.failed && now-c.at >= clearKeep }
-	for u, c := range b.allChatsCutoffs {
-		if expired(c) {
-			delete(b.allChatsCutoffs, u)
-		}
-	}
-	for cu, c := range b.chatCutoffs {
-		if expired(c) {
-			delete(b.chatCutoffs, cu)
-		}
-	}
+	sweepHeld(b.allChatsCutoffs, now)
+	sweepHeld(b.chatCutoffs, now)
 	for whole, c := range b.chatClears {
-		if expired(c) {
+		if !c.failed && now-c.at >= clearKeep {
 			delete(b.chatClears, whole)
 		}
 	}

@@ -230,9 +230,9 @@ func TestEviction_ClearStateIsKeptWhileItDecidesAndDroppedAfter(t *testing.T) { 
 
 	_, err = b.beginUserClear(userClear{userID: 555, chatID: 9201})
 	require.NoError(t, err)
-	_, err = b.beginUserClear(userClear{userID: 556})
+	failed, err := b.beginUserClear(userClear{userID: 556})
 	require.NoError(t, err)
-	b.userClearFailed(userClear{userID: 556}, b.allChatsCutoffs[556].cutoff)
+	b.userClearFailed(userClear{userID: 556}, failed)
 	idleAll(b) // the memory unloaded again, its clear state kept
 	advance(b, clearKeep+time.Minute)
 	b.sweepClears()
