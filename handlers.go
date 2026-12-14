@@ -98,9 +98,13 @@ func (b *Bot) handleVoiceMessage(ctx context.Context, message *models.Message, u
 		// check on this goroutine panics (recoverPanic).
 		InfoLogger.Printf("[%s] voice note %d in chat %v not transcribed: its check failed: %v", b.config.ID, userMsg.ID, to.conv(), err)
 		return
-	case to.businessConnectionID != "" && errors.Is(err, errTooLarge):
-		// Its download ran past a Business chat's cap (voiceDownloadLimit),
-		// whatever length its sender stated: cut off there, none of it sent.
+	case to.businessConnectionID != "" && errors.As(err, new(voiceTooLarge)):
+		// Its own download ran past a Business chat's cap
+		// (voiceDownloadLimit), whatever length its sender stated: not
+		// fetched (getFile named it larger) or cut off there, and none of
+		// its audio went to ElevenLabs. ElevenLabs' transcript past
+		// media.sttBytes is errTooLarge too, but no voiceTooLarge: the note
+		// was sent, and its sender is told it was not understood, below.
 		InfoLogger.Printf("[%s] voice note %d in chat %v not transcribed: its download is over the cap: %v", b.config.ID, userMsg.ID, to.conv(), err)
 		b.refuseVoice(ctx, to, voiceTooLong)
 		return

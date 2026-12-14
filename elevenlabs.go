@@ -120,10 +120,15 @@ func (b *Bot) transcribeVoice(ctx context.Context, fileID string, duration time.
 }
 
 // transcribeVoiceUpTo is transcribeVoice with the note's download bounded at
-// limit bytes (downloadTelegramFileUpTo): a larger note is errTooLarge, and
-// none of its audio is sent (a Business chat's cap, businessVoiceMaxBytes).
+// limit bytes (downloadTelegramFileUpTo): a larger note is a voiceTooLarge,
+// which wraps errTooLarge, and none of its audio is sent (a Business chat's
+// cap, businessVoiceMaxBytes). A transcript larger than media.sttBytes is
+// errTooLarge too, but no voiceTooLarge: the note was sent.
 func (b *Bot) transcribeVoiceUpTo(ctx context.Context, fileID string, limit int64, duration time.Duration, live func() error) (string, error) {
 	audioBytes, err := b.downloadTelegramFileUpTo(ctx, fileID, limit)
+	if errors.Is(err, errTooLarge) {
+		return "", voiceTooLarge{err}
+	}
 	if err != nil {
 		return "", err
 	}
@@ -189,6 +194,15 @@ func (b *Bot) transcribeVoiceUpTo(ctx context.Context, fileID string, limit int6
 	}
 	return result.Text, nil
 }
+
+// voiceTooLarge is a voice note's own download past its limit
+// (transcribeVoiceUpTo), told apart from ElevenLabs' transcript past
+// media.sttBytes, which is errTooLarge as well. It reads as the download's
+// error it wraps.
+type voiceTooLarge struct{ err error }
+
+func (e voiceTooLarge) Error() string { return e.err.Error() }
+func (e voiceTooLarge) Unwrap() error { return e.err }
 
 // speechCheck is the check a speech request's attempts share
 // (transcribeVoice): live, asked on each attempt's body's first Read
