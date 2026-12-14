@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -83,4 +84,49 @@ func TestClearKeep_AFailedAdminClearKeepsAnUnloadedTopicsCutoffForGood(t *testin
 	advance(b, clearKeep+time.Minute)
 	b.sweepClears()
 	assert.NotContains(t, memoryIn(b, topic), "TOPIC SECRET", "a day on too (ruling 9.5)")
+}
+
+// The controller's G1 round 2 c21: a ninth clear of a user's messages held
+// for one chat merges the oldest two (maxHeldClears, heldClears.with), and
+// the merged clear is failed when either was. The admin's /clear 7001
+// <group>, sent privately, deletes; the member's M97 is stored in the
+// group after it; the same form, sent privately again, fails its delete,
+// its cutoff above M97; seven more, sent in the group as 11 to 17, before
+// M97 there, leave M97. The two sent privately merge into a failed clear,
+// held for the process's life: a day on, M97, still in the database, stays
+// out of the group's memory as it loads. (The form for every chat clears
+// the target's private chat with the bot first, whose failed delete stops
+// it before its clear is held: this one names the group.)
+func TestClearKeep_AFailedHeldClearMergedWithAnotherStaysFailed(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const kept = "M97: its clear's delete failed"
+	form := fmt.Sprintf("/clear 7001 %d", groupChatID)
+	b, _, admin, member := adminClearBot(t, 1)
+	logs := captureInfo(t)
+	_ = captureErrors(t)
+	k := chatKey(groupChatID)
+	b.handleUpdate(context.Background(), nil, privateCommand(admin, 1, form))
+	waitAllIdle(t, b)
+	joinedQuestion(t, b, k, member, 97, kept)
+	dropMemory(b, k)
+	arm := failAllDeletes(t, b.db)
+	arm.Store(true)
+	b.handleUpdate(context.Background(), nil, privateCommand(admin, 2, form))
+	waitAllIdle(t, b)
+	arm.Store(false)
+	require.True(t, liveRow(t, b, kept), "the failed delete left it")
+	for id := 11; id <= 17; id++ {
+		b.handleUpdate(context.Background(), nil, commandUpdate(groupChatID, id, admin, form))
+		waitAllIdle(t, b)
+	}
+	require.Contains(t, logs.String(), "two merged into one", "nine held: the oldest two merged")
+	require.True(t, liveRow(t, b, kept), "sent after the seven in the group: they leave it")
+
+	advance(b, clearKeep+time.Minute)
+	b.sweepClears()
+	b.chatMemoriesMu.RLock()
+	held := len(b.chatCutoffs[chatUser{chatID: groupChatID, userID: member.ID}])
+	b.chatMemoriesMu.RUnlock()
+	assert.Equal(t, 1, held, "a day on, the merged clear alone is held: failed")
+	dropMemory(b, k)
+	assert.NotContains(t, memoryIn(b, k), kept, "and keeps it out as the memory loads")
 }

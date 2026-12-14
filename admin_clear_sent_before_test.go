@@ -246,3 +246,55 @@ func TestClear_AnAdminsUserClearLeavesWhatTheTargetSentInAnotherChat(t *testing.
 		})
 	}
 }
+
+// The controller's G1 round 2 c22: two of the admin's forms, a /clear 7001
+// and a /clear_hard 7001, sent in the group as 10 and 11 while its memory
+// is not loaded, in either order, are held bot-wide; the member's message
+// sent before both, handled after them, goes for good, by the /clear_hard
+// among them (heldSiblingLocked), whichever came first.
+func TestClear_HeldFormsTakeWhatWasSentBeforeThemForGoodWithAClearHardAmongThem(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const late = "M8: sent before both forms, handled after them"
+	for _, forms := range [][]string{{"/clear 7001", "/clear_hard 7001"}, {"/clear_hard 7001", "/clear 7001"}} {
+		t.Run(strings.Join(forms, " then "), func(t *testing.T) {
+			b, stub, admin, member := adminClearBot(t, 2)
+			k := chatKey(groupChatID)
+			joinedQuestion(t, b, k, member, 5, "M5: long before")
+			dropMemory(b, k)
+			for i, form := range forms {
+				b.handleUpdate(context.Background(), nil, commandUpdate(groupChatID, 10+i, admin, form))
+				waitAllIdle(t, b)
+			}
+			require.False(t, loaded(b, k), "both ran with the group's memory not loaded")
+
+			b.handleUpdate(context.Background(), nil, textUpdate(groupChatID, 8, member, late))
+			waitAllIdle(t, b)
+			assert.False(t, storedAnywhere(t, b, late), "for good: the /clear_hard among them takes it")
+			assert.Zero(t, requestsEndingWith(t, stub, late), "not answered")
+		})
+	}
+}
+
+// The controller's G1 round 2 c22, against a mark in memory: the admin's
+// /clear_hard 7001, sent in the group as 10 while its memory is not
+// loaded, is held bot-wide; the member's own /clear, sent as 11, loads the
+// memory and marks it, softly. The member's message sent before both,
+// handled after them, goes for good: the held /clear_hard outranks the
+// softer mark (clearedSibling).
+func TestClear_AHeldClearHardOutranksASofterMarkInMemory(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const late = "M8: sent before the /clear_hard and the own /clear, handled after them"
+	b, stub, admin, member := adminClearBot(t, 2)
+	k := chatKey(groupChatID)
+	joinedQuestion(t, b, k, member, 5, "M5: long before")
+	dropMemory(b, k)
+	b.handleUpdate(context.Background(), nil, commandUpdate(groupChatID, 10, admin, "/clear_hard 7001"))
+	waitAllIdle(t, b)
+	require.False(t, loaded(b, k), "the /clear_hard ran with the group's memory not loaded")
+	b.handleUpdate(context.Background(), nil, commandUpdate(groupChatID, 11, member, "/clear"))
+	waitAllIdle(t, b)
+	require.True(t, loaded(b, k), "the member's own /clear marks the memory, loaded")
+
+	b.handleUpdate(context.Background(), nil, textUpdate(groupChatID, 8, member, late))
+	waitAllIdle(t, b)
+	assert.False(t, storedAnywhere(t, b, late), "for good: the held /clear_hard, not the softer own /clear")
+	assert.Zero(t, requestsEndingWith(t, stub, late), "not answered")
+}

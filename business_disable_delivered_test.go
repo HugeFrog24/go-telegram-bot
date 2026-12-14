@@ -135,6 +135,34 @@ func TestBusiness_ADeletionAfterADisableTakesTheDeliveredReply(t *testing.T) { /
 	}
 }
 
+// The controller's G1 round 2 c23: the same with the question the window
+// trimmed out of memory after the turn read it (scoped G1 F1): the deletion
+// takes it by what the turn recorded of it (trimmedOf), and the disabled
+// turn, which answered only it, files nothing.
+func TestBusiness_ADeletionAfterADisableTakesTheDeliveredReplyToATrimmedQuestion(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const reply = "REPLY: noted, 1 Main St"
+	b, _ := setupBotForTest(t, 123)
+	b.memorySize = 1 // a window of two messages
+	joinedQuestion(t, b, shopChat, customer, 1, "SECRET: my address is 1 Main St")
+	req := turnRequest{ctx: context.Background(), chatID: customer.ID, businessConnectionID: "bc1", userID: customer.ID}
+	turn, _, ok := b.beginTextTurn(req, b.newestAnswerableSeqInChat(shopChat))
+	require.True(t, ok)
+	b.snapshotForTurn(turn, b.getOrCreateChatMemory(shopChat))
+	joinedQuestion(t, b, shopChat, customer, 60, "C60: later")
+	joinedQuestion(t, b, shopChat, customer, 61, "C61: later still")
+	require.NotContains(t, memoryIn(b, shopChat), "SECRET: my address is 1 Main St", "trimmed from the window")
+	require.NoError(t, b.claimReply(turn, replyPart))
+	b.noteSent(turn, delivered{text: reply, ids: []int{2001}})
+	disableBC1(b)
+
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 1))
+	b.recordDelivered(turn, shopChat)
+	b.finishTurn(turn)
+
+	assert.False(t, storedAnywhere(t, b, reply), "it answered only the deleted message: filed nowhere")
+	assert.NotContains(t, memoryIn(b, shopChat), reply)
+}
+
 // A voice answer in a Business chat whose first piece's audio went out
 // before the disable, which lands while the next piece is spoken, is filed
 // as far as it went out: that piece, not the rest.
