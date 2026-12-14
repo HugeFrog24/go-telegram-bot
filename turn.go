@@ -166,6 +166,12 @@ type chatTurn struct {
 	// deletion of any of them takes it (R2).
 	sentIDs  []int
 	sentText string
+	// sendingIDs are the messages of the part being sent that went out
+	// already (noteSending), each from the moment its send returned, until
+	// the part's send is over and noteSent records them in sentIDs: the
+	// bot's own meanwhile too (runningSentIDs, R3-2). Never filed, so no
+	// message is counted twice.
+	sendingIDs []int
 	// sentMaybe: a message of the reply may have reached the user with no
 	// id (delivered.maybe, noteSent), so its row is PossiblyDelivered.
 	sentMaybe bool

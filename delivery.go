@@ -451,7 +451,9 @@ func (b *Bot) deliverText(ctx context.Context, to replyTarget, text string, budg
 // deliverTurnText is deliverText for a part of turn's reply: before each
 // message it checks the turn, and once a clear stopped it (cancelClear),
 // the rest does not go out (errStaleReply), whatever context the reply goes
-// out on (scoped H-A F4). A nil turn is no turn's.
+// out on (scoped H-A F4). Each message that went out under an id is noted
+// as the turn's as soon as its send returns (noteSending, R3-2). A nil turn
+// is no turn's.
 func (b *Bot) deliverTurnText(ctx context.Context, turn *chatTurn, to replyTarget, text string, budget *floodBudget) (delivered, error) {
 	var out delivered
 	for _, chunk := range telegramChunks(text) {
@@ -472,9 +474,23 @@ func (b *Bot) deliverTurnText(ctx context.Context, turn *chatTurn, to replyTarge
 		out.text = strings.TrimSpace(text[:chunk.end])
 		if id != 0 {
 			out.ids = append(out.ids, id)
+			b.noteSending(turn, id)
 		}
 	}
 	return out, nil
+}
+
+// noteSending records message id, just sent, as one of turn's reply's
+// while the part it belongs to is still being sent (sendingIDs), under
+// turnsMu, taken alone: a deletion of it meanwhile is of the bot's own
+// message (runningSentIDs, R3-2). A nil turn is no turn's.
+func (b *Bot) noteSending(turn *chatTurn, id int) {
+	if turn == nil {
+		return
+	}
+	b.turnsMu.Lock()
+	defer b.turnsMu.Unlock()
+	turn.sendingIDs = append(turn.sendingIDs, id)
 }
 
 // sendReply sends text as part of turn's reply (deliverTurnText), of kind,

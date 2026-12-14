@@ -4107,6 +4107,8 @@ func (b *Bot) noteSent(turn *chatTurn, got delivered) {
 	defer b.turnsMu.Unlock()
 	turn.sentText = joinNonEmpty(turn.sentText, got.text)
 	turn.sentIDs = append(turn.sentIDs, got.ids...)
+	// Recorded here, they are no longer being sent (noteSending, R3-2).
+	turn.sendingIDs = slices.DeleteFunc(turn.sendingIDs, func(id int) bool { return slices.Contains(got.ids, id) })
 	turn.sentMaybe = turn.sentMaybe || got.maybe
 	turn.broken = turn.broken || got.lost
 	if !turn.reachedLocked() {

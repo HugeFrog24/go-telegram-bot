@@ -197,16 +197,17 @@ func (b *Bot) notOwn(k convKey, ids []int) []int {
 }
 
 // runningSentIDs is the messages the reply of conversation k's running turn
-// has gone out as so far (noteSent), a copy read under turnsMu, nil when no
-// turn runs there: a deletion of one is the bot's own, not of a reply it
-// holds no row of. Once the reply is filed its row stands for them; a part
-// deleted before then still takes the reply as it is filed (its tombstone,
-// discardIfDeleted).
+// has gone out as so far (noteSent), those of the part still being sent
+// with them, each from the moment its send returned (noteSending, R3-2), a
+// copy read under turnsMu, nil when no turn runs there: a deletion of one
+// is the bot's own, not of a reply it holds no row of. Once the reply is
+// filed its row stands for them; a part deleted before then still takes the
+// reply as it is filed (its tombstone, discardIfDeleted).
 func (b *Bot) runningSentIDs(k convKey) []int {
 	b.turnsMu.Lock()
 	defer b.turnsMu.Unlock()
 	if running := b.turns[k]; running != nil {
-		return slices.Clone(running.sentIDs)
+		return append(slices.Clone(running.sentIDs), running.sendingIDs...)
 	}
 	return nil
 }
