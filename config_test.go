@@ -422,8 +422,9 @@ func TestValidateConfig_AModelOfSpacesIsMissing(t *testing.T) { //NOSONAR go:S10
 	}
 }
 
-// I-5, R2-1 (h): a model with a space at its ends, or holding a control
-// character (Unicode's Cc: ESC, CR, LF, DEL, the C1 control U+009B), a
+// I-5, R2-1 (h), R3-4: a model with a space at its ends, or holding a
+// control character (Unicode's Cc: ESC, CR, LF, DEL, the C1 control
+// U+009B), a line or paragraph separator (Zl: U+2028; Zp: U+2029), a
 // format character (Cf: U+200B, the soft hyphen U+00AD), a variation
 // selector (Variation_Selector: U+FE0F, U+180B, U+E0100) or another
 // default-ignorable code point (Other_Default_Ignorable_Code_Point:
@@ -433,7 +434,7 @@ func TestValidateConfig_AModelOfSpacesIsMissing(t *testing.T) { //NOSONAR go:S10
 // holding the Braille blank U+2800, which shows as nothing but is none of
 // these.
 func TestValidateConfig_AModelThatShowsAsAnotherIsRefused(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	const kinds = "a control, format, variation-selector or default-ignorable character"
+	const kinds = "a control, line-separator, paragraph-separator, format, variation-selector or default-ignorable character"
 	for _, c := range []struct{ model, why string }{
 		{"claude-x ", "a space at its ends"},
 		{" claude-x", "a space at its ends"},
@@ -448,6 +449,8 @@ func TestValidateConfig_AModelThatShowsAsAnotherIsRefused(t *testing.T) { //NOSO
 		{"claude-haiku-4-5\ufe0f", kinds + " (U+FE0F)"},
 		{"claude\u180bhaiku", kinds + " (U+180B)"},
 		{"claude\U000e0100haiku", kinds + " (U+E0100)"},
+		{"claude-haiku-4-5\u2028INFO: forged", kinds + " (U+2028)"},
+		{"claude\u2029x", kinds + " (U+2029)"},
 	} {
 		config := BotConfig{ID: "edge_model", TelegramToken: "t-edge", Model: c.model, MessagePerHour: 5, MessagePerDay: 10}
 		err := validateConfig(&config, map[string]bool{}, map[string]bool{})

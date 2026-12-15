@@ -420,15 +420,18 @@ func loadConfigDir(dir string) ([]BotConfig, configsNotRun, error) {
 // invisible reports whether r is, by Go's unicode tables, a control
 // character (Unicode's general category Cc: ESC, CR, LF, DEL, the C1
 // controls such as U+009B), which can forge a log line or move the
-// terminal's cursor; a format character (Cf: U+200B, U+200D, U+FEFF, the
-// soft hyphen U+00AD, the bidi controls); a variation selector
-// (Variation_Selector: U+FE0F, U+180B, U+E0100); or another
-// default-ignorable code point (Other_Default_Ignorable_Code_Point: U+115F,
-// U+3164 and the like). Most of them show as nothing, though a few format
-// characters show (the Arabic number sign U+0600); and a few characters
-// that show as nothing are none of these (the Braille blank U+2800).
+// terminal's cursor; a line or paragraph separator (Zl: U+2028; Zp:
+// U+2029), at which some log viewers break a line; a format character
+// (Cf: U+200B, U+200D, U+FEFF, the soft hyphen U+00AD, the bidi controls);
+// a variation selector (Variation_Selector: U+FE0F, U+180B, U+E0100); or
+// another default-ignorable code point (Other_Default_Ignorable_Code_Point:
+// U+115F, U+3164 and the like). Most of them show as nothing, though a few
+// format characters show (the Arabic number sign U+0600); and a few
+// characters that show as nothing are none of these (the Braille blank
+// U+2800).
 func invisible(r rune) bool {
-	return unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) ||
+	return unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) ||
+		unicode.Is(unicode.Cf, r) ||
 		unicode.Is(unicode.Variation_Selector, r) || unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r)
 }
 
@@ -530,17 +533,18 @@ func validateConfig(config *BotConfig, ids, tokens map[string]bool) error {
 	if strings.TrimSpace(config.Model) == "" {
 		return fmt.Errorf("missing 'model' field")
 	}
-	// A model with a space at its ends, or holding a control, format,
-	// variation-selector or default-ignorable character (invisible: Unicode's
-	// Cc, Cf, Variation_Selector and Other_Default_Ignorable_Code_Point),
-	// names no model the API knows, and in the log reads as one it may (most
-	// such characters show as nothing) or, holding a control character,
-	// forges a line (I-5).
+	// A model with a space at its ends, or holding a control, line-separator,
+	// paragraph-separator, format, variation-selector or default-ignorable
+	// character (invisible: Unicode's Cc, Zl, Zp, Cf, Variation_Selector and
+	// Other_Default_Ignorable_Code_Point), names no model the API knows, and
+	// in the log reads as one it may (most such characters show as nothing)
+	// or, holding a control character, forges a line, or, holding a line or
+	// paragraph separator, breaks one in some log viewers (I-5).
 	if config.Model != strings.TrimSpace(config.Model) {
 		return fmt.Errorf("invalid 'model' value %q: a space at its ends", config.Model)
 	}
 	if i := strings.IndexFunc(config.Model, invisible); i >= 0 {
-		return fmt.Errorf("invalid 'model' value %q: a control, format, variation-selector or default-ignorable character (%U)",
+		return fmt.Errorf("invalid 'model' value %q: a control, line-separator, paragraph-separator, format, variation-selector or default-ignorable character (%U)",
 			config.Model, []rune(config.Model[i:])[0])
 	}
 
