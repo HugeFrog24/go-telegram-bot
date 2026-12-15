@@ -3844,11 +3844,17 @@ var adminBotCommands = []models.BotCommand{
 	{Command: "set_model", Description: "Switch the AI model (admin/owner only). Usage: /set_model <model-id>"},
 }
 
+// registerAdminCommandsForUser sets the admin commands for telegramID's
+// chat, a failure logged, on ctx, its caller's, so the caller's end ends
+// the call, and within telegramInitTimeout, as setElevatedCommands sets
+// each at the start (I-2).
 func (b *Bot) registerAdminCommandsForUser(ctx context.Context, telegramID int64) {
 	allCommands := make([]models.BotCommand, 0, len(publicBotCommands)+len(adminBotCommands))
 	allCommands = append(allCommands, publicBotCommands...)
 	allCommands = append(allCommands, adminBotCommands...)
-	_, err := b.tgBot.SetMyCommands(ctx, &bot.SetMyCommandsParams{
+	callCtx, cancel := context.WithTimeout(ctx, telegramInitTimeout)
+	defer cancel()
+	_, err := b.tgBot.SetMyCommands(callCtx, &bot.SetMyCommandsParams{
 		Commands: allCommands,
 		Scope:    &models.BotCommandScopeChat{ChatID: telegramID},
 	})
@@ -4582,7 +4588,11 @@ func (b *Bot) markRowsIn(db *gorm.DB, k convKey, ids []uint, cond string, set ma
 	return db.Model(&Message{}).Where(scope, args...).Where("id IN ?", ids).Where("(" + cond + ")").Updates(set).Error
 }
 
-func (b *Bot) promoteUserToAdmin(promoterID, userToPromoteID int64) error {
+// promoteUserToAdmin makes userToPromoteID an admin, when promoterID may
+// promote, and sets their admin commands on ctx, its caller's
+// (registerAdminCommandsForUser). Only tests call it today: no command
+// promotes.
+func (b *Bot) promoteUserToAdmin(ctx context.Context, promoterID, userToPromoteID int64) error {
 	if !b.hasScope(promoterID, ScopeUserPromote) {
 		return errors.New("only admins or owners can promote users to admin")
 	}
@@ -4603,6 +4613,6 @@ func (b *Bot) promoteUserToAdmin(promoterID, userToPromoteID int64) error {
 		return err
 	}
 
-	b.registerAdminCommandsForUser(context.Background(), userToPromoteID)
+	b.registerAdminCommandsForUser(ctx, userToPromoteID)
 	return nil
 }

@@ -8,6 +8,8 @@ import (
 
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -158,7 +160,7 @@ func TestPromoteUserToAdmin(t *testing.T) {
 		t.Fatalf("Failed to create regular user: %v", err)
 	}
 
-	err = bot.promoteUserToAdmin(owner.TelegramID, regularUser.TelegramID)
+	err = bot.promoteUserToAdmin(context.Background(), owner.TelegramID, regularUser.TelegramID)
 	if err != nil {
 		t.Fatalf("Failed to promote user to admin: %v", err)
 	}
@@ -171,6 +173,50 @@ func TestPromoteUserToAdmin(t *testing.T) {
 	if promotedUser.Role.Name != "admin" {
 		t.Fatalf("Expected role 'admin', got '%s'", promotedUser.Role.Name)
 	}
+}
+
+// I-2: a promotion sets the new admin's commands on its caller's context
+// (the handler's), bounded by telegramInitTimeout: the call's context
+// carries the caller's values, has a deadline within that bound, and ends
+// as the caller's does.
+func TestPromoteUserToAdmin_ItsCommandsGoOnTheCallersContextBounded(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, tg := setupBotForTest(t, 123)
+	const target = int64(7777)
+	_, err := b.getOrCreateUser(target, "target", false)
+	require.NoError(t, err)
+	type callerKey struct{}
+	caller, cancel := context.WithCancel(context.WithValue(t.Context(), callerKey{}, "the handler's"))
+	defer cancel()
+	var (
+		calls    int
+		value    any
+		deadline time.Time
+		bounded  bool
+		ended    bool
+	)
+	tg.SetMyCommandsFunc = func(ctx context.Context, params *bot.SetMyCommandsParams) (bool, error) {
+		calls++
+		value = ctx.Value(callerKey{})
+		deadline, bounded = ctx.Deadline()
+		if scope, ok := params.Scope.(*models.BotCommandScopeChat); assert.True(t, ok) {
+			assert.Equal(t, target, scope.ChatID)
+		}
+		cancel() // the caller ends while the call runs
+		select {
+		case <-ctx.Done():
+			ended = true
+		case <-time.After(time.Second):
+		}
+		return true, nil
+	}
+	start := time.Now()
+	require.NoError(t, b.promoteUserToAdmin(caller, 123, target))
+	require.Equal(t, 1, calls)
+	assert.Equal(t, "the handler's", value, "the caller's context")
+	require.True(t, bounded, "a deadline")
+	assert.False(t, deadline.After(time.Now().Add(telegramInitTimeout)), "within telegramInitTimeout")
+	assert.False(t, deadline.Before(start.Add(telegramInitTimeout-time.Second)), "telegramInitTimeout, not less")
+	assert.True(t, ended, "the call ends as its caller does")
 }
 
 func TestGetOrCreateUser(t *testing.T) {

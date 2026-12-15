@@ -97,7 +97,8 @@ func logStartFailure(id string, err error) {
 // every one of them serves, so that no two of them answer each other's
 // businesses (L6), and what is known per model of its taking a
 // role:"system" message (systemProofs), so that a model is proven, sent a
-// canary or switched once for the process, whichever bot's call it was.
+// canary or switched once for the process, and its canaries back off for
+// the process, whichever bot's call it was.
 type processBots struct {
 	orphans *orphanSweep
 	peers   *peerRegistry

@@ -52,7 +52,7 @@ func TestPrune_APromotionDuringThePruneKeepsTheAdmin(t *testing.T) { //NOSONAR g
 	var promoted atomic.Bool
 	require.NoError(t, b.db.Callback().Delete().Before("gorm:begin_transaction").Register("test:promote_between", func(db *gorm.DB) {
 		if db.Statement.Table == "users" && promoted.CompareAndSwap(false, true) {
-			require.NoError(t, b.promoteUserToAdmin(123, target)) // the owner (123) promotes them now
+			require.NoError(t, b.promoteUserToAdmin(context.Background(), 123, target)) // the owner (123) promotes them now
 		}
 	}))
 	t.Cleanup(func() { _ = b.db.Callback().Delete().Remove("test:promote_between") })

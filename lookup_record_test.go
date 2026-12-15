@@ -971,7 +971,8 @@ func recordsInVoice(body []byte) []string {
 // (canaryParams) are apart: they take no request's number and no stream;
 // each gets canary when it has a status, else refuseSystem when it has
 // one, else a stream that begins (accepted), once canaryHold (when set)
-// is closed, or nothing if the canary ends first.
+// is closed, or nothing if the canary ends first (canariesCut counts
+// those).
 type srStub struct {
 	streams      [][]string
 	hold         int
@@ -987,6 +988,8 @@ type srStub struct {
 	mu          sync.Mutex
 	bodies      [][]byte
 	canaries    [][]byte
+	// cut is how many canaries ended while canaryHold held them.
+	cut int
 	// fallingBack: a request that held a system message was refused with a
 	// 400, and none that holds one has come since: the requests since are
 	// the fallback's retry and the rest of its call (the self-heal's
@@ -1087,6 +1090,9 @@ func (s *srStub) serveCanary(t *testing.T, w http.ResponseWriter, r *http.Reques
 		select {
 		case <-hold:
 		case <-r.Context().Done():
+			s.mu.Lock()
+			s.cut++
+			s.mu.Unlock()
 			return
 		}
 	}
@@ -1118,6 +1124,14 @@ func (s *srStub) canaryCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.canaries)
+}
+
+// canariesCut is how many canaries ended while canaryHold held them: their
+// requests' contexts ended (srStub).
+func (s *srStub) canariesCut() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cut
 }
 
 // isCanary reports whether body is a canary's (canaryParams): max_tokens 1

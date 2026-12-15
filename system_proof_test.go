@@ -221,7 +221,8 @@ func TestSystemProof_B4_AFailingInputCostsOneRequestATurn(t *testing.T) { //NOSO
 // the retry with the records in their replies, which is accepted, and the
 // model switches (the log line names it and what was proven). Any other
 // failure (a 500, a 429, an overload, a timeout): no fallback, no switch,
-// nothing learned, so the next such 400 sends a canary again.
+// nothing learned of the model; the canary backs off (I-26), so the next
+// such 400 within canaryBackOff sends none and gets no fallback either.
 func TestSystemProof_TheCanarysOutcomes(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	unrelated := refusalOf("an unrelated refusal")
 	failed := func(name string) []string {
@@ -296,12 +297,9 @@ func TestSystemProof_TheCanarysOutcomes(t *testing.T) { //NOSONAR go:S100 -- und
 			s.refuse[3] = unrelated
 			s.mu.Unlock()
 			proofTurns(t, b, 59, "again")
-			require.Equal(t, 4, s.requests())
-			want := 2 // a failed canary taught nothing: another one
-			if c.proven {
-				want = 1 // a proven model: none
-			}
-			assert.Equal(t, want, s.canaryCount())
+			require.Equal(t, 4, s.requests(), "no fallback retry")
+			assert.Equal(t, 1, s.canaryCount(), "a proven model: none; a failed canary's back-off: none")
+			assert.Zero(t, fallbackLogged(errs.String()))
 		})
 	}
 }
@@ -532,8 +530,8 @@ func TestSystemProof_AStoppedStarterLeavesTheCanaryToItsWaiters(t *testing.T) { 
 // Round 2 (scoped F9): a panic in the canary's send (here the test hook,
 // beforeCanary, panics once) is recovered and logged, the process going
 // on; the canary settles as failed, so neither call waiting on it hangs,
-// and neither falls back; the next 400 sends a new canary, which the model
-// accepts.
+// and neither falls back; once its back-off is over (I-26), the next 400
+// sends a new canary, which the model accepts.
 func TestSystemProof_APanickingCanarySettlesAsFailed(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	k, other := chatKey(ownerChat), chatKey(groupChatID)
 	refused := refusalOf("refused on its own")
@@ -541,6 +539,7 @@ func TestSystemProof_APanickingCanarySettlesAsFailed(t *testing.T) { //NOSONAR g
 	b, _ := srBot(t, k, s)
 	b.useModel(anthropic.ModelClaudeSonnet5_5)
 	errs := captureErrorsLocked(t)
+	clock := moveProofsClock(b.proofs)
 	release := make(chan struct{})
 	var canaries atomic.Int32
 	b.proofs.beforeCanary = func() {
@@ -568,9 +567,10 @@ func TestSystemProof_APanickingCanarySettlesAsFailed(t *testing.T) { //NOSONAR g
 	assert.Zero(t, s.canaryCount(), "the panicking canary sent nothing")
 	assert.False(t, b.proofs.isProven(anthropic.ModelClaudeSonnet5_5))
 
+	clock.Add(int64(canaryBackOff))
 	r := awaitCall(t, canaryCall(t.Context(), b, k, recordHistory(b, k, "again?")), 5*time.Second, "the next call")
 	require.Error(t, r.err)
-	assert.Equal(t, 1, s.canaryCount(), "the next 400 sends a new canary")
+	assert.Equal(t, 1, s.canaryCount(), "the next 400 after the back-off sends a new canary")
 	assert.True(t, b.proofs.isProven(anthropic.ModelClaudeSonnet5_5), "which the model accepts")
 }
 
@@ -604,8 +604,8 @@ func TestSystemProof_ACanaryRefusedAfterTheModelWasProvenFallsBackNever(t *testi
 
 // Scoped F3, m2: a canary answered 200 whose stream ends before it began
 // (no message_start) failed, as the state diagram says: nothing learned,
-// so no call falls back, the model is not proven, and the next 400 sends a
-// new canary.
+// so no call falls back and the model is not proven; the canary backs off
+// (I-26), so the next 400 sends none and is answered as it was.
 func TestSystemProof_ACanaryStreamThatEndsBeforeItBeganFailed(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	k := chatKey(ownerChat)
 	refused := refusalOf("refused on its own")
@@ -614,13 +614,14 @@ func TestSystemProof_ACanaryStreamThatEndsBeforeItBeganFailed(t *testing.T) { //
 	b.useModel(anthropic.ModelClaudeSonnet5_5)
 	errs := captureErrorsLocked(t)
 
-	for i, question := range []string{"and?", "and then?"} {
+	for _, question := range []string{"and?", "and then?"} {
 		r := awaitCall(t, canaryCall(t.Context(), b, k, recordHistory(b, k, question)), 5*time.Second, question)
 		require.Error(t, r.err, question)
 		assert.Contains(t, r.err.Error(), "refused on its own", "%s: its own error", question)
-		assert.Equal(t, i+1, s.canaryCount(), "%s: a canary each, the first having taught nothing", question)
+		assert.Equal(t, 1, s.canaryCount(), "%s: the first canary, the second backing off", question)
 	}
-	assert.Equal(t, 2, strings.Count(errs.String(), "the canary to claude-sonnet-5-5 failed (the stream ended before it began): no fallback"))
+	assert.Equal(t, 1, strings.Count(errs.String(), "the canary to claude-sonnet-5-5 failed (the stream ended before it began): no fallback"))
+	assert.Equal(t, 1, strings.Count(errs.String(), "the last canary to claude-sonnet-5-5 (none goes again within 10m0s of it) failed (the stream ended before it began): no fallback"))
 	assert.NotContains(t, errs.String(), "took one")
 	assert.False(t, b.proofs.isProven(anthropic.ModelClaudeSonnet5_5))
 	assert.Equal(t, 2, s.requests(), "no retry")
@@ -638,4 +639,163 @@ func TestSystemProof_AProvenModelIsNeverSwitched(t *testing.T) { //NOSONAR go:S1
 	assert.True(t, p.toReplies(anthropic.ModelClaudeOpus5_5), "unproven: switched")
 	assert.False(t, p.toReplies(anthropic.ModelClaudeOpus5_5), "once")
 	assert.True(t, p.isSwitched(anthropic.ModelClaudeOpus5_5))
+}
+
+// moveProofsClock makes p's back-off read off a clock the test moves
+// (systemProofs.monotonic), at 0 until the test adds to it.
+func moveProofsClock(p *systemProofs) *atomic.Int64 {
+	var now atomic.Int64
+	p.monotonic = func() time.Duration { return time.Duration(now.Load()) }
+	return &now
+}
+
+// I-2: the canary runs on the run of the bot whose call started it
+// (runContext), detached from that call: the bot's stop ends the canary's
+// request (the stub sees its context end), the canary failing at once, so
+// the call waiting on it gets no fallback and its own error. A call's own
+// end still leaves the canary to its waiters
+// (AStoppedStarterLeavesTheCanaryToItsWaiters).
+func TestSystemProof_ABotsStopEndsItsCanary(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	k := chatKey(ownerChat)
+	refused := refusalOf("refused on its own")
+	s := &srStub{hold: -1, canaryHold: make(chan struct{}), canary: systemRoleRefused, refuse: map[int]srRefusal{0: refused}, streams: [][]string{nil}}
+	b, _ := srBot(t, k, s)
+	t.Cleanup(func() { close(s.canaryHold) }) // before the stub's server closes, which waits for its requests
+	b.useModel(anthropic.ModelClaudeSonnet5_5)
+	errs := captureErrorsLocked(t)
+	run, stop := context.WithCancel(t.Context())
+	b.run.Store(&run) // the bot's run, as Start stores it
+
+	call := canaryCall(t.Context(), b, k, recordHistory(b, k, "and?"))
+	require.Eventually(t, func() bool { return s.requests() == 1 && s.canaryCount() == 1 }, 5*time.Second, 10*time.Millisecond)
+	time.Sleep(200 * time.Millisecond) // the call waits on the canary, which the stub holds
+	assert.Zero(t, s.canariesCut())
+	stop()
+	r := awaitCall(t, call, 5*time.Second, "the call waiting on the stopped bot's canary")
+	require.Error(t, r.err)
+	assert.Contains(t, r.err.Error(), "refused on its own", "the call's own error")
+	require.Eventually(t, func() bool { return s.canariesCut() == 1 }, 5*time.Second, 10*time.Millisecond, "the canary's request ended")
+	assert.Contains(t, errs.String(), "the canary to claude-sonnet-5-5 failed (")
+	assert.Contains(t, errs.String(), context.Canceled.Error())
+	assert.Zero(t, fallbackLogged(errs.String()))
+	assert.Equal(t, 1, s.requests(), "no fallback retry")
+	assert.False(t, b.proofs.isSwitched(anthropic.ModelClaudeSonnet5_5))
+}
+
+// I-26 (batch A's scoped F2, case a): a canary answered 529 backs the
+// model's canaries off. The 400s of the next two calls, within
+// canaryBackOff of it, send none: each is answered as that canary was, no
+// fallback and the call's own error, its line naming the last canary. A
+// second before the back-off ends, still none; once it has ended, the next
+// 400 sends a canary again.
+func TestSystemProof_ThreeRefusalsAfterAnOverloadedCanarySendOne(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	k := chatKey(ownerChat)
+	refused := refusalOf("refused on its own")
+	overloaded := srRefusal{status: 529, body: `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`}
+	refuse := map[int]srRefusal{}
+	for i := range 5 {
+		refuse[i] = refused
+	}
+	s := &srStub{hold: -1, canary: overloaded, refuse: refuse, streams: [][]string{nil}}
+	b, _ := srBot(t, k, s)
+	b.useModel(anthropic.ModelClaudeSonnet5_5)
+	errs := captureErrorsLocked(t)
+	clock := moveProofsClock(b.proofs)
+	ask := func(question string) {
+		t.Helper()
+		r := awaitCall(t, canaryCall(t.Context(), b, k, recordHistory(b, k, question)), 5*time.Second, question)
+		require.Error(t, r.err, question)
+		assert.Contains(t, r.err.Error(), "refused on its own", "%s: its own error", question)
+	}
+
+	for _, question := range []string{"and?", "and then?", "and after?"} {
+		ask(question)
+		assert.Equal(t, 1, s.canaryCount(), "%s: one canary for the three", question)
+	}
+	assert.Equal(t, 3, s.requests(), "no fallback retry")
+	assert.Equal(t, 1, strings.Count(errs.String(), "the canary to claude-sonnet-5-5 failed ("))
+	assert.Equal(t, 2, strings.Count(errs.String(), "the last canary to claude-sonnet-5-5 (none goes again within 10m0s of it) failed ("))
+	assert.Contains(t, errs.String(), "529")
+	assert.Zero(t, fallbackLogged(errs.String()))
+
+	clock.Add(int64(canaryBackOff - time.Second))
+	ask("a second before the end?")
+	assert.Equal(t, 1, s.canaryCount(), "within the back-off still")
+	clock.Add(int64(time.Second))
+	ask("and now?")
+	assert.Equal(t, 2, s.canaryCount(), "the back-off over: a canary again")
+	assert.Equal(t, 5, s.requests())
+	assert.False(t, b.proofs.isProven(anthropic.ModelClaudeSonnet5_5))
+}
+
+// I-26 (batch A's scoped F2, case b): a canary refused with a 400, then
+// the call's retry refused too (the sender's own input, not the system
+// message): the refusal is remembered through the back-off, so the next
+// call's 400 falls back at once, with no canary: two requests a call, its
+// own and the retry, as before HC2-1, not three. Nothing is switched.
+func TestSystemProof_ARefusedCanaryIsRememberedThroughItsBackOff(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	k := chatKey(ownerChat)
+	refused := refusalOf("refused on its own")
+	s := &srStub{hold: -1, canary: systemRoleRefused, refuse: map[int]srRefusal{0: refused, 1: refused, 2: refused, 3: refused}, streams: [][]string{nil}}
+	b, _ := srBot(t, k, s)
+	b.useModel(anthropic.ModelClaudeSonnet5_5)
+	errs := captureErrorsLocked(t)
+
+	for _, question := range []string{"and?", "and then?"} {
+		r := awaitCall(t, canaryCall(t.Context(), b, k, recordHistory(b, k, question)), 5*time.Second, question)
+		require.Error(t, r.err, question)
+		assert.Contains(t, r.err.Error(), "refused on its own", "%s: the retry's own error", question)
+	}
+	assert.Equal(t, 1, s.canaryCount(), "one canary, refused, for both calls")
+	require.Equal(t, 4, s.requests(), "each call: its request and the retry")
+	assert.NotContains(t, s.body(3), `"role":"system"`, "the second call's retry shows the record in its reply")
+	assert.Equal(t, 2, fallbackLogged(errs.String()))
+	assert.Contains(t, errs.String(), "the canary to claude-sonnet-5-5 was refused too (")
+	assert.Contains(t, errs.String(), "the last canary to claude-sonnet-5-5 (none goes again within 10m0s of it) was refused too (")
+	assert.False(t, b.proofs.isSwitched(anthropic.ModelClaudeSonnet5_5))
+	assert.False(t, b.proofs.isProven(anthropic.ModelClaudeSonnet5_5))
+}
+
+// I-26: the back-off is the process's, as the proofs are (main's bots
+// share them: processBots.newBot): a canary one bot's call sent, which
+// failed, answers the other bot's 400 within it, with no canary of its
+// own.
+func TestSystemProof_TheBackOffIsTheProcesss(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	template, _ := setupBotForTest(t, 123)
+	shared := newProcessBots(nil, configsNotRun{})
+	s := &srStub{hold: -1, canary: srRefusal{status: 529, body: `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`}, streams: [][]string{nil}}
+	url := s.serve(t)
+	var bots []*Bot
+	for _, id := range []string{"backoff-a", "backoff-b"} {
+		cfg := template.config
+		cfg.ID = id
+		b, err := shared.newBot(context.Background(), template.db, cfg, template.clock, template.tgBot)
+		require.NoError(t, err)
+		useAnthropicStub(b, &anthropicStub{url: url})
+		bots = append(bots, b)
+	}
+	errs := captureErrorsLocked(t)
+	model := anthropic.ModelClaudeSonnet5_5
+	for i, b := range bots {
+		assert.False(t, b.fallBack(t.Context(), chatKey(ownerChat), model, errors.New("refused on its own")), "bot %d: no fallback", i)
+		assert.Equal(t, 1, s.canaryCount(), "bot %d: one canary, the first bot's", i)
+	}
+	assert.Contains(t, errs.String(), "[backoff-a] a request to claude-sonnet-5-5")
+	assert.Contains(t, errs.String(), "[backoff-b] a request to claude-sonnet-5-5 holding a role:\"system\" message was refused (chat ")
+	assert.Contains(t, errs.String(), "the last canary to claude-sonnet-5-5 (none goes again within 10m0s of it) failed (")
+}
+
+// I-26: the back-off is read off the process's monotonic clock
+// (RealClock.Monotonic), as lookupShareClock is: newSystemProofs' clock
+// reads what it reads.
+func TestSystemProof_TheBackOffReadsTheProcesssMonotonicClock(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	p := newSystemProofs()
+	require.NotNil(t, p.monotonic)
+	time.Sleep(time.Millisecond)
+	before := RealClock{}.Monotonic()
+	got := p.monotonic()
+	after := RealClock{}.Monotonic()
+	assert.Positive(t, got)
+	assert.LessOrEqual(t, before, got)
+	assert.LessOrEqual(t, got, after)
 }

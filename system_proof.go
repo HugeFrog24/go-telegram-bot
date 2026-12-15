@@ -13,9 +13,15 @@ import (
 )
 
 // canaryTimeout bounds a canary (sendCanary): one that has not begun to
-// stream by then failed. It is the canary's only bound: the call that
-// started it does not end it (runCanary).
+// stream by then failed. The call that started it does not end it; the
+// stop of its bot does (runCanary).
 const canaryTimeout = 30 * time.Second
+
+// canaryBackOff is how long after a canary that did not take a system
+// message (refused or failed) no other goes to its model (canaryFor): a
+// 400 within it is answered as that canary was, with no request of its
+// own (fallBack; I-26).
+const canaryBackOff = 10 * time.Minute
 
 // canarySystemText is the role:"system" message of the canary
 // (canaryParams).
@@ -33,8 +39,13 @@ const canarySystemText = "This request checks that the model takes a role:\"syst
 //   - Before that, a 400 to a request holding a system message is not
 //     taken as a refusal of the system message by itself: the canary
 //     (sendCanary) decides, one per model at a time. It runs on its own
-//     (runCanary), bounded by timeout alone, so no call's end ends it, and
+//     (runCanary), on the run of the bot whose call started it, bounded by
+//     timeout, so no call's end ends it but that bot's stop does, and
 //     however it ends, a panic included, it settles.
+//   - A canary refused or failed backs off: for canaryBackOff after it no
+//     other goes to the model, and each 400 meanwhile is answered as that
+//     canary was, refused or failed (canaryFor). The process's bots share
+//     the back-off, as they share the rest.
 //   - A model is switched once its canary was refused with a 400 and the
 //     call's retry with the records in their replies then accepted: its
 //     requests show every record in its reply (recordsInReplies) from then
@@ -47,6 +58,10 @@ type systemProofs struct {
 	// beforeCanary, nil but in tests, runs as a canary starts, in its
 	// goroutine (runCanary): a test's way to make one panic.
 	beforeCanary func()
+	// monotonic is the clock the back-off is read off (canaryBackOff): the
+	// process's monotonic clock (RealClock.Monotonic), one for every bot,
+	// as the proofs are, and which no one sets; a clock tests move.
+	monotonic func() time.Duration
 }
 
 // systemProof is what systemProofs holds of one model.
@@ -55,6 +70,10 @@ type systemProof struct {
 	switched bool
 	// canary is the canary in flight to the model, nil when none.
 	canary *canaryRun
+	// last is the model's last canary, when it was refused or failed, and
+	// lastUntil the monotonic reading its back-off ends at (canaryBackOff).
+	last      *canaryRun
+	lastUntil time.Duration
 }
 
 // canaryRun is one canary: done is closed once outcome and err are set.
@@ -73,12 +92,13 @@ const (
 	// canaryRefused: a 400.
 	canaryRefused
 	// canaryFailed: anything else (a timeout, a 429, a 5xx, no
-	// connection, a panic): nothing learned.
+	// connection, the bot's stop, a panic): nothing learned of the model,
+	// whose canaries then back off (canaryBackOff).
 	canaryFailed
 )
 
 func newSystemProofs() *systemProofs {
-	return &systemProofs{models: map[anthropic.Model]*systemProof{}, timeout: canaryTimeout}
+	return &systemProofs{models: map[anthropic.Model]*systemProof{}, timeout: canaryTimeout, monotonic: RealClock{}.Monotonic}
 }
 
 // of is model's entry, made if it has none. Called under p.mu.
@@ -127,28 +147,37 @@ func (p *systemProofs) toReplies(model anthropic.Model) bool {
 	return true
 }
 
-// canaryFor is the canary in flight to model, and whether the caller is to
-// send it (start): true when none was in flight, which makes this one so.
-// At most one is in flight per model.
-func (p *systemProofs) canaryFor(model anthropic.Model) (run *canaryRun, start bool) {
+// canaryFor is the canary whose outcome answers a 400 to model: the one in
+// flight, else the last one while its back-off lasts (settled already:
+// earlier), else a new one, which the caller is to send (start) and which
+// is then the one in flight. At most one is in flight per model, and none
+// starts within canaryBackOff of one refused or failed.
+func (p *systemProofs) canaryFor(model anthropic.Model) (run *canaryRun, start, earlier bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	proof := p.of(model)
 	if proof.canary != nil {
-		return proof.canary, false
+		return proof.canary, false, false
+	}
+	if proof.last != nil && p.monotonic() < proof.lastUntil {
+		return proof.last, false, true
 	}
 	proof.canary = &canaryRun{done: make(chan struct{})}
-	return proof.canary, true
+	return proof.canary, true, false
 }
 
 // settle ends run, model's canary in flight, with its outcome: an accepted
-// canary proves the model. The next canary to model is a new one.
+// canary proves the model; one refused or failed is model's last, and
+// backs off (canaryBackOff) from now. The next canary to model is a new
+// one.
 func (p *systemProofs) settle(model anthropic.Model, run *canaryRun, outcome canaryOutcome, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	proof := p.of(model)
 	if outcome == canaryAccepted {
 		proof.proven = true
+	} else {
+		proof.last, proof.lastUntil = run, p.monotonic()+canaryBackOff
 	}
 	if proof.canary == run {
 		proof.canary = nil
@@ -165,45 +194,54 @@ func (p *systemProofs) settle(model anthropic.Model, run *canaryRun, outcome can
 // that ended while it waited for the canary: no fallback, and the call
 // fails with streamErr. Each outcome is logged. The canary in flight to
 // the model is the one every such call waits for; the call that finds none
-// starts one (runCanary), which goes on if that call ends, and waits for
-// it as every other call does: until it ends, or the call does.
+// starts one (runCanary), on its bot's run, which goes on if that call
+// ends, and waits for it as every other call does: until it ends, or the
+// call does. Within the back-off of the model's last canary, refused or
+// failed (canaryFor), no canary is sent: that one's outcome answers the
+// call at once, a refusal with the retry, a failure with none.
 func (b *Bot) fallBack(ctx context.Context, k convKey, model anthropic.Model, streamErr error) bool {
 	refused := fmt.Sprintf("[%s] a request to %s holding a role:\"system\" message was refused (chat %v): %v", b.config.ID, model, k, streamErr)
 	if b.proofs.isProven(model) {
 		ErrorLogger.Printf("%s; %s took one since the process started, so the refusal is the request's own: no fallback", refused, model)
 		return false
 	}
-	run, start := b.proofs.canaryFor(model)
+	run, start, earlier := b.proofs.canaryFor(model)
 	if start {
-		go b.runCanary(context.WithoutCancel(ctx), model, run)
+		go b.runCanary(b.runContext(), model, run)
 	}
-	select {
-	case <-run.done:
-	case <-ctx.Done():
-		ErrorLogger.Printf("%s; the call ended before the canary to %s came back: no fallback", refused, model)
-		return false
+	canary := "the canary to " + string(model)
+	if earlier { // settled already: no wait
+		canary = fmt.Sprintf("the last canary to %s (none goes again within %v of it)", model, canaryBackOff)
+	} else {
+		select {
+		case <-run.done:
+		case <-ctx.Done():
+			ErrorLogger.Printf("%s; the call ended before %s came back: no fallback", refused, canary)
+			return false
+		}
 	}
 	switch {
 	case run.outcome == canaryAccepted:
-		ErrorLogger.Printf("%s; the canary to %s took one, so the refusal is the request's own: no fallback", refused, model)
+		ErrorLogger.Printf("%s; %s took one, so the refusal is the request's own: no fallback", refused, canary)
 		return false
 	case run.outcome == canaryFailed:
-		ErrorLogger.Printf("%s; the canary to %s failed (%v): no fallback", refused, model, run.err)
+		ErrorLogger.Printf("%s; %s failed (%v): no fallback", refused, canary, run.err)
 		return false
 	case b.proofs.isProven(model):
-		ErrorLogger.Printf("%s; the canary to %s was refused, but %s took one since: no fallback", refused, model, model)
+		ErrorLogger.Printf("%s; %s was refused, but %s took one since: no fallback", refused, canary, model)
 		return false
 	}
-	ErrorLogger.Printf("%s; the canary to %s was refused too (%v): retrying once with the records in their replies", refused, model, run.err)
+	ErrorLogger.Printf("%s; %s was refused too (%v): retrying once with the records in their replies", refused, canary, run.err)
 	return true
 }
 
 // runCanary sends run, the canary in flight to model (sendCanary), in a
-// goroutine of its own, on ctx, which no call's end cancels
-// (context.WithoutCancel of the starting call's: its values alone), and
-// settles run however the send ends: a panic in it is recovered, logged
-// (logPanic) and settles run as failed, so no caller waits on it for good
-// and the next 400 sends a new canary. The process goes on.
+// goroutine of its own, on ctx, the run of the bot whose call started it
+// (runContext): no call's end cancels it, and the bot's stop does, the
+// canary then failed. It settles run however the send ends: a panic in it
+// is recovered, logged (logPanic) and settles run as failed, so no caller
+// waits on it for good; the model's canaries then back off as after any
+// failure (canaryBackOff). The process goes on.
 func (b *Bot) runCanary(ctx context.Context, model anthropic.Model, run *canaryRun) {
 	outcome, err := canaryFailed, errors.New("the canary panicked")
 	defer func() {
