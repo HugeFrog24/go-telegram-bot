@@ -1239,3 +1239,37 @@ func TestTelegramInit_AnAnswerOfTheWrongTypeIsTriedAgain(t *testing.T) { //NOSON
 	assert.Equal(t, 2, tg.callsOf("getMe"))
 	assert.Len(t, *waits, 1)
 }
+
+// R3-5 (scoped C5, its R8): a bot with no video block, whose getMe Telegram
+// refuses (a 401): its creation fails, and it gives back no grant of the
+// video gate's, having taken none, so the grants (unsandboxedGrants) are as
+// they were (AFailedCreationGivesItsGateGrantBack: one that took a grant).
+func TestTelegramInit_ARefusedStartWithNoVideoGivesBackNoGrant(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	tg := newTelegramStub(t)
+	tg.script("getMe", telegramRefusal(http.StatusUnauthorized, "Unauthorized", 0))
+	cfg := initTestConfig("init_no_grant")
+	require.Nil(t, cfg.Video)
+	before := unsandboxedGrants.Load()
+
+	_, _, err := startInit(t, cfg)
+	require.ErrorIs(t, err, bot.ErrorUnauthorized)
+	assert.Equal(t, before, unsandboxedGrants.Load(), "no grant taken, none given back")
+}
+
+// R3-5 (scoped N-3, its R5): a byte that is not UTF-8 is written escaped by
+// loggedError, as strconv.Quote writes it (\xff), never raw.
+func TestTelegramInit_AByteThatIsNotUTF8IsLoggedEscaped(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	assert.Equal(t, `a\xffb`, loggedError(errors.New("a\xffb")))
+}
+
+// R3-5 (scoped N-4, its R6): where two of the token's forms overlap at one
+// place, the longer is masked (tokenMasker sorts them longest first): a
+// token ending in a backslash, quoted (strconv.Quote doubles it), is masked
+// whole, no backslash of it left over.
+func TestTelegramInit_TheLongerFormWinsWhereTwoOverlap(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const token = `123:SECRETabcd\`
+	masked := tokenMasked{err: errors.New(`parse "http://h/bot123:SECRETabcd\\/getMe": bad`), token: token}
+	assert.Equal(t, `parse "http://h/bot***/getMe": bad`, masked.Error())
+}
