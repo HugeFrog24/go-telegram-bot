@@ -621,7 +621,7 @@ func TestSystemProof_ACanaryStreamThatEndsBeforeItBeganFailed(t *testing.T) { //
 		assert.Equal(t, 1, s.canaryCount(), "%s: the first canary, the second backing off", question)
 	}
 	assert.Equal(t, 1, strings.Count(errs.String(), "the canary to claude-sonnet-5-5 failed (the stream ended before it began): no fallback"))
-	assert.Equal(t, 1, strings.Count(errs.String(), "the last canary to claude-sonnet-5-5 (none goes again within 10m0s of it) failed (the stream ended before it began): no fallback"))
+	assert.Equal(t, 1, strings.Count(errs.String(), "this bot's last canary to claude-sonnet-5-5 (it sends none again within 10m0s of it) failed (the stream ended before it began): no fallback"))
 	assert.NotContains(t, errs.String(), "took one")
 	assert.False(t, b.proofs.isProven(anthropic.ModelClaudeSonnet5_5))
 	assert.Equal(t, 2, s.requests(), "no retry")
@@ -682,12 +682,13 @@ func TestSystemProof_ABotsStopEndsItsCanary(t *testing.T) { //NOSONAR go:S100 --
 	assert.False(t, b.proofs.isSwitched(anthropic.ModelClaudeSonnet5_5))
 }
 
-// I-26 (batch A's scoped F2, case a): a canary answered 529 backs the
-// model's canaries off. The 400s of the next two calls, within
-// canaryBackOff of it, send none: each is answered as that canary was, no
-// fallback and the call's own error, its line naming the last canary. A
-// second before the back-off ends, still none; once it has ended, the next
-// 400 sends a canary again.
+// I-26 (batch A's scoped F2, case a): a canary answered 529 backs its
+// bot's canaries to the model off (a failure backs off its own bot alone:
+// AFailedCanaryBacksOffItsOwnBotAlone). The 400s of the next two calls,
+// within canaryBackOff of it, send none: each is answered as that canary
+// was, no fallback and the call's own error, its line naming the bot's last
+// canary. A second before the back-off ends, still none; once it has ended,
+// the next 400 sends a canary again.
 func TestSystemProof_ThreeRefusalsAfterAnOverloadedCanarySendOne(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	k := chatKey(ownerChat)
 	refused := refusalOf("refused on its own")
@@ -714,7 +715,7 @@ func TestSystemProof_ThreeRefusalsAfterAnOverloadedCanarySendOne(t *testing.T) {
 	}
 	assert.Equal(t, 3, s.requests(), "no fallback retry")
 	assert.Equal(t, 1, strings.Count(errs.String(), "the canary to claude-sonnet-5-5 failed ("))
-	assert.Equal(t, 2, strings.Count(errs.String(), "the last canary to claude-sonnet-5-5 (none goes again within 10m0s of it) failed ("))
+	assert.Equal(t, 2, strings.Count(errs.String(), "this bot's last canary to claude-sonnet-5-5 (it sends none again within 10m0s of it) failed ("))
 	assert.Contains(t, errs.String(), "529")
 	assert.Zero(t, fallbackLogged(errs.String()))
 
@@ -756,33 +757,93 @@ func TestSystemProof_ARefusedCanaryIsRememberedThroughItsBackOff(t *testing.T) {
 	assert.False(t, b.proofs.isProven(anthropic.ModelClaudeSonnet5_5))
 }
 
-// I-26: the back-off is the process's, as the proofs are (main's bots
-// share them: processBots.newBot): a canary one bot's call sent, which
-// failed, answers the other bot's 400 within it, with no canary of its
-// own.
-func TestSystemProof_TheBackOffIsTheProcesss(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+// twoBotsOfAProcess is two bots of one process (processBots.newBot), whose
+// proofs they share, "backoff-a" and "backoff-b", each with an Anthropic
+// stub of its own (a and b): per-bot API keys (anthropic_api_key), as two
+// organisations' would be.
+func twoBotsOfAProcess(t *testing.T, a, b *srStub) (*Bot, *Bot) {
+	t.Helper()
 	template, _ := setupBotForTest(t, 123)
 	shared := newProcessBots(nil, configsNotRun{})
-	s := &srStub{hold: -1, canary: srRefusal{status: 529, body: `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`}, streams: [][]string{nil}}
-	url := s.serve(t)
 	var bots []*Bot
-	for _, id := range []string{"backoff-a", "backoff-b"} {
+	for i, s := range []*srStub{a, b} {
 		cfg := template.config
-		cfg.ID = id
-		b, err := shared.newBot(context.Background(), template.db, cfg, template.clock, template.tgBot)
+		cfg.ID = fmt.Sprintf("backoff-%c", 'a'+i)
+		made, err := shared.newBot(context.Background(), template.db, cfg, template.clock, template.tgBot)
 		require.NoError(t, err)
-		useAnthropicStub(b, &anthropicStub{url: url})
-		bots = append(bots, b)
+		useAnthropicStub(made, &anthropicStub{url: s.serve(t)})
+		bots = append(bots, made)
 	}
+	return bots[0], bots[1]
+}
+
+// R2-1 (g): a refused canary backs off the process (the proofs main's bots
+// share): bot a's canary, refused with a 400, answers bot b's 400 within
+// its back-off: b sends no canary, and falls back, from a's refusal.
+func TestSystemProof_ARefusedCanaryBacksOffEveryBotOfTheProcess(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	sa := &srStub{hold: -1, canary: systemRoleRefused, streams: [][]string{nil}}
+	sb := &srStub{hold: -1, canary: systemRoleRefused, streams: [][]string{nil}}
+	a, b := twoBotsOfAProcess(t, sa, sb)
 	errs := captureErrorsLocked(t)
 	model := anthropic.ModelClaudeSonnet5_5
-	for i, b := range bots {
-		assert.False(t, b.fallBack(t.Context(), chatKey(ownerChat), model, errors.New("refused on its own")), "bot %d: no fallback", i)
-		assert.Equal(t, 1, s.canaryCount(), "bot %d: one canary, the first bot's", i)
-	}
+	k := chatKey(ownerChat)
+
+	assert.True(t, a.fallBack(t.Context(), k, model, errors.New("refused")), "a: its canary refused, a falls back")
+	assert.Equal(t, 1, sa.canaryCount())
+	assert.True(t, b.fallBack(t.Context(), k, model, errors.New("refused")), "b falls back, from a's refusal")
+	assert.Zero(t, sb.canaryCount(), "b sends no canary")
 	assert.Contains(t, errs.String(), "[backoff-a] a request to claude-sonnet-5-5")
+	assert.Contains(t, errs.String(), "the canary to claude-sonnet-5-5 was refused too (")
 	assert.Contains(t, errs.String(), "[backoff-b] a request to claude-sonnet-5-5 holding a role:\"system\" message was refused (chat ")
-	assert.Contains(t, errs.String(), "the last canary to claude-sonnet-5-5 (none goes again within 10m0s of it) failed (")
+	assert.Contains(t, errs.String(), "the last canary to claude-sonnet-5-5 (none goes again within 10m0s of it) was refused too (")
+}
+
+// R2-1 (g), the blind review's P8 inverted: a failed canary backs off only
+// the bot whose canary it was. Bot a's canary fails (its key's 429): a's
+// next 400 within the back-off sends none and is answered from it, no
+// fallback; bot b's 400 sends b's own canary, which the model refuses, and
+// b falls back.
+func TestSystemProof_AFailedCanaryBacksOffItsOwnBotAlone(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	limited := srRefusal{status: http.StatusTooManyRequests,
+		body: `{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your organization's rate limit."}}`}
+	sa := &srStub{hold: -1, canary: limited, streams: [][]string{nil}}
+	sb := &srStub{hold: -1, canary: systemRoleRefused, streams: [][]string{nil}}
+	a, b := twoBotsOfAProcess(t, sa, sb)
+	errs := captureErrorsLocked(t)
+	model := anthropic.ModelClaudeSonnet5_5
+	k := chatKey(ownerChat)
+
+	assert.False(t, a.fallBack(t.Context(), k, model, errors.New("refused")), "a: its canary failed")
+	assert.False(t, a.fallBack(t.Context(), k, model, errors.New("refused")), "a, within its back-off")
+	assert.Equal(t, 1, sa.canaryCount(), "a's one canary")
+	assert.Contains(t, errs.String(), "[backoff-a] a request to claude-sonnet-5-5")
+	assert.Contains(t, errs.String(), "this bot's last canary to claude-sonnet-5-5 (it sends none again within 10m0s of it) failed (")
+
+	assert.True(t, b.fallBack(t.Context(), k, model, errors.New("refused")), "b's own canary refused: b falls back")
+	assert.Equal(t, 1, sb.canaryCount(), "b's own canary")
+	assert.Contains(t, errs.String(), "[backoff-b] a request to claude-sonnet-5-5 holding a role:\"system\" message was refused (chat ")
+	assert.Contains(t, errs.String(), "the canary to claude-sonnet-5-5 was refused too (")
+}
+
+// R2-1 (g), the blind review's P9 inverted: a canary that its own bot's stop
+// cut short (it fails at once) backs off no other bot: bot b's 400 sends
+// b's own canary, which the model refuses, and b falls back.
+func TestSystemProof_ACanaryItsBotsStopCutBacksOffNoOtherBot(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	sa := &srStub{hold: -1, canary: systemRoleRefused, streams: [][]string{nil}}
+	sb := &srStub{hold: -1, canary: systemRoleRefused, streams: [][]string{nil}}
+	a, b := twoBotsOfAProcess(t, sa, sb)
+	errs := captureErrorsLocked(t)
+	run, stop := context.WithCancel(context.Background())
+	stop()
+	a.run.Store(&run) // a's run, ended: the bot stopped
+	model := anthropic.ModelClaudeSonnet5_5
+	k := chatKey(ownerChat)
+
+	assert.False(t, a.fallBack(t.Context(), k, model, errors.New("refused")), "a: its canary cut short")
+	assert.Zero(t, sa.canaryCount(), "the stopped bot's canary reaches nothing")
+	assert.Contains(t, errs.String(), context.Canceled.Error())
+	assert.True(t, b.fallBack(t.Context(), k, model, errors.New("refused")), "b's own canary refused: b falls back")
+	assert.Equal(t, 1, sb.canaryCount(), "b's own canary")
 }
 
 // I-26: the back-off is read off the process's monotonic clock

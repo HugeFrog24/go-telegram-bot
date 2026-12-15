@@ -426,7 +426,8 @@ func loadConfigDir(dir string) ([]BotConfig, configsNotRun, error) {
 // selector (U+FE0F) or the Braille blank U+2800, which show as nothing,
 // are not among them.
 func invisible(r rune) bool {
-	return unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r)
+	return unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) ||
+		unicode.Is(unicode.Variation_Selector, r) || unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r)
 }
 
 // logConfigAdvisories emits non-fatal boot-time notes about settings that are
@@ -535,7 +536,8 @@ func validateConfig(config *BotConfig, ids, tokens map[string]bool) error {
 		return fmt.Errorf("invalid 'model' value %q: a space at its ends", config.Model)
 	}
 	if i := strings.IndexFunc(config.Model, invisible); i >= 0 {
-		return fmt.Errorf("invalid 'model' value %q: a format or default-ignorable character (%U)", config.Model, []rune(config.Model[i:])[0])
+		return fmt.Errorf("invalid 'model' value %q: a control, format, variation-selector or default-ignorable character (%U)",
+			config.Model, []rune(config.Model[i:])[0])
 	}
 
 	switch config.Thinking {

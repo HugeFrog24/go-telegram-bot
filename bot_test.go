@@ -200,10 +200,11 @@ func onPath(t *testing.T) {
 }
 
 // HC2-80 (I-4): "video watching on" is logged once the gate turns video
-// on, from the bot's creation (resolveVideo), never at load, before the
-// gate has run: a config with a video block, loaded, then created with no
-// ffmpeg on PATH (the tool lookup's seam), logs the gate's off line and not
-// it; the same config created with its gate passing logs it, once.
+// on, by the bot's creation once it has succeeded (NewBot; R2-1 (d)), never
+// at load, before the gate has run: a config with a video block, loaded,
+// then created with no ffmpeg on PATH (the tool lookup's seam), logs the
+// gate's off line and not it; the same config created with its gate
+// passing logs it, once.
 func TestNewBot_VideoWatchingOnIsLoggedOnceTheGateTurnsItOn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	const on = "[video_on_bot] video watching on: lookups are narrated only on models that write progress notes"
 	dir := t.TempDir()

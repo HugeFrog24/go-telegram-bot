@@ -538,7 +538,6 @@ func resolveVideo(config *BotConfig, install string) (*VideoConfig, bool) {
 	}
 	logSandbox(config.ID, noSandbox == nil, report)
 	logVideoJobs()
-	InfoLogger.Printf("[%s] video watching on: lookups are narrated only on models that write progress notes", config.ID)
 	video := config.Video.withDefaults()
 	return &video, granted
 }
@@ -770,6 +769,9 @@ func NewBot(ctx context.Context, db *gorm.DB, config BotConfig, clock Clock, tgC
 		b.tgBot = tgClient
 	}
 
+	if b.video != nil { // the creation has succeeded: the bot runs with video
+		InfoLogger.Printf("[%s] video watching on: lookups are narrated only on models that write progress notes", config.ID)
+	}
 	return b, nil
 }
 
@@ -3862,14 +3864,15 @@ func (b *Bot) registerAdminCommandsForUser(ctx context.Context, telegramID int64
 		Scope:    &models.BotCommandScopeChat{ChatID: telegramID},
 	})
 	if err != nil {
-		ErrorLogger.Printf("Failed to register admin commands for user %d: %v", telegramID, err)
+		ErrorLogger.Printf("[%s] Failed to register admin commands for user %d: %s", b.config.ID, telegramID,
+			loggedError(tokenMasked{err: err, token: b.config.TelegramToken}))
 	}
 }
 
 // setElevatedCommands sets the admin commands for each of users who is the
 // owner or may set the model, once each, a failure logged, each call within
 // telegramInitTimeout and ended by ctx's end (initTelegramBot's).
-func setElevatedCommands(ctx context.Context, tgBot TelegramClient, users []User) {
+func setElevatedCommands(ctx context.Context, tgBot TelegramClient, users []User, id, token string) {
 	allCommands := make([]models.BotCommand, 0, len(publicBotCommands)+len(adminBotCommands))
 	allCommands = append(allCommands, publicBotCommands...)
 	allCommands = append(allCommands, adminBotCommands...)
@@ -3886,8 +3889,12 @@ func setElevatedCommands(ctx context.Context, tgBot TelegramClient, users []User
 			Scope:    &models.BotCommandScopeChat{ChatID: u.TelegramID},
 		})
 		cancel()
+		if ctx.Err() != nil {
+			return // the stop: no line for this call, which it ended, nor for the users not reached
+		}
 		if err != nil {
-			ErrorLogger.Printf("Warning: could not set admin commands for user %d: %v", u.TelegramID, err)
+			ErrorLogger.Printf("[%s] Warning: could not set admin commands for user %d: %s", id, u.TelegramID,
+				loggedError(tokenMasked{err: err, token: token}))
 		}
 	}
 }
@@ -3964,7 +3971,7 @@ func initTelegramBot(ctx context.Context, token string, b *Bot) (TelegramClient,
 	})
 	if err != nil {
 		if !errors.Is(err, errStartStopped) {
-			ErrorLogger.Printf("Error setting default bot commands: %v", err)
+			ErrorLogger.Printf("[%s] Error setting default bot commands: %s", b.config.ID, loggedError(err))
 		}
 		return nil, err
 	}
@@ -3976,7 +3983,7 @@ func initTelegramBot(ctx context.Context, token string, b *Bot) (TelegramClient,
 	if err := b.db.Preload("Role.Scopes").Where("bot_id = ?", b.botID).Find(&allUsers).Error; err != nil {
 		ErrorLogger.Printf("Warning: could not query users for command scoping: %v", err)
 	} else {
-		setElevatedCommands(ctx, tgBot, allUsers)
+		setElevatedCommands(ctx, tgBot, allUsers, b.config.ID, b.config.TelegramToken)
 	}
 	if ctx.Err() != nil {
 		return nil, fmt.Errorf("%w (setting the elevated users' commands)", errStartStopped)

@@ -74,13 +74,27 @@ type systemProof struct {
 	// lastUntil the monotonic reading its back-off ends at (canaryBackOff).
 	last      *canaryRun
 	lastUntil time.Duration
+	// failed holds, by the identifier of the bot whose call started it,
+	// each bot's last canary to the model that failed, until its back-off
+	// ends: a failure is often its bot's own (its key's 429, its timeout, its
+	// stop), so it backs off that bot alone (canaryFor).
+	failed map[string]failedCanary
+}
+
+// failedCanary is a bot's last canary to a model that failed (run), and the
+// monotonic reading its back-off ends at (canaryBackOff).
+type failedCanary struct {
+	run   *canaryRun
+	until time.Duration
 }
 
 // canaryRun is one canary: done is closed once outcome and err are set.
+// bot is the identifier of the bot whose call started it (canaryFor).
 type canaryRun struct {
 	done    chan struct{}
 	outcome canaryOutcome
 	err     error
+	bot     string
 }
 
 // canaryOutcome is how a canary ended.
@@ -105,7 +119,7 @@ func newSystemProofs() *systemProofs {
 func (p *systemProofs) of(model anthropic.Model) *systemProof {
 	proof := p.models[model]
 	if proof == nil {
-		proof = &systemProof{}
+		proof = &systemProof{failed: map[string]failedCanary{}}
 		p.models[model] = proof
 	}
 	return proof
@@ -152,7 +166,7 @@ func (p *systemProofs) toReplies(model anthropic.Model) bool {
 // earlier), else a new one, which the caller is to send (start) and which
 // is then the one in flight. At most one is in flight per model, and none
 // starts within canaryBackOff of one refused or failed.
-func (p *systemProofs) canaryFor(model anthropic.Model) (run *canaryRun, start, earlier bool) {
+func (p *systemProofs) canaryFor(model anthropic.Model, bot string) (run *canaryRun, start, earlier bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	proof := p.of(model)
@@ -162,7 +176,10 @@ func (p *systemProofs) canaryFor(model anthropic.Model) (run *canaryRun, start, 
 	if proof.last != nil && p.monotonic() < proof.lastUntil {
 		return proof.last, false, true
 	}
-	proof.canary = &canaryRun{done: make(chan struct{})}
+	if failed, ok := proof.failed[bot]; ok && p.monotonic() < failed.until {
+		return failed.run, false, true
+	}
+	proof.canary = &canaryRun{done: make(chan struct{}), bot: bot}
 	return proof.canary, true, false
 }
 
@@ -174,10 +191,13 @@ func (p *systemProofs) settle(model anthropic.Model, run *canaryRun, outcome can
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	proof := p.of(model)
-	if outcome == canaryAccepted {
+	switch outcome {
+	case canaryAccepted:
 		proof.proven = true
-	} else {
+	case canaryRefused:
 		proof.last, proof.lastUntil = run, p.monotonic()+canaryBackOff
+	default:
+		proof.failed[run.bot] = failedCanary{run: run, until: p.monotonic() + canaryBackOff}
 	}
 	if proof.canary == run {
 		proof.canary = nil
@@ -205,20 +225,23 @@ func (b *Bot) fallBack(ctx context.Context, k convKey, model anthropic.Model, st
 		ErrorLogger.Printf("%s; %s took one since the process started, so the refusal is the request's own: no fallback", refused, model)
 		return false
 	}
-	run, start, earlier := b.proofs.canaryFor(model)
+	run, start, earlier := b.proofs.canaryFor(model, b.config.ID)
 	if start {
 		go b.runCanary(b.runContext(), model, run)
 	}
 	canary := "the canary to " + string(model)
-	if earlier { // settled already: no wait
-		canary = fmt.Sprintf("the last canary to %s (none goes again within %v of it)", model, canaryBackOff)
-	} else {
+	switch {
+	case !earlier:
 		select {
 		case <-run.done:
 		case <-ctx.Done():
 			ErrorLogger.Printf("%s; the call ended before %s came back: no fallback", refused, canary)
 			return false
 		}
+	case run.outcome == canaryFailed: // earlier, so settled already: no wait
+		canary = fmt.Sprintf("this bot's last canary to %s (it sends none again within %v of it)", model, canaryBackOff)
+	default:
+		canary = fmt.Sprintf("the last canary to %s (none goes again within %v of it)", model, canaryBackOff)
 	}
 	switch {
 	case run.outcome == canaryAccepted:

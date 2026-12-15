@@ -7,11 +7,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-telegram/bot"
 	"github.com/stretchr/testify/assert"
@@ -529,4 +531,486 @@ func TestTelegramInit_AFailedCreationGivesItsGateGrantBack(t *testing.T) { //NOS
 		assert.True(t, b.videoOn())
 		assert.Equal(t, before+1, unsandboxedGrants.Load(), "the started bot keeps its grant")
 	})
+}
+
+// next makes method's next call answer with answer, whatever calls of it
+// came before.
+func (s *telegramStub) next(method string, answer http.HandlerFunc) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	script := s.scripts[method]
+	for len(script) < s.calls[method] {
+		script = append(script, nil) // a call made already: never answered from here
+	}
+	s.scripts[method] = append(script, answer)
+}
+
+// echoPage is a proxy's page, with status, that echoes the request's URL
+// as echo writes it.
+func echoPage(status int, echo func(*http.Request) string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		proxyPage(status, "<html><body>Blocked: "+echo(r)+"</body></html>")(w, r)
+	}
+}
+
+// R2-1 (a): tokenMasked masks the token, and its secret part (what follows
+// its first ':', when it holds 8 characters or more), each as written, as
+// strconv.Quote, url.PathEscape and url.QueryEscape write it, and as a
+// request's URL writes it in its path; never an empty form, so a token
+// that makes no URL (its URL form none) leaves the rest of the text as it
+// was.
+func TestTelegramInit_TheTokenIsMaskedInEveryFormAnErrorCanHoldIt(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, c := range []struct{ name, token, text, want string }{
+		{"as written", "123456:SECRETabcdefgh", "x /bot123456:SECRETabcdefgh/getMe y", "x /bot***/getMe y"},
+		{"query-escaped (a page's link)", "123456:SECRETabcdefgh",
+			"url=https%3A%2F%2Fapi.telegram.org%2Fbot123456%3ASECRETabcdefgh%2FgetMe", "url=https%3A%2F%2Fapi.telegram.org%2Fbot***%2FgetMe"},
+		{"the ':' escaped in lower case: the secret part", "123456:SECRETabcdefgh", "bot123456%3aSECRETabcdefgh/getMe", "bot123456%3a***/getMe"},
+		{"the ':' as an HTML entity: the secret part", "123456:SECRETabcdefgh", "bot123456&#58;SECRETabcdefgh", "bot123456&#58;***"},
+		{"a space, in a request's URL", "123:SECRET tail x", `Post "http://h/bot123:SECRET%20tail%20x/getMe": refused`, `Post "http://h/bot***/getMe": refused`},
+		{"a space, query-escaped", "123:SECRET tail x", "url=bot123%3ASECRET+tail+x%2FgetMe", "url=bot***%2FgetMe"},
+		{"a space, with the ':' escaped too (encodeURIComponent)", "123:SECRET tail x", "bot123%3ASECRET%20tail%20x%2FgetMe", "bot123%3A***%2FgetMe"},
+		{"a ',' and a space, in a request's URL", "123:SECRET,tail x", `Post "http://h/bot123:SECRET,tail%20x/getMe": refused`, `Post "http://h/bot***/getMe": refused`},
+		{"a ',' and a space, path-escaped", "123:SECRET,tail x", "page: 123:SECRET%2Ctail%20x", "page: ***"},
+		{"a quote, quoted", "123:SECRET\"quote", `parse "http://h/bot123:SECRET\"quote/getMe": bad`, `parse "http://h/bot***/getMe": bad`},
+		{"a quote, in a request's URL", "123:SECRET\"quote", `Post "http://h/bot123:SECRET%22quote/getMe": refused`, `Post "http://h/bot***/getMe": refused`},
+		{"a non-ASCII letter, in a request's URL", "123:SECRET\u00e9-tail", `Post "http://h/bot123:SECRET%C3%A9-tail/getMe": refused`, `Post "http://h/bot***/getMe": refused`},
+		{"a token that makes no URL, quoted", "123:SECRET\x7fno-url",
+			`parse "http://h/bot123:SECRET\x7fno-url/getMe": net/url: invalid control character in URL`,
+			`parse "http://h/bot***/getMe": net/url: invalid control character in URL`},
+		{"a secret part of 7: the whole token alone", "123:abcdefg", "abcdefg 123:abcdefg abcdefgh", "abcdefg *** abcdefgh"},
+		{"a secret part of 8: masked apart", "123:abcdefgh", "abcdefgh 123:abcdefgh", "*** ***"},
+		{"an empty secret part", "123:", "x 123: y", "x *** y"},
+		{"no ':'", "SECRETnocolon", "a SECRETnocolon b", "a *** b"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			masked := tokenMasked{err: errors.New(c.text), token: c.token}
+			assert.Equal(t, c.want, masked.Error())
+		})
+	}
+}
+
+// R2-1 (a), the scoped review's P1 inverted: a token that a URL's path
+// escapes (a space in it, as a pasted config can hold, a non-ASCII letter,
+// a quote; a ',' and a space, which url.PathEscape writes otherwise than
+// the URL does) is masked in each retry's line, where net/http's
+// *url.Error quotes the URL, escaped, past go-telegram's mask (the token as
+// written): no line carries the token or its secret part in any form.
+func TestTelegramInit_AnEscapedTokenIsMaskedInEachRetrysLine(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := l.Addr().String()
+	require.NoError(t, l.Close()) // a refused connection: a net.Error, tried again
+	prev := telegramInitOptions
+	telegramInitOptions = []bot.Option{bot.WithServerURL("http://" + addr)}
+	t.Cleanup(func() { telegramInitOptions = prev })
+	for _, token := range []string{"123:SECRET tail", "123:SECRETx ", "123:SECRET\u00e9-tail", "123:SECRET\"quote", "123:SECRET,tail x"} {
+		t.Run(token, func(t *testing.T) {
+			warned := captureWarnings(t)
+			waits := 0
+			prevWait := telegramInitWait
+			telegramInitWait = func(context.Context, time.Duration) bool { waits++; return waits < 2 } // the 2nd wait ends the creation
+			t.Cleanup(func() { telegramInitWait = prevWait })
+			cfg := initTestConfig("init_escaped")
+			cfg.TelegramToken = token
+
+			_, _, err := startInit(t, cfg)
+			require.ErrorIs(t, err, errStartStopped)
+			require.Equal(t, 2, strings.Count(warned.String(), "[init_escaped] Telegram init: getMe failed (attempt "), warned.String())
+			assert.Contains(t, warned.String(), "/bot***/getMe", "the URL, its token masked")
+			assert.NotContains(t, warned.String(), "SECRET", "no line carries the token")
+			assert.NotContains(t, err.Error(), "SECRET")
+		})
+	}
+}
+
+// R2-1 (a), the blind review's P1 inverted: a proxy's page that echoes the
+// request's URL percent-encoded (a "request access" link: the token's ':'
+// escaped, %3A, or %3a), or its ':' written otherwise, shows no part of the
+// token in the retry's line.
+func TestTelegramInit_APageThatEchoesTheURLEscapedShowsNoToken(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const secret = "SECRETpart_ABCdef-123"
+	for name, echo := range map[string]func(*http.Request) string{
+		"query-escaped": func(r *http.Request) string { return url.QueryEscape("https://api.telegram.org" + r.URL.Path) },
+		"its escapes in lower case": func(r *http.Request) string {
+			return strings.NewReplacer("%3A", "%3a", "%2F", "%2f").Replace(url.QueryEscape("https://api.telegram.org" + r.URL.Path))
+		},
+		"its ':' as an HTML entity": func(r *http.Request) string { return strings.ReplaceAll(r.URL.Path, ":", "&#58;") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			warned := captureWarnings(t)
+			tg := newTelegramStub(t)
+			tg.script("getMe", echoPage(http.StatusForbidden, echo))
+			waits := recordInitWaits(t)
+			cfg := initTestConfig("init_echo")
+			cfg.TelegramToken = "123456:" + secret
+
+			_, _, err := startInit(t, cfg)
+			require.NoError(t, err)
+			require.Len(t, *waits, 1)
+			assert.Contains(t, warned.String(), "[init_echo] Telegram init: getMe failed (attempt 1): ")
+			assert.NotContains(t, warned.String(), secret, "no part of the token")
+		})
+	}
+}
+
+// R2-1 (a), the blind review's P2 inverted: a token with a space at its end
+// (a pasted token), its connection reset twice: neither failed try's line
+// carries it, net/http's *url.Error writing it escaped (%20).
+func TestTelegramInit_ATokenWithATrailingSpaceIsMaskedOnAReset(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const secret = "SECRETtrailing_space"
+	warned := captureWarnings(t)
+	tg := newTelegramStub(t)
+	tg.script("getMe", cutConnection, cutConnection)
+	waits := recordInitWaits(t)
+	cfg := initTestConfig("init_space")
+	cfg.TelegramToken = "123456:" + secret + " "
+
+	_, _, err := startInit(t, cfg)
+	require.NoError(t, err, "the stub answers getMe once the resets are over")
+	require.Len(t, *waits, 2)
+	assert.Equal(t, 2, strings.Count(warned.String(), "[init_space] Telegram init: getMe failed (attempt "))
+	assert.NotContains(t, warned.String(), secret)
+}
+
+// R2-1 (b): the lines that say an admin's commands were not set mask the
+// token: a page that echoes the request's URL, which go-telegram's error
+// quotes, answers an elevated user's setMyCommands at the start (the blind
+// review's P3 inverted), and a promoted user's.
+func TestTelegramInit_TheAdminCommandsLinesShowNoToken(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const secret = "SECRETelevated_0123456789"
+	echo := echoPage(http.StatusForbidden, func(r *http.Request) string { return r.URL.Path })
+	t.Run("an elevated user's, at the start", func(t *testing.T) {
+		errs := captureErrors(t)
+		tg := newTelegramStub(t)
+		tg.script("setMyCommands", func(w http.ResponseWriter, _ *http.Request) { telegramOK(w, `true`) }, echo)
+		_ = recordInitWaits(t)
+		cfg := initTestConfig("init_elevated")
+		cfg.TelegramToken = "123456:" + secret
+
+		_, b, err := startInit(t, cfg)
+		require.NoError(t, err)
+		require.NotNil(t, b)
+		assert.Contains(t, errs.String(), "[init_elevated] Warning: could not set admin commands for user 1: ")
+		assert.Contains(t, errs.String(), "/bot***/setMyCommands")
+		assert.NotContains(t, errs.String(), secret)
+	})
+	t.Run("a promoted user's", func(t *testing.T) {
+		errs := captureErrors(t)
+		tg := newTelegramStub(t)
+		_ = recordInitWaits(t)
+		cfg := initTestConfig("init_promoted")
+		cfg.TelegramToken = "123456:" + secret
+		_, b, err := startInit(t, cfg)
+		require.NoError(t, err)
+		tg.next("setMyCommands", echo)
+
+		b.registerAdminCommandsForUser(t.Context(), 7777)
+		assert.Contains(t, errs.String(), "[init_promoted] Failed to register admin commands for user 7777: ")
+		assert.Contains(t, errs.String(), "/bot***/setMyCommands")
+		assert.NotContains(t, errs.String(), secret)
+	})
+}
+
+// jsonAnswer is an answer of status whose body is body, as JSON.
+func jsonAnswer(status int, body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}
+}
+
+// R2-1 (c): a 408 or a 429 status may pass, whatever its body: a
+// gateway's own JSON (the scoped review's P2 and the blind review's P4
+// inverted), or its page, is tried again, after the backoff, and the bot
+// starts. Telegram's refusal (400 to 404) under such a status still ends
+// the start at once: the typed refusals come first.
+func TestTelegramInit_A408OrA429IsTriedAgainWhateverItsBody(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, status := range []int{http.StatusRequestTimeout, http.StatusTooManyRequests} {
+		for name, answer := range map[string]http.HandlerFunc{
+			"a gateway's JSON": jsonAnswer(status, `{"message":"API rate limit exceeded"}`),
+			"an empty object":  jsonAnswer(status, `{}`),
+			"a page":           proxyPage(status, "<html><body>Slow down</body></html>"),
+		} {
+			t.Run(fmt.Sprintf("%d, %s", status, name), func(t *testing.T) {
+				warned := captureWarnings(t)
+				tg := newTelegramStub(t)
+				tg.script("getMe", answer)
+				waits := recordInitWaits(t)
+				cfg := initTestConfig("init_408_429")
+
+				shared, b, err := startInit(t, cfg)
+				require.NoError(t, err)
+				assert.Equal(t, "stub_bot", b.username)
+				assert.Equal(t, 2, tg.callsOf("getMe"))
+				require.Len(t, *waits, 1)
+				assertBackoff(t, (*waits)[0], 1)
+				assert.Contains(t, warned.String(), "[init_408_429] Telegram init: getMe failed (attempt 1): ")
+				assert.False(t, shared.orphans.failedToStart(cfg.ID))
+			})
+		}
+		for _, code := range []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound} {
+			t.Run(fmt.Sprintf("%d, Telegram's %d", status, code), func(t *testing.T) {
+				_ = captureWarnings(t)
+				tg := newTelegramStub(t)
+				tg.script("getMe", jsonAnswer(status, fmt.Sprintf(`{"ok":false,"error_code":%d,"description":"refused"}`, code)))
+				waits := recordInitWaits(t)
+				cfg := initTestConfig("init_408_429_refused")
+
+				shared, _, err := startInit(t, cfg)
+				require.Error(t, err)
+				assert.Equal(t, 1, tg.callsOf("getMe"), "one attempt")
+				assert.Empty(t, *waits)
+				assert.True(t, shared.orphans.failedToStart(cfg.ID))
+			})
+		}
+	}
+}
+
+// R2-1 (c), a pin of what was: a gateway's other answers that are JSON end
+// the start, as a refusal does: a 403, and a 200 that is not Telegram's
+// answer ({}, null, or Telegram's shape with a 5xx code under an HTTP 200:
+// the blind review's P13). go-telegram gives them no type; the status is
+// all that is read.
+func TestTelegramInit_AGatewaysOtherJSONEndsTheStart(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for name, answer := range map[string]http.HandlerFunc{
+		"403":          jsonAnswer(http.StatusForbidden, `{"error":"blocked by policy"}`),
+		"200 {}":       jsonAnswer(http.StatusOK, `{}`),
+		"200 null":     jsonAnswer(http.StatusOK, `null`),
+		"200, a 502":   jsonAnswer(http.StatusOK, `{"ok":false,"error_code":502,"description":"Bad Gateway"}`),
+		"200, a 408":   jsonAnswer(http.StatusOK, `{"ok":false,"error_code":408,"description":"Request Timeout"}`),
+		"403, a 5xx's": jsonAnswer(http.StatusForbidden, `{"ok":false,"error_code":503,"description":"Service Unavailable"}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			warned := captureWarnings(t)
+			tg := newTelegramStub(t)
+			tg.script("getMe", answer)
+			waits := recordInitWaits(t)
+			cfg := initTestConfig("init_gateway_json")
+
+			shared, b, err := startInit(t, cfg)
+			require.Error(t, err)
+			assert.Nil(t, b)
+			assert.Equal(t, 1, tg.callsOf("getMe"), "one attempt")
+			assert.Empty(t, *waits)
+			assert.NotContains(t, warned.String(), "trying again")
+			assert.True(t, shared.orphans.failedToStart(cfg.ID), "failed for good")
+		})
+	}
+}
+
+// R2-1 (d), the scoped review's P6 inverted: "video watching on" is logged
+// once the bot's creation has succeeded, not by the gate: a bot whose gate
+// passes, then whose getMe is refused (a 401), or whose start the process's
+// stop ends during the init, does not log it.
+func TestTelegramInit_VideoWatchingOnIsNotLoggedForABotThatDoesNotStart(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	t.Run("a 401 from getMe", func(t *testing.T) {
+		logged := captureInfoLocked(t)
+		cfg := initTestConfig("init_video_401")
+		cfg.Video = grantingVideo(t, nil)
+		tg := newTelegramStub(t)
+		tg.script("getMe", telegramRefusal(http.StatusUnauthorized, "Unauthorized", 0))
+
+		_, err := NewBot(context.Background(), setupTestDB(t), cfg, &MockClock{currentTime: time.Now()}, nil)
+		require.ErrorIs(t, err, bot.ErrorUnauthorized)
+		assert.NotContains(t, logged.String(), "video watching on")
+	})
+	t.Run("a stop during the init", func(t *testing.T) {
+		logged := captureInfoLocked(t)
+		_ = captureWarningsLocked(t)
+		cfg := initTestConfig("init_video_stop")
+		cfg.Video = grantingVideo(t, nil)
+		tg := newTelegramStub(t)
+		arrived := make(chan struct{})
+		tg.script("getMe", holdAnswer(t, arrived))
+		db := setupTestDB(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := NewBot(ctx, db, cfg, &MockClock{currentTime: time.Now()}, nil)
+			done <- err
+		}()
+		select {
+		case <-arrived:
+		case <-time.After(10 * time.Second):
+			t.Fatal("getMe never arrived")
+		}
+		cancel()
+		require.ErrorIs(t, awaitStart(t, done, 10*time.Second), errStartStopped)
+		assert.NotContains(t, logged.String(), "video watching on")
+	})
+}
+
+// retryLineErrors is the error each retry line of the Telegram init in
+// logged writes, one a line.
+func retryLineErrors(t *testing.T, logged string) []string {
+	t.Helper()
+	var errs []string
+	for line := range strings.SplitSeq(strings.TrimSuffix(logged, "\n"), "\n") {
+		_, rest, ok := strings.Cut(line, " failed (attempt ")
+		require.True(t, ok, "a retry line: %q", line)
+		_, rest, ok = strings.Cut(rest, "): ")
+		require.True(t, ok, "a retry line: %q", line)
+		i := strings.LastIndex(rest, "; trying again in ")
+		require.GreaterOrEqual(t, i, 0, "a retry line: %q", line)
+		errs = append(errs, rest[:i])
+	}
+	return errs
+}
+
+// R2-1 (e), the blind review's P12 inverted: a page that is not Telegram's
+// JSON (a captive portal's, 100 KiB, a new line in it that would start a
+// forged line) answered three times gives three retry lines, one each, its
+// error written escaped (\n) and cut to 1 KiB, a note after it.
+func TestTelegramInit_APageIsLoggedCutAndOnOneLine(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const forged = "INFO: 2026/12/15 10:00:00 main.go:1: [other_bot] forged line"
+	warned := captureWarnings(t)
+	tg := newTelegramStub(t)
+	page := "<html><body>Sign in\n" + forged + "\r\n\x1b[2K" + strings.Repeat("x", 100<<10) + "</body></html>"
+	tg.script("getMe", proxyPage(http.StatusOK, page), proxyPage(http.StatusOK, page), proxyPage(http.StatusOK, page))
+	waits := recordInitWaits(t)
+
+	_, _, err := startInit(t, initTestConfig("init_page"))
+	require.NoError(t, err)
+	require.Len(t, *waits, 3)
+	errs := retryLineErrors(t, warned.String())
+	require.Len(t, errs, 3, "a line a try")
+	for _, e := range errs {
+		assert.True(t, strings.HasSuffix(e, " … (cut)"), "the note: %q", e)
+		assert.LessOrEqual(t, len(strings.TrimSuffix(e, " … (cut)")), 1<<10, "1 KiB at most")
+		assert.Contains(t, e, `Sign in\n`+forged+`\r\n\x1b[2K`, "its control characters escaped")
+	}
+	assert.NotContains(t, warned.String(), "\n"+forged)
+	assert.Less(t, warned.Len(), 3*2048, "three lines of 2 KiB at most")
+}
+
+// R2-1 (e): the token is masked before the error is cut, so a page that
+// echoes it across the 1 KiB mark shows no part of it.
+func TestTelegramInit_ATokenAtTheCutShowsNoPartOfIt(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const token = "123456:SECRETstraddle_0123456789abcdefghij"
+	warned := captureWarnings(t)
+	tg := newTelegramStub(t)
+	prefix := "error decode response body for method getMe, "
+	pad := strings.Repeat("y", 1<<10-10-len(prefix)) // the token's first 10 bytes before the mark, as go-telegram's error quotes the page
+	tg.script("getMe", proxyPage(http.StatusOK, pad+token+strings.Repeat("z", 100)))
+	_ = recordInitWaits(t)
+	cfg := initTestConfig("init_straddle")
+	cfg.TelegramToken = token
+
+	_, _, err := startInit(t, cfg)
+	require.NoError(t, err)
+	errs := retryLineErrors(t, warned.String())
+	require.Len(t, errs, 1)
+	require.True(t, strings.HasPrefix(errs[0], prefix+pad), "the page, as go-telegram quotes it: %q", errs[0])
+	for n := 4; n <= len(token); n++ {
+		require.NotContains(t, errs[0], token[:n], "no part of the token")
+	}
+	assert.Contains(t, errs[0], pad+"***")
+}
+
+// R2-1 (e): the cut falls between runes, never within one: an error of
+// '€'s (3 bytes each) is cut to valid UTF-8, wherever the mark falls.
+func TestTelegramInit_TheCutFallsBetweenRunes(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for shift := range 3 {
+		t.Run(fmt.Sprint(shift), func(t *testing.T) {
+			warned := captureWarnings(t)
+			tg := newTelegramStub(t)
+			tg.script("getMe", proxyPage(http.StatusOK, strings.Repeat("a", shift)+strings.Repeat("€", 1<<10)))
+			_ = recordInitWaits(t)
+
+			_, _, err := startInit(t, initTestConfig("init_runes"))
+			require.NoError(t, err)
+			errs := retryLineErrors(t, warned.String())
+			require.Len(t, errs, 1)
+			assert.True(t, utf8.ValidString(errs[0]), "valid UTF-8: %q", errs[0])
+			cut := strings.TrimSuffix(errs[0], " … (cut)")
+			assert.LessOrEqual(t, len(cut), 1<<10)
+			assert.Greater(t, len(cut), 1<<10-3, "cut at the last rune before the mark")
+		})
+	}
+}
+
+// R2-1 (e): an error within 1 KiB is written whole, with no note.
+func TestTelegramInit_AShortErrorIsLoggedWhole(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	warned := captureWarnings(t)
+	tg := newTelegramStub(t)
+	tg.script("getMe", telegramRefusal(http.StatusConflict, "Conflict: terminated by other getUpdates request", 0))
+	_ = recordInitWaits(t)
+
+	_, _, err := startInit(t, initTestConfig("init_short"))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"conflict, Conflict: terminated by other getUpdates request"}, retryLineErrors(t, warned.String()))
+	assert.NotContains(t, warned.String(), "(cut)")
+}
+
+// R2-1 (e): a refusal whose description holds a new line is logged on one
+// line, escaped: "Error creating bot" (logStartFailure, as main logs it),
+// and the default commands' line when setMyCommands is the call refused.
+func TestTelegramInit_ARefusalsDescriptionIsLoggedOnOneLine(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const description = "Unauthorized\nINFO: forged"
+	t.Run("getMe", func(t *testing.T) {
+		tg := newTelegramStub(t)
+		tg.script("getMe", telegramRefusal(http.StatusUnauthorized, description, 0))
+		_ = recordInitWaits(t)
+		cfg := initTestConfig("init_newline")
+		_, _, err := startInit(t, cfg)
+		require.ErrorIs(t, err, bot.ErrorUnauthorized)
+
+		logged := captureLogs(t)
+		logStartFailure(cfg.ID, err)
+		assert.Equal(t, `Error creating bot init_newline: failed to initialize Telegram bot: error call getMe, unauthorized, Unauthorized\nINFO: forged`+"\n",
+			logged.String())
+	})
+	t.Run("setMyCommands", func(t *testing.T) {
+		tg := newTelegramStub(t)
+		tg.script("setMyCommands", telegramRefusal(http.StatusUnauthorized, description, 0))
+		_ = recordInitWaits(t)
+		cfg := initTestConfig("init_newline_commands")
+		logged := captureLogs(t)
+		_, _, err := startInit(t, cfg)
+		require.ErrorIs(t, err, bot.ErrorUnauthorized)
+		assert.Contains(t, logged.String(), `[init_newline_commands] Error setting default bot commands: unauthorized, Unauthorized\nINFO: forged`+"\n")
+		assert.NotContains(t, logged.String(), "\nINFO: forged")
+	})
+}
+
+// R2-1 (f), the blind review's P11 inverted: a stop during the first of
+// several elevated users' setMyCommands ends the loop: no line for the call
+// it ended, none for the users it did not reach, and the start ends with
+// errStartStopped.
+func TestTelegramInit_AStopDuringTheElevatedCommandsLogsNoLineForThem(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	errs := captureErrorsLocked(t)
+	tg := newTelegramStub(t)
+	arrived := make(chan struct{})
+	tg.script("setMyCommands", func(w http.ResponseWriter, _ *http.Request) { telegramOK(w, `true`) }, holdAnswer(t, arrived))
+	cfg := initTestConfig("init_admins")
+	shared := newProcessBots([]BotConfig{cfg}, configsNotRun{})
+	db := setupTestDB(t)
+	botEntry := BotModel{Identifier: cfg.ID, Name: cfg.ID}
+	require.NoError(t, db.Create(&botEntry).Error)
+	var admin Role
+	require.NoError(t, db.Where("name = ?", "admin").First(&admin).Error)
+	for i := range 10 {
+		require.NoError(t, db.Create(&User{BotID: botEntry.ID, TelegramID: int64(5000 + i), RoleID: admin.ID}).Error)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := shared.newBot(ctx, db, cfg, &MockClock{currentTime: time.Now()}, nil)
+		done <- err
+	}()
+	select {
+	case <-arrived:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first elevated setMyCommands never arrived")
+	}
+	cancel()
+	require.ErrorIs(t, awaitStart(t, done, 10*time.Second), errStartStopped)
+	assert.Zero(t, strings.Count(errs.String(), "could not set admin commands"), errs.String())
+	assert.Equal(t, 2, tg.callsOf("setMyCommands"), "the default commands, then the first elevated user's")
+	assert.False(t, shared.orphans.failedToStart(cfg.ID))
 }

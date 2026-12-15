@@ -422,19 +422,32 @@ func TestValidateConfig_AModelOfSpacesIsMissing(t *testing.T) { //NOSONAR go:S10
 	}
 }
 
-// I-5: a model with a space at its ends, or holding a format character
-// (Unicode's Cf: U+200B, the soft hyphen U+00AD) or another
+// I-5, R2-1 (h): a model with a space at its ends, or holding a control
+// character (Unicode's Cc: ESC, CR, LF, DEL, the C1 control U+009B), a
+// format character (Cf: U+200B, the soft hyphen U+00AD), a variation
+// selector (Variation_Selector: U+FE0F, U+180B, U+E0100) or another
 // default-ignorable code point (Other_Default_Ignorable_Code_Point:
 // U+3164, the Hangul filler, which is no Cf), is refused at load, the
-// error naming the model quoted, why, and the character; a model ID as the
-// API writes it passes.
+// error naming the model quoted, why, and the character. Model IDs as the
+// API, Vertex, Bedrock and a gateway write them pass, and so does a model
+// holding the Braille blank U+2800, which shows as nothing but is none of
+// these.
 func TestValidateConfig_AModelThatShowsAsAnotherIsRefused(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const kinds = "a control, format, variation-selector or default-ignorable character"
 	for _, c := range []struct{ model, why string }{
 		{"claude-x ", "a space at its ends"},
 		{" claude-x", "a space at its ends"},
-		{"\u200bclaude-x", "a format or default-ignorable character (U+200B)"},
-		{"\u3164", "a format or default-ignorable character (U+3164)"},
-		{"claude-\u00adx", "a format or default-ignorable character (U+00AD)"},
+		{"\u200bclaude-x", kinds + " (U+200B)"},
+		{"\u3164", kinds + " (U+3164)"},
+		{"claude-\u00adx", kinds + " (U+00AD)"},
+		{"claude-haiku-4-5\x1b[2K\rclaude-opus-5", kinds + " (U+001B)"},
+		{"claude\rx", kinds + " (U+000D)"},
+		{"claude\nINFO: forged", kinds + " (U+000A)"},
+		{"claude\x7fx", kinds + " (U+007F)"},
+		{"claude\u009b2Kx", kinds + " (U+009B)"},
+		{"claude-haiku-4-5\ufe0f", kinds + " (U+FE0F)"},
+		{"claude\u180bhaiku", kinds + " (U+180B)"},
+		{"claude\U000e0100haiku", kinds + " (U+E0100)"},
 	} {
 		config := BotConfig{ID: "edge_model", TelegramToken: "t-edge", Model: c.model, MessagePerHour: 5, MessagePerDay: 10}
 		err := validateConfig(&config, map[string]bool{}, map[string]bool{})
@@ -442,9 +455,12 @@ func TestValidateConfig_AModelThatShowsAsAnotherIsRefused(t *testing.T) { //NOSO
 			t.Errorf("validateConfig(model %q) = %v, want %s", c.model, err, want)
 		}
 	}
-	config := BotConfig{ID: "plain_model", TelegramToken: "t-plain", Model: "claude-haiku-4-5", MessagePerHour: 5, MessagePerDay: 10}
-	if err := validateConfig(&config, map[string]bool{}, map[string]bool{}); err != nil {
-		t.Errorf("validateConfig(model claude-haiku-4-5) = %v, want nil", err)
+	for _, model := range []string{"claude-haiku-4-5", "claude-3-5-sonnet@20240620", "anthropic.claude-3-5-sonnet-20240620-v1:0",
+		"us.anthropic.claude-sonnet-4-20250514-v1:0", "openrouter/anthropic/claude-3.5-sonnet", "claude-haiku-4-5\u2800"} {
+		config := BotConfig{ID: "plain_model", TelegramToken: "t-plain", Model: model, MessagePerHour: 5, MessagePerDay: 10}
+		if err := validateConfig(&config, map[string]bool{}, map[string]bool{}); err != nil {
+			t.Errorf("validateConfig(model %q) = %v, want nil", model, err)
+		}
 	}
 }
 
@@ -1127,7 +1143,7 @@ func TestVideoConfig_WithDefaults(t *testing.T) { //NOSONAR go:S100 -- underscor
 
 // HC2-80 (I-4): the load says nothing of video, with a video block or
 // without: whether video is on is the gate's, at the bot's creation, which
-// logs "video watching on" once it turns it on
+// logs "video watching on" once it has succeeded with video on
 // (TestNewBot_VideoWatchingOnIsLoggedOnceTheGateTurnsItOn).
 func TestLogConfigAdvisories_Video(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	var logged bytes.Buffer

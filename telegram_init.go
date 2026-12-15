@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,10 +11,12 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-telegram/bot"
 )
@@ -73,8 +76,8 @@ func (b *Bot) telegramInitCall(ctx context.Context, method string, call func(con
 		if !passes {
 			return failed, masked
 		}
-		WarnLogger.Printf("[%s] Telegram init: %s failed (attempt %d): %v; trying again in %v",
-			b.config.ID, method, attempt, masked, wait.Round(time.Millisecond))
+		WarnLogger.Printf("[%s] Telegram init: %s failed (attempt %d): %s; trying again in %v",
+			b.config.ID, method, attempt, loggedError(masked), wait.Round(time.Millisecond))
 		if !telegramInitWait(ctx, wait) {
 			return failed, fmt.Errorf("%w (%s)", errStartStopped, method)
 		}
@@ -121,7 +124,7 @@ func initRetryWait(err error, status, attempt int) (time.Duration, bool) {
 		return max(initBackoff(attempt), time.Duration(flood.RetryAfter)*time.Second), true
 	case errors.Is(err, bot.ErrorConflict):
 		return initBackoff(attempt), true
-	case status >= http.StatusInternalServerError:
+	case status >= http.StatusInternalServerError, status == http.StatusRequestTimeout, status == http.StatusTooManyRequests:
 		return initBackoff(attempt), true
 	case errors.As(err, &netErr), errors.Is(err, io.ErrUnexpectedEOF):
 		return initBackoff(attempt), true
@@ -168,8 +171,93 @@ type tokenMasked struct {
 }
 
 func (e tokenMasked) Error() string {
-	quoted := strconv.Quote(e.token)
-	return strings.NewReplacer(e.token, "***", quoted[1:len(quoted)-1], "***").Replace(e.err.Error())
+	return tokenMasker(e.token).Replace(e.err.Error())
 }
 
 func (e tokenMasked) Unwrap() error { return e.err }
+
+// minMaskedSecret is the fewest characters a token's secret part (what
+// follows its first ':') holds for tokenMasker to mask it apart from the
+// whole token: a shorter one ("123:abc") would mask the same letters
+// wherever an error's text holds them. The whole token is masked whatever
+// its length. A token as Telegram issues it has a secret part of 35.
+const minMaskedSecret = 8
+
+// tokenMasker masks ("***") token, and its secret part when that is
+// minMaskedSecret characters or more, each in every form an error's text
+// can hold it in: as written; as strconv.Quote writes it (a URL that does
+// not parse, which net/url quotes); as url.PathEscape and url.QueryEscape
+// write it (a proxy's page that echoes the request's URL, or part of it,
+// percent-encoded: "123%3ASECRET"); and as a request's URL writes it in its
+// path (requestPathForm: a failed request's *url.Error, which go-telegram
+// masks only as written). An empty form is never masked; a longer form is
+// masked before one it holds.
+func tokenMasker(token string) *strings.Replacer {
+	parts := []string{token}
+	if _, secret, ok := strings.Cut(token, ":"); ok && utf8.RuneCountInString(secret) >= minMaskedSecret {
+		parts = append(parts, secret)
+	}
+	var forms []string
+	for _, part := range parts {
+		quoted := strconv.Quote(part)
+		forms = append(forms, part, quoted[1:len(quoted)-1], url.PathEscape(part), url.QueryEscape(part), requestPathForm(part))
+	}
+	slices.SortFunc(forms, func(a, b string) int { return cmp.Or(cmp.Compare(len(b), len(a)), strings.Compare(a, b)) })
+	var oldnew []string
+	for _, form := range slices.Compact(forms) {
+		if form != "" {
+			oldnew = append(oldnew, form, "***")
+		}
+	}
+	return strings.NewReplacer(oldnew...)
+}
+
+// requestPathForm is s as net/url writes it in the path of a request's URL
+// (go-telegram's "<server>/bot<token>/<method>", which a failed request's
+// *url.Error quotes as URL.String writes it): s as written, or, where s
+// holds a character a URL's path escapes (a space, a non-ASCII letter, '"'),
+// percent-encoded as that path writes it, which leaves '/', ';' and ','
+// as they are (url.PathEscape does not). "" when s makes no URL.
+func requestPathForm(s string) string {
+	u, err := url.Parse("/bot" + s)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimPrefix(u.String(), "/bot")
+}
+
+// maxLoggedError is the most of an error's text, in bytes, that a log line
+// of the Telegram init writes (loggedError): a proxy's page is quoted whole
+// in go-telegram's error (its rawRequest), and every failed attempt is
+// logged.
+const maxLoggedError = 1 << 10
+
+// errorCutNote follows an error's text that loggedError cut.
+const errorCutNote = " … (cut)"
+
+// loggedError is err's text as a log line of the Telegram init writes it,
+// so that no page an answer brings can fill the log or forge a line of it:
+// err's text as it is (a tokenMasked's, the token masked in it first), each
+// rune of it that strconv.IsPrint does not take (a newline, a carriage
+// return, a tab, ESC, U+2028, a byte that is not UTF-8) written as
+// strconv.Quote writes it (\n, \r, \t, \x1b, \u2028, \xff), and that cut,
+// at a rune, to maxLoggedError bytes at most, errorCutNote after it. A
+// text within the bound is written whole, with no note.
+func loggedError(err error) string {
+	text := err.Error()
+	var logged strings.Builder
+	for i := 0; i < len(text); {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		piece := text[i : i+size]
+		if r == utf8.RuneError && size == 1 || !strconv.IsPrint(r) {
+			quoted := strconv.Quote(piece)
+			piece = quoted[1 : len(quoted)-1]
+		}
+		if logged.Len()+len(piece) > maxLoggedError {
+			return logged.String() + errorCutNote
+		}
+		logged.WriteString(piece)
+		i += size
+	}
+	return logged.String()
+}

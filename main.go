@@ -85,10 +85,10 @@ func main() {
 // or a failure for good, as an error ("Error creating bot").
 func logStartFailure(id string, err error) {
 	if errors.Is(err, errStartStopped) {
-		InfoLogger.Printf("[%s] not started: %v", id, err)
+		InfoLogger.Printf("[%s] not started: %s", id, loggedError(err))
 		return
 	}
-	ErrorLogger.Printf("Error creating bot %s: %v", id, err)
+	ErrorLogger.Printf("Error creating bot %s: %s", id, loggedError(err))
 }
 
 // processBots is what the bots of one process share: the sweep of the
