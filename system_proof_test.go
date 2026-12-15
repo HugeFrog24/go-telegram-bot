@@ -442,7 +442,7 @@ func TestSystemProof_TheBotsMainMakesShareTheProofs(t *testing.T) { //NOSONAR go
 	for _, id := range []string{"proof-a", "proof-b"} {
 		cfg := template.config
 		cfg.ID = id
-		b, err := shared.newBot(template.db, cfg, template.clock, template.tgBot)
+		b, err := shared.newBot(context.Background(), template.db, cfg, template.clock, template.tgBot)
 		require.NoError(t, err)
 		bots = append(bots, b)
 	}

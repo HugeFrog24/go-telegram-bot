@@ -101,7 +101,7 @@ func TestJournal_AnUploadCutOffBeforeItsRecordIsReconciled(t *testing.T) { //NOS
 	require.True(t, ok)
 	assert.Equal(t, []string{nameOf(files, lost)}, journalNames(t, b), "the recorded upload's entry is closed")
 
-	again, err := NewBot(b.db, b.config, b.clock, &MockTelegramClient{}) // the process starts again
+	again, err := NewBot(context.Background(), b.db, b.config, b.clock, &MockTelegramClient{}) // the process starts again
 	require.NoError(t, err)
 	again.anthropicClient, again.serverTime = b.anthropicClient, b.serverTime
 	liftFilesPace(again)
@@ -587,7 +587,7 @@ func pausedBot(t *testing.T, b *Bot, days *int) *Bot {
 	t.Helper()
 	cfg := b.config
 	cfg.ID, cfg.OwnerTelegramID, cfg.RetentionDays = "paused_bot", 990001, days
-	ran, err := NewBot(b.db, cfg, b.clock, &MockTelegramClient{})
+	ran, err := NewBot(context.Background(), b.db, cfg, b.clock, &MockTelegramClient{})
 	require.NoError(t, err)
 	require.EqualValues(t, 50, ran.botID)
 	ran.serverTime, ran.anthropicClient = b.serverTime, b.anthropicClient

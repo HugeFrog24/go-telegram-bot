@@ -16,6 +16,7 @@ package main
 // the models; and the config's own model is taken before the pattern.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -78,7 +79,7 @@ func modelBot(t *testing.T, db *gorm.DB, dir string) *Bot {
 	configs, _, err := loadConfigDir(dir)
 	require.NoError(t, err)
 	require.Len(t, configs, 1)
-	b, err := NewBot(db, configs[0], &MockClock{currentTime: time.Now()}, &MockTelegramClient{})
+	b, err := NewBot(context.Background(), db, configs[0], &MockClock{currentTime: time.Now()}, &MockTelegramClient{})
 	require.NoError(t, err)
 	t.Cleanup(func() { stopPendingTimers(b) })
 	return b

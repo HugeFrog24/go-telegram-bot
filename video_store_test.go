@@ -264,7 +264,7 @@ func TestFindVideo_OtherBotSameChat(t *testing.T) { //NOSONAR go:S100 -- undersc
 	a := videoTestBot(t)
 	other := a.config
 	other.ID = "other_bot"
-	b, err := NewBot(a.db, other, a.clock, a.tgBot)
+	b, err := NewBot(context.Background(), a.db, other, a.clock, a.tgBot)
 	require.NoError(t, err)
 	b.noteServerTime(a.clock.Now())
 	b.videoRoot, b.video = a.videoRoot, a.video
@@ -621,7 +621,7 @@ func TestSaveVideo_CapNeverEvictsAnotherBotsVideos(t *testing.T) { //NOSONAR go:
 	a := videoTestBot(t)
 	other := a.config
 	other.ID = "other_bot"
-	b, err := NewBot(a.db, other, a.clock, a.tgBot)
+	b, err := NewBot(context.Background(), a.db, other, a.clock, a.tgBot)
 	require.NoError(t, err)
 	b.noteServerTime(a.clock.Now())
 	b.videoRoot, b.video = a.videoRoot, a.video
@@ -1935,7 +1935,7 @@ func TestVideos_ABotWithVideoOffLooksForNone(t *testing.T) { //NOSONAR go:S100 -
 	// The same database, a bot that kept a video while video was on.
 	on := videoTestBot(t)
 	v, vrow := linkedTestVideo(t, on, shopChat, 11)
-	again, err := NewBot(on.db, on.config, on.clock, on.tgBot)
+	again, err := NewBot(context.Background(), on.db, on.config, on.clock, on.tgBot)
 	require.NoError(t, err)
 	again.videoRoot = on.videoRoot
 	useAnthropicStub(again, newAnthropicStub(t))
@@ -1953,7 +1953,7 @@ func restartedWithVideoOff(t *testing.T, b *Bot) *Bot {
 	t.Helper()
 	cfg := b.config
 	cfg.Video = nil
-	again, err := NewBot(b.db, cfg, b.clock, b.tgBot)
+	again, err := NewBot(context.Background(), b.db, cfg, b.clock, b.tgBot)
 	require.NoError(t, err)
 	require.False(t, again.videoOn())
 	again.videoRoot = b.videoRoot
@@ -2117,7 +2117,7 @@ func TestRetention_TheStewardsSweepOfAnotherBotTakesItsVideos(t *testing.T) { //
 	stewardOf(t, steward, dir)
 	other := steward.config
 	other.ID = "gone_bot"
-	gone, err := NewBot(steward.db, other, steward.clock, steward.tgBot)
+	gone, err := NewBot(context.Background(), steward.db, other, steward.clock, steward.tgBot)
 	require.NoError(t, err)
 	gone.noteServerTime(steward.clock.Now())
 	gone.videoRoot, gone.video = steward.videoRoot, steward.video
@@ -2610,15 +2610,17 @@ func TestOrphans_AnUnreadableConfigStillRemovesAnUnownedDirectory(t *testing.T) 
 	assert.Zero(t, records, "no bot record (no first sight) is made")
 }
 
-// R1 (blind r2 #4b): a bot configured here whose start failed
-// (processBots.newBot: a revoked token, getMe failing) never runs here and
-// is not retried, so for the video pass it counts as not run here: the
-// steward sweeps its videos at their own expiry, the one never linked an
-// hour on, and a directory no record holds, and so for one whose rows
-// have all gone, which only the store names. Its rows keep today's rule
-// (run here: left alone, and no first sight recorded; H-C2's). A bot that
-// started is its own sweep's, and a failed one another process runs (seen
-// within seenElsewhere) is that process's.
+// R1 (blind r2 #4b): a bot configured here whose start failed for good
+// (processBots.newBot: a revoked token, a database error; a Telegram init
+// whose errors may pass is tried again, the bot not marked meanwhile:
+// HC2-79) never runs here and is not retried, so for the video pass it
+// counts as not run here: the steward sweeps its videos at their own
+// expiry, the one never linked an hour on, and a directory no record
+// holds, and so for one whose rows have all gone, which only the store
+// names. Its rows keep today's rule (run here: left alone, and no first
+// sight recorded; HC2-47, the README's Storage). A bot that started is its
+// own sweep's, and a failed one another process runs (seen within
+// seenElsewhere) is that process's.
 func TestOrphans_TheStewardSweepsTheVideosOfABotThatFailedToStart(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	for _, c := range []struct {
 		name     string
@@ -2659,7 +2661,7 @@ func TestOrphans_TheStewardSweepsTheVideosOfABotThatFailedToStart(t *testing.T) 
 				}
 			}))
 			t.Cleanup(func() { _ = steward.db.Callback().Query().Remove("test:fail_start") })
-			started, err := shared.newBot(steward.db, second, steward.clock, steward.tgBot)
+			started, err := shared.newBot(context.Background(), steward.db, second, steward.clock, steward.tgBot)
 			failing.Store(false)
 			if c.failed {
 				require.Error(t, err, "its start fails")

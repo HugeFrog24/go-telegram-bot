@@ -56,7 +56,7 @@ func TestHandleUpdate_NewChat(t *testing.T) {
 	err = db.Create(configModel).Error
 	assert.NoError(t, err)
 
-	b, err := NewBot(db, config, mockClock, mockTgClient)
+	b, err := NewBot(context.Background(), db, config, mockClock, mockTgClient)
 	assert.NoError(t, err)
 	useAnthropicStub(b, newAnthropicStub(t, candleFarmStream()))
 
@@ -152,7 +152,7 @@ func TestClearChatHistory(t *testing.T) {
 	err = db.Create(configModel).Error
 	assert.NoError(t, err)
 
-	b, err := NewBot(db, config, mockClock, mockTgClient)
+	b, err := NewBot(context.Background(), db, config, mockClock, mockTgClient)
 	assert.NoError(t, err)
 
 	ownerID := int64(123)
@@ -383,7 +383,7 @@ func TestStatsCommand(t *testing.T) {
 	err = db.Create(configModel).Error
 	assert.NoError(t, err)
 
-	b, err := NewBot(db, config, mockClock, mockTgClient)
+	b, err := NewBot(context.Background(), db, config, mockClock, mockTgClient)
 	assert.NoError(t, err)
 
 	ownerID := int64(123)
@@ -640,7 +640,7 @@ func setupBotForTest(t *testing.T, ownerID int64) (*Bot, *MockTelegramClient) {
 		TelegramToken:   config.TelegramToken,
 		Active:          config.Active,
 	}).Error)
-	b, err := NewBot(db, config, mockClock, mockTgClient)
+	b, err := NewBot(context.Background(), db, config, mockClock, mockTgClient)
 	assert.NoError(t, err)
 	if b != nil {
 		// Telegram's time, as getMe's answer gives it at startup.

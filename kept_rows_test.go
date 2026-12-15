@@ -222,7 +222,7 @@ func TestKeptRows_EveryStartRunsThePass(t *testing.T) { //NOSONAR go:S100 -- und
 	}))
 	t.Cleanup(func() { _ = b.db.Callback().Row().Remove("test:blanking_reads") })
 	updates := countStatements(t, b, "update", "messages")
-	again, err := NewBot(b.db, b.config, b.clock, &MockTelegramClient{StartFunc: func(context.Context) {}}) // the next start
+	again, err := NewBot(context.Background(), b.db, b.config, b.clock, &MockTelegramClient{StartFunc: func(context.Context) {}}) // the next start
 	require.NoError(t, err)
 	again.serverTime = b.serverTime
 	again.jobs = b.jobs
@@ -322,7 +322,7 @@ func TestKeptRows_ARowWhoseBlankingFailedIsBlankedAtTheNextStart(t *testing.T) {
 			require.False(t, arm.Load(), "its blanking was refused")
 			require.Equal(t, canary, rowColumns(t, b, row.ID)["text"], "kept with its text: its blanking failed")
 
-			again, err := NewBot(b.db, b.config, b.clock, &MockTelegramClient{StartFunc: func(context.Context) {}}) // the next start
+			again, err := NewBot(context.Background(), b.db, b.config, b.clock, &MockTelegramClient{StartFunc: func(context.Context) {}}) // the next start
 			require.NoError(t, err)
 			again.serverTime, again.anthropicClient = b.serverTime, b.anthropicClient
 			liftFilesPace(again)

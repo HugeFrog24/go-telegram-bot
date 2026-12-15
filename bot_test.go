@@ -141,7 +141,7 @@ func videoGateBotExact(t *testing.T, db *gorm.DB, video *VideoConfig) *Bot {
 	}
 	prev := unsandboxedGrants.Load()
 	t.Cleanup(func() { unsandboxedGrants.Store(prev) })
-	b, err := NewBot(db, BotConfig{
+	b, err := NewBot(context.Background(), db, BotConfig{
 		ID:              "video_gate_bot",
 		OwnerTelegramID: 1,
 		TelegramToken:   "test_token",

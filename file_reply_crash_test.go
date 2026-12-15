@@ -51,7 +51,7 @@ func crashAt(t *testing.T, b *Bot, point string) {
 // b's memory, its clears or its debts.
 func restarted(t *testing.T, b *Bot) *Bot {
 	t.Helper()
-	again, err := NewBot(b.db, b.config, b.clock, &MockTelegramClient{})
+	again, err := NewBot(context.Background(), b.db, b.config, b.clock, &MockTelegramClient{})
 	require.NoError(t, err)
 	return again
 }

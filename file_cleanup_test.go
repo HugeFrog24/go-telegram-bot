@@ -179,7 +179,7 @@ func TestCleanup_APendingDeleteSurvivesARestart(t *testing.T) { //NOSONAR go:S10
 
 	// The process restarts: a new bot on the same database, the Files API
 	// back.
-	restarted, err := NewBot(b.db, b.config, b.clock, b.tgBot)
+	restarted, err := NewBot(context.Background(), b.db, b.config, b.clock, b.tgBot)
 	require.NoError(t, err)
 	useAnthropicStub(restarted, stub)
 	liftFilesPace(restarted)

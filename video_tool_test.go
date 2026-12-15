@@ -762,7 +762,7 @@ func TestViewFrames_AnotherConversationsVideoIsNotFound(t *testing.T) { //NOSONA
 				other := b.config
 				other.ID = "other_bot"
 				var err error
-				owner, err = NewBot(b.db, other, b.clock, b.tgBot)
+				owner, err = NewBot(context.Background(), b.db, other, b.clock, b.tgBot)
 				require.NoError(t, err)
 				owner.noteServerTime(b.clock.Now())
 				owner.videoRoot, owner.video = b.videoRoot, b.video

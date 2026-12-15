@@ -518,7 +518,7 @@ func TestInstall_TheMarkerSurvivesARestart(t *testing.T) { //NOSONAR go:S100 -- 
 	b1, _ := setupBotForTest(t, 123)
 	b2, _ := setupBotForTest(t, 123) // the same config, another database
 	assert.NotEqual(t, b1.install, b2.install)
-	again, err := NewBot(b1.db, b1.config, b1.clock, &MockTelegramClient{})
+	again, err := NewBot(context.Background(), b1.db, b1.config, b1.clock, &MockTelegramClient{})
 	require.NoError(t, err)
 	assert.Equal(t, b1.install, again.install, "a bot started again on its database keeps its install's marker")
 }

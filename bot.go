@@ -469,18 +469,21 @@ var (
 // (checkToolVersions). Otherwise it returns nil, logging why when the block
 // asked for the feature: one line, naming the cause (paths are
 // configuration, not content), or one for each tool the version check
-// turned it off for.
-func resolveVideo(config *BotConfig, install string) *VideoConfig {
+// turned it off for. It also reports whether the gate let the tools run
+// without a whole sandbox for the process (unsandboxedGrants), a grant that
+// stays with the bot it turned video on for: NewBot gives it back when the
+// bot's creation fails after the gate (U-3).
+func resolveVideo(config *BotConfig, install string) (*VideoConfig, bool) {
 	if config.Video == nil {
-		return nil
+		return nil, false
 	}
 	if err := videoRunnable(); err != nil {
 		InfoLogger.Printf("[%s] video: %v; video watching is off", config.ID, err)
-		return nil
+		return nil, false
 	}
 	if err := videoJobsReady(install); err != nil {
 		InfoLogger.Printf("[%s] video: %v; video watching is off", config.ID, err)
-		return nil
+		return nil, false
 	}
 	// Landlock before ABI 3 cannot deny truncation: no sandbox (Ruling 15).
 	abi, probeErr := gateSandbox()
@@ -500,7 +503,7 @@ func resolveVideo(config *BotConfig, install string) *VideoConfig {
 		return true
 	}
 	if noSandbox != nil && !acceptUnsandboxed(noSandbox) {
-		return nil
+		return nil, false
 	}
 	report, err := gateSelfTest(context.Background(), config.Video.FontFile, noSandbox == nil)
 	if noSandbox == nil && errors.Is(err, errTaskCapUnbound) {
@@ -508,16 +511,16 @@ func resolveVideo(config *BotConfig, install string) *VideoConfig {
 		// helper drops its capabilities (Ruling 19 item 4).
 		noSandbox = err
 		if !acceptUnsandboxed(err) {
-			return nil
+			return nil, false
 		}
 		report, err = gateSelfTest(context.Background(), config.Video.FontFile, false)
 	}
 	// A gate that turns video off after its grant takes the grant back.
-	off := func() *VideoConfig {
+	off := func() (*VideoConfig, bool) {
 		if granted {
 			unsandboxedGrants.Add(-1) // this bot's video is off: its grant goes too
 		}
-		return nil
+		return nil, false
 	}
 	if err != nil {
 		InfoLogger.Printf("[%s] video: the ffmpeg self-test failed: %v, stderr %q; video watching is off", config.ID, err, toolStderr(err))
@@ -535,7 +538,7 @@ func resolveVideo(config *BotConfig, install string) *VideoConfig {
 	logSandbox(config.ID, noSandbox == nil, report)
 	logVideoJobs()
 	video := config.Video.withDefaults()
-	return &video
+	return &video, granted
 }
 
 // videoRunnable says why no tool can run for video at all, or returns nil.
@@ -624,9 +627,14 @@ func messageType(msg *models.Message) string {
 	return "text"
 }
 
-func NewBot(db *gorm.DB, config BotConfig, clock Clock, tgClient TelegramClient) (*Bot, error) {
+// NewBot makes the bot of config, on db, and its Telegram client, unless
+// tgClient is given (tests): its Telegram init is tried while its errors may
+// pass, until ctx, the process's run, ends (initTelegramBot). A creation
+// that fails after the video gate let the tools run without a whole sandbox
+// gives that grant back (U-3): a bot that does not start runs no tool.
+func NewBot(ctx context.Context, db *gorm.DB, config BotConfig, clock Clock, tgClient TelegramClient) (_ *Bot, err error) {
 	var botEntry BotModel
-	err := db.Where("identifier = ?", config.ID).First(&botEntry).Error
+	err = db.Where("identifier = ?", config.ID).First(&botEntry).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		botEntry = BotModel{Identifier: config.ID, Name: config.ID}
 		if err := db.Create(&botEntry).Error; err != nil {
@@ -669,6 +677,13 @@ func NewBot(db *gorm.DB, config BotConfig, clock Clock, tgClient TelegramClient)
 	}
 
 	anthropicClient := anthropic.NewClient(anthropicOptions(config)...)
+
+	video, granted := resolveVideo(&config, install)
+	defer func() {
+		if err != nil && granted {
+			unsandboxedGrants.Add(-1) // the bot does not start: its gate's grant goes (U-3)
+		}
+	}()
 
 	b := &Bot{
 		db:              db,
@@ -715,7 +730,7 @@ func NewBot(db *gorm.DB, config BotConfig, clock Clock, tgClient TelegramClient)
 		serverTime: &serverTime{},
 		prunes:     &pruneSchedule{},
 
-		video:     resolveVideo(&config, install),
+		video:     video,
 		videoRoot: defaultVideoRoot,
 	}
 
@@ -746,8 +761,7 @@ func NewBot(db *gorm.DB, config BotConfig, clock Clock, tgClient TelegramClient)
 	}
 
 	if tgClient == nil {
-		var err error
-		tgClient, err = initTelegramBot(config.TelegramToken, b)
+		tgClient, err = initTelegramBot(ctx, config.TelegramToken, b)
 		if err != nil {
 			return nil, fmt.Errorf("failed to initialize Telegram bot: %w", err)
 		}
@@ -3843,7 +3857,10 @@ func (b *Bot) registerAdminCommandsForUser(ctx context.Context, telegramID int64
 	}
 }
 
-func setElevatedCommands(tgBot TelegramClient, users []User) {
+// setElevatedCommands sets the admin commands for each of users who is the
+// owner or may set the model, once each, a failure logged, each call within
+// telegramInitTimeout and ended by ctx's end (initTelegramBot's).
+func setElevatedCommands(ctx context.Context, tgBot TelegramClient, users []User) {
 	allCommands := make([]models.BotCommand, 0, len(publicBotCommands)+len(adminBotCommands))
 	allCommands = append(allCommands, publicBotCommands...)
 	allCommands = append(allCommands, adminBotCommands...)
@@ -3854,10 +3871,12 @@ func setElevatedCommands(tgBot TelegramClient, users []User) {
 		if !u.IsOwner && !roleHasScope(u.Role, ScopeModelSet) {
 			continue
 		}
-		_, err := tgBot.SetMyCommands(context.Background(), &bot.SetMyCommandsParams{
+		callCtx, cancel := context.WithTimeout(ctx, telegramInitTimeout)
+		_, err := tgBot.SetMyCommands(callCtx, &bot.SetMyCommandsParams{
 			Commands: allCommands,
 			Scope:    &models.BotCommandScopeChat{ChatID: u.TelegramID},
 		})
+		cancel()
 		if err != nil {
 			ErrorLogger.Printf("Warning: could not set admin commands for user %d: %v", u.TelegramID, err)
 		}
@@ -3901,33 +3920,57 @@ func telegramHTTPClient() telegramHTTP {
 	return telegramHTTP{client: client}
 }
 
-func initTelegramBot(token string, b *Bot) (TelegramClient, error) {
-	tgBot, err := bot.New(token, b.telegramOptions()...)
+// initTelegramBot makes the bot's Telegram client, learns the bot's name
+// from getMe, and sets its commands: the default list, then each elevated
+// user's. getMe and the default list's setMyCommands are each tried until
+// an attempt succeeds, an attempt that fails with an error that may pass
+// tried again after a wait, until ctx, the process's run, ends
+// (telegramInitCall): only these Telegram calls, nothing else of the bot's
+// creation (NewBot). One that will not pass (a bad token) ends the init at
+// once, as does ctx's end (errStartStopped), which an elevated user's
+// commands, set once each, a failure only logged, end too. An init that
+// succeeds after a failed attempt says so in the log.
+func initTelegramBot(ctx context.Context, token string, b *Bot) (TelegramClient, error) {
+	tgBot, err := bot.New(token, append(b.telegramOptions(), telegramInitOptions...)...)
 	if err != nil {
 		return nil, err
 	}
-	getMeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	me, err := tgBot.GetMe(getMeCtx)
+	failedGetMe, err := b.telegramInitCall(ctx, "getMe", func(ctx context.Context) error {
+		me, err := tgBot.GetMe(ctx)
+		if err == nil {
+			b.username, b.selfID = me.Username, me.ID
+		}
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("error call getMe, %w", err)
 	}
-	b.username, b.selfID = me.Username, me.ID
 
-	_, err = tgBot.SetMyCommands(context.Background(), &bot.SetMyCommandsParams{
-		Commands: publicBotCommands,
-		Scope:    &models.BotCommandScopeDefault{},
+	failedCommands, err := b.telegramInitCall(ctx, "setMyCommands", func(ctx context.Context) error {
+		_, err := tgBot.SetMyCommands(ctx, &bot.SetMyCommandsParams{
+			Commands: publicBotCommands,
+			Scope:    &models.BotCommandScopeDefault{},
+		})
+		return err
 	})
 	if err != nil {
-		ErrorLogger.Printf("Error setting default bot commands: %v", err)
+		if !errors.Is(err, errStartStopped) {
+			ErrorLogger.Printf("Error setting default bot commands: %v", err)
+		}
 		return nil, err
+	}
+	if failed := failedGetMe + failedCommands; failed > 0 {
+		InfoLogger.Printf("[%s] Telegram init: succeeded after %d failed attempt(s)", b.config.ID, failed)
 	}
 
 	var allUsers []User
 	if err := b.db.Preload("Role.Scopes").Where("bot_id = ?", b.botID).Find(&allUsers).Error; err != nil {
 		ErrorLogger.Printf("Warning: could not query users for command scoping: %v", err)
 	} else {
-		setElevatedCommands(tgBot, allUsers)
+		setElevatedCommands(ctx, tgBot, allUsers)
+	}
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("%w (setting the elevated users' commands)", errStartStopped)
 	}
 
 	return tgBot, nil

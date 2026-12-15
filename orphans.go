@@ -41,7 +41,7 @@ import (
 // Whatever a bot's verdict by those rules, and while a config file cannot
 // be read too, the steward also runs the video sweep of each bot no
 // process runs (rules 1 and 2 alone, a bot configured here whose start
-// failed counting as not run here: videosUnrun), and of each bot the
+// failed for good counting as not run here: videosUnrun), and of each bot the
 // video store names that no row does: a bot's videos go at their own
 // expiry (retention_hours), not its retention_days (ruling R1), and a
 // directory in the store of a bot no bot record names (a database reset)
@@ -63,8 +63,8 @@ type orphanSweep struct {
 	unreadable bool            // a config file could not be read
 
 	// failed holds the identifiers of the configs this process runs whose
-	// bot failed to start (startFailed): main's goroutines record them,
-	// the steward's reads them, under failedMu, a leaf.
+	// bot failed to start for good (startFailed): main's goroutines record
+	// them, the steward's reads them, under failedMu, a leaf.
 	failedMu sync.Mutex
 	failed   map[string]bool
 
@@ -182,10 +182,12 @@ func (o *orphanSweep) unrun(bot orphanBot, now time.Time) bool {
 }
 
 // videosUnrun is unrun for the video pass (sweepOrphanVideos, R1), which
-// goes by this alone: a bot configured here whose start failed
+// goes by this alone: a bot configured here whose start failed for good
 // (startFailed) counts as not run here too, as it is never retried and no
 // sweep of its own runs (blind r2 #4b); one another process runs is still
-// seen within seenElsewhere. Its rows keep unrun's rule.
+// seen within seenElsewhere. Its rows keep unrun's rule. A bot whose
+// Telegram init is still being tried is not marked, so it counts as run
+// here: nothing of it is swept until it starts and sweeps its own.
 func (o *orphanSweep) videosUnrun(bot orphanBot, now time.Time) bool {
 	return (!o.runsHere(bot) || o.failedToStart(bot.identifier)) && !seenWithin(bot, now)
 }
@@ -201,8 +203,10 @@ func seenWithin(bot orphanBot, now time.Time) bool {
 }
 
 // startFailed records that the bot of the config this process runs with
-// identifier id failed to start (processBots.newBot), and so never runs
-// here (videosUnrun). Any goroutine may call it.
+// identifier id failed to start for good (processBots.newBot), and so never
+// runs here (videosUnrun): never one whose Telegram init is still being
+// tried, nor one whose start the process's stop ended. Any goroutine may
+// call it.
 func (o *orphanSweep) startFailed(id string) {
 	o.failedMu.Lock()
 	defer o.failedMu.Unlock()

@@ -145,7 +145,7 @@ func TestPeer_TheBotsMainMakesShareOneRegistry(t *testing.T) { //NOSONAR go:S100
 		business := *template.config.Business
 		business.AllowedConnectionUsers = []int64{owners[conn]}
 		cfg.Business = &business
-		b, err := shared.newBot(template.db, cfg, template.clock, template.tgBot)
+		b, err := shared.newBot(context.Background(), template.db, cfg, template.clock, template.tgBot)
 		require.NoError(t, err)
 		useAnthropicStub(b, stub)
 		_, err = b.businessConnection(context.Background(), conn, 0)

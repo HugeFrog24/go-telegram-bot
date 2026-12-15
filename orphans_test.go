@@ -129,7 +129,7 @@ func TestOrphans_ABotAnotherProcessRunsIsLeftToIt(t *testing.T) { //NOSONAR go:S
 	year := 365
 	cfgB := a.config
 	cfgB.ID, cfgB.TelegramToken, cfgB.RetentionDays = "process_b_bot", "other_token", &year
-	bBot, err := NewBot(a.db, cfgB, a.clock, &MockTelegramClient{})
+	bBot, err := NewBot(context.Background(), a.db, cfgB, a.clock, &MockTelegramClient{})
 	require.NoError(t, err)
 	bBot.serverTime = a.serverTime
 	oldOfB := rowOfBot(t, a, bBot.botID, "B: 100 days old, B keeps a year", 100*day)

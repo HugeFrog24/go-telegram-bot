@@ -65,7 +65,7 @@ func TestOwnerAssignment(t *testing.T) {
 		},
 	}
 
-	bot, err := NewBot(db, config, mockClock, mockTGClient)
+	bot, err := NewBot(context.Background(), db, config, mockClock, mockTGClient)
 	if err != nil {
 		t.Fatalf(errCreateBot, err)
 	}
@@ -143,7 +143,7 @@ func TestPromoteUserToAdmin(t *testing.T) {
 	mockClock := &MockClock{currentTime: time.Now()}
 	mockTGClient := &MockTelegramClient{}
 
-	bot, err := NewBot(db, config, mockClock, mockTGClient)
+	bot, err := NewBot(context.Background(), db, config, mockClock, mockTGClient)
 	if err != nil {
 		t.Fatalf(errCreateBot, err)
 	}
@@ -219,7 +219,7 @@ func TestGetOrCreateUser(t *testing.T) {
 		},
 	}
 
-	bot, err := NewBot(db, config, mockClock, mockTGClient)
+	bot, err := NewBot(context.Background(), db, config, mockClock, mockTGClient)
 	if err != nil {
 		t.Fatalf(errCreateBot, err)
 	}

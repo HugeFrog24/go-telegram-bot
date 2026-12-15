@@ -103,7 +103,7 @@ func TestNewBot_VideoOffWhenARelativeTMPDIRIsBeneathTheWorkingDirectory(t *testi
 	prevGrants := unsandboxedGrants.Load()
 	t.Cleanup(func() { unsandboxedGrants.Store(prevGrants) })
 
-	b, err := NewBot(db, BotConfig{
+	b, err := NewBot(context.Background(), db, BotConfig{
 		ID: "video_gate_bot", OwnerTelegramID: 1, TelegramToken: "test_token", MemorySize: 10,
 		MessagePerHour: 5, MessagePerDay: 10, Model: "claude-haiku-4-5", Active: true, Video: &VideoConfig{},
 	}, &MockClock{currentTime: time.Now()}, &MockTelegramClient{})

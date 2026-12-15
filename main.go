@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/signal"
 	"sync"
@@ -49,9 +50,12 @@ func main() {
 		go func(cfg BotConfig) {
 			defer wg.Done()
 
-			bot, err := shared.newBot(db, cfg, RealClock{}, nil)
+			// Its Telegram init is tried while its errors may pass, until
+			// the process stops (initTelegramBot): this goroutine returns
+			// then, so wg.Wait never waits on a bot that is still trying.
+			bot, err := shared.newBot(ctx, db, cfg, RealClock{}, nil)
 			if err != nil {
-				ErrorLogger.Printf("Error creating bot %s: %v", cfg.ID, err)
+				logStartFailure(cfg.ID, err)
 				return
 			}
 			go bot.Start(ctx)
@@ -76,6 +80,17 @@ func main() {
 	InfoLogger.Println("All bots have stopped. Exiting application.")
 }
 
+// logStartFailure logs why the bot of the config with identifier id did not
+// start (processBots.newBot's err): the process's stop, as an information,
+// or a failure for good, as an error ("Error creating bot").
+func logStartFailure(id string, err error) {
+	if errors.Is(err, errStartStopped) {
+		InfoLogger.Printf("[%s] not started: %v", id, err)
+		return
+	}
+	ErrorLogger.Printf("Error creating bot %s: %v", id, err)
+}
+
 // processBots is what the bots of one process share: the sweep of the
 // bots of the database no config here runs, which one of those that run
 // takes on (scoped H-B1 M7), the registry of the Business connections
@@ -96,12 +111,19 @@ func newProcessBots(configs []BotConfig, notRun configsNotRun) processBots {
 }
 
 // newBot is the bot of cfg (NewBot), sharing what the process's bots share.
-// One that fails to start is not retried: the steward sweeps its videos as
-// those of a bot not run here (startFailed).
-func (p processBots) newBot(db *gorm.DB, cfg BotConfig, clock Clock, tgClient TelegramClient) (*Bot, error) {
-	bot, err := NewBot(db, cfg, clock, tgClient)
+// Its Telegram init is tried again while its errors may pass, until ctx, the
+// process's run, ends (initTelegramBot), and meanwhile it is not marked: no
+// stand-in of the steward's ever stands for a bot that may yet start
+// (HC2-43). One whose start fails for good (a bad token, a database error)
+// is not retried, and is marked: the steward sweeps its videos as those of
+// a bot not run here (startFailed). One whose start the process's stop
+// ended (errStartStopped) is not marked: the process is ending.
+func (p processBots) newBot(ctx context.Context, db *gorm.DB, cfg BotConfig, clock Clock, tgClient TelegramClient) (*Bot, error) {
+	bot, err := NewBot(ctx, db, cfg, clock, tgClient)
 	if err != nil {
-		p.orphans.startFailed(cfg.ID)
+		if !errors.Is(err, errStartStopped) {
+			p.orphans.startFailed(cfg.ID)
+		}
 		return nil, err
 	}
 	bot.orphans, bot.peers, bot.proofs = p.orphans, p.peers, p.proofs
