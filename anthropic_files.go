@@ -115,11 +115,12 @@ func (b *Bot) uploadsExpireAt(started time.Time) *time.Time {
 }
 
 // uploadImageToAnthropic sends data to the Files API as filename, in one
-// request: the SDK never sends it again (HC2-76: it would send the same
-// name, and a second file could be stored under it, one no journal entry
-// names), as uploadItemImage does that itself, under a name of its own.
-// opts are the call's own (uploadAnswer's watch). An answer that names no
-// file fails it (errNoFileID).
+// request: the SDK's retries never send it again (HC2-76: they would send
+// the same name, and a second file could be stored under it, one no journal
+// entry names), as uploadItemImage does that itself, under a name of its
+// own; nothing else sends it again once the Files API may have taken it
+// (upload_retry.go). opts are the call's own (uploadAnswer's watch). An
+// answer that names no file fails it (errNoFileID).
 func (b *Bot) uploadImageToAnthropic(ctx context.Context, data []byte, filename, contentType string, opts ...option.RequestOption) (string, error) {
 	params := anthropic.FileUploadParams{File: anthropic.File(bytes.NewReader(data), filename, contentType)}
 	if expiry, ok := b.uploadExpiry(); ok {
@@ -583,10 +584,12 @@ func queuedFiles(ctx context.Context) context.Context {
 // r5b #1, scoped r5b F-A, F-D). That set is kept in memory only: a process
 // that stops first leaves the row to the next start's pass
 // (blankOldKeptRows), which finds a row by its kept_row cleanup, if that
-// record was stored, or else to the retention sweep. The failure also marks
-// the database (keptBlankFailed), and the next sweep tick of a bot of this
-// process runs that pass again, from the first (maintain; scoped H-B1 r5
-// F1, blind r5 #1, r5b F-C).
+// record was stored, or else to the retention sweep; with retention_days 0
+// there is none (sweepRetention), and the row keeps its text until a
+// /clear_hard of its conversation (hardDeleteScope; blind hc2h). The
+// failure also marks the database (keptBlankFailed), and the next sweep
+// tick of a bot of this process runs that pass again, from the first
+// (maintain; scoped H-B1 r5 F1, blind r5 #1, r5b F-C).
 //
 // It reports whether the blanking went through.
 func (b *Bot) keepForFileCleanup(ids []uint) bool {
@@ -672,7 +675,8 @@ func (b *Bot) blankOldKeptRows() (more bool) {
 // tidy tick of a bot of this process sharing the database blanks them
 // (reblankFailed). In memory only: a process that ends first leaves them
 // to the blanking pass of the next start, for those a kept_row cleanup
-// names, or to the retention sweep.
+// names, or to the retention sweep (with retention_days 0, none: to a
+// /clear_hard of their conversation, as keepForFileCleanup says).
 var blankRetriesDBs sync.Map
 
 // blankRetries is a set of rows to blank again, by id; guarded by mu, a

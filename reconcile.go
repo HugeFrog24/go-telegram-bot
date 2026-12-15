@@ -57,9 +57,9 @@ import (
 // A delete that fails is recorded for the cleanup job, as any other. A
 // journaled file found held, deleted, or so recorded is handled: the one
 // entry it was given closes (journaledUploads, closeJournalEntries), and
-// any others with its name (only names without a nonce are shared) stay
-// open, as do those of the files of a page the delete bound or a 429 cut
-// short. A failure to list or to read the rows
+// any others with its name (only names without a nonce are shared by
+// several entries) stay open, as do those of the files of a page the
+// delete bound or a 429 cut short. A failure to list or to read the rows
 // ends the run, deleting nothing more, and so does the Files API's rate
 // limit (a 429): the next run goes on from the same page.
 const (
@@ -94,6 +94,9 @@ func (b *Bot) reconcileUploads(ctx context.Context) (deleted int) {
 			}
 			return deleted
 		}
+		// Its !known is a guard the run's first check leaves unreachable
+		// (scoped hc2h S4): Telegram's time, once known, stays known
+		// (serverTime.at).
 		now, known := b.reconcileNow()
 		if !known {
 			return deleted // this page again next run

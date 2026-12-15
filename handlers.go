@@ -408,11 +408,13 @@ func (b *Bot) uploadPhotoFromItem(ctx context.Context, item *models.Message, row
 // else a backoff (uploadRetryDelay), when that wait fits in what is left of
 // it; otherwise, and once that has run out, it is not (HC2-76). Each
 // attempt has a nonce, a name and a journal entry of its own, live asked
-// once that entry is committed, and is one request, which the SDK never
-// sends again: each file the Files API may store is named by an entry of
-// its own. An attempt the Files API refused outright stored nothing
-// (uploadAnswer's refused: a 400 to 499 but a 408 or 409), and its entry is
-// closed at once; any other failed attempt's stays open, for the reconcile,
+// once that entry is committed, and is one request, which the SDK's
+// retries never send again, nor anything else once the Files API may have
+// taken it (upload_retry.go): each file the Files API may store is named
+// by an entry of its own. An attempt the Files API refused outright stored
+// nothing (uploadAnswer's refused: a 400 to 499 but a 408 or 409), and its
+// entry is closed at once; any other failed attempt's (a 2xx answer that
+// names no file among them: errNoFileID) stays open, for the reconcile,
 // which deletes its file if one was stored, or until its life ends
 // (dropStaleJournal). The last attempt's error is returned.
 func (b *Bot) uploadItemImage(ctx context.Context, row Message, itemID int, data []byte, live func() error) (string, error) {

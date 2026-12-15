@@ -142,9 +142,11 @@ func (b *Bot) closeJournalEntries(entries []uint) {
 // (formatUploadFilename), so an entry names one upload only: a held twin
 // of an orphan (Telegram delivering its message again), or a copy of the
 // database's upload of the same message, has a name of its own (blind H-B1
-// r4 #1, #3). Only names from before the nonce can be shared, by several
-// uploads and entries, and none of those entries outlives
-// uploadJournalLife. The entries are read deletionChunk names at a time.
+// r4 #1, #3). Only names from before the nonce, or that an earlier
+// version's SDK sent again (HC2-76: copies of one upload under its one
+// entry), can be shared, by several uploads (and, before the nonce,
+// entries), and none of those entries outlives uploadJournalLife. The
+// entries are read deletionChunk names at a time.
 func (b *Bot) journaledUploads(uploads []listedUpload) ([]listedUpload, error) {
 	var names []string
 	for _, u := range uploads {

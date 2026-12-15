@@ -12,15 +12,24 @@ import (
 )
 
 // An upload to the Files API is sent again by the bot itself, never by the
-// Anthropic SDK (HC2-76, blind H-B1 r4 #1c): the SDK sends the same request
-// again, the same name with it, so an upload the Files API stored before
-// its answer was lost could be stored twice under one journal entry's name,
-// and the bot would record one of the two files, close the entry, and leave
-// the other one named by no entry, which the reconcile never deletes. The
-// bot sends each attempt under a name and a journal entry of its own
-// (uploadItemImage), so each file the Files API may have stored is named
-// by an entry of its own; it resends what the SDK would have resent, as
-// often (uploadAttempts), after the wait the SDK would have waited.
+// Anthropic SDK's retries (HC2-76, blind H-B1 r4 #1c): the SDK sends the
+// same request again, the same name with it, so an upload the Files API
+// stored before its answer was lost could be stored twice under one journal
+// entry's name, and the bot would record one of the two files, close the
+// entry, and leave the other one named by no entry, which the reconcile
+// never deletes. The bot sends each attempt under a name and a journal
+// entry of its own (uploadItemImage), so each file the Files API may have
+// stored is named by an entry of its own; it resends what the SDK would have
+// resent, as often (uploadAttempts), after the wait the SDK would have
+// waited (but a 2xx that names its file, a success whatever its
+// x-should-retry says, and a wait past what is left of the upload's time,
+// which the SDK began and the deadline cut short, and the bot does not
+// begin: waitToResend). Nothing else sends an upload again once the Files
+// API may have taken it (blind hc2h F4): the SDK's bearer auth resends one
+// after a 401, for credentials it renews (OAuth, federation, a profile), and
+// Go's HTTP transport one it wrote none of, or, over HTTP/2, one whose
+// stream the server refused or never processed (recheckOnResend's doc says
+// how often), none of which the Files API took.
 
 // uploadAttempts is how many times uploadItemImage sends an upload at most:
 // once, and twice again, as the SDK's own resends did (its MaxRetries 2).
@@ -28,12 +37,15 @@ const uploadAttempts = 3
 
 // uploadAnswer is what one upload request came back with, as the SDK's
 // send loop sees it with no resend left (anthropic-sdk-go v2.9.0,
-// requestconfig.go's send): whether it was sent at all (the SDK fails a
-// request it cannot build before sending it), its answer (nil for none: a
-// connection that failed, or dropped before the answer's status came), and
-// whether reading that answer's body failed (a connection that dropped as
-// it came). record, the call's middleware, notes all three; the SDK reads
-// the body on the call's own goroutine, before the call returns.
+// requestconfig.go's send): whether it reached record, the call's
+// middleware, which the SDK runs as it hands the request to the HTTP client
+// (sent: a request the SDK fails before that, as one it cannot build or
+// fetch credentials for, never does; one that does may still leave no
+// byte, its context already over), its answer (nil for none: a connection
+// that failed, or dropped before the answer's status came), and whether
+// reading that answer's body failed (a connection that dropped as it
+// came). record notes all three; the SDK reads the body on the call's own
+// goroutine, before the call returns.
 type uploadAnswer struct {
 	sent bool
 	res  *http.Response
