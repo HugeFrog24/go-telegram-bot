@@ -422,18 +422,19 @@ func TestValidateConfig_AModelOfSpacesIsMissing(t *testing.T) { //NOSONAR go:S10
 	}
 }
 
-// I-5: a model with a space at its ends, or holding a character that
-// shows as nothing (a format character, Unicode's Cf, as U+200B; a
-// default-ignorable one, Other_Default_Ignorable_Code_Point, as U+3164,
-// the Hangul filler, which is no Cf), is refused at load, the error
-// naming the model quoted and why; a model ID as the API writes it passes.
+// I-5: a model with a space at its ends, or holding a format character
+// (Unicode's Cf: U+200B, the soft hyphen U+00AD) or another
+// default-ignorable code point (Other_Default_Ignorable_Code_Point:
+// U+3164, the Hangul filler, which is no Cf), is refused at load, the
+// error naming the model quoted, why, and the character; a model ID as the
+// API writes it passes.
 func TestValidateConfig_AModelThatShowsAsAnotherIsRefused(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	for _, c := range []struct{ model, why string }{
 		{"claude-x ", "a space at its ends"},
 		{" claude-x", "a space at its ends"},
-		{"\u200bclaude-x", "an invisible character (U+200B)"},
-		{"\u3164", "an invisible character (U+3164)"},
-		{"claude-\u00adx", "an invisible character (U+00AD)"},
+		{"\u200bclaude-x", "a format or default-ignorable character (U+200B)"},
+		{"\u3164", "a format or default-ignorable character (U+3164)"},
+		{"claude-\u00adx", "a format or default-ignorable character (U+00AD)"},
 	} {
 		config := BotConfig{ID: "edge_model", TelegramToken: "t-edge", Model: c.model, MessagePerHour: 5, MessagePerDay: 10}
 		err := validateConfig(&config, map[string]bool{}, map[string]bool{})

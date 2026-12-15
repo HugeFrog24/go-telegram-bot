@@ -417,10 +417,14 @@ func loadConfigDir(dir string) ([]BotConfig, configsNotRun, error) {
 	return configs, notRun, nil
 }
 
-// invisible reports whether r shows as nothing: a format character
-// (Unicode's general category Cf: U+200B, U+200D, U+FEFF and the like) or
-// a default-ignorable one (Other_Default_Ignorable_Code_Point: U+115F,
-// U+3164 and the like), by Go's unicode tables.
+// invisible reports whether r is a format character (Unicode's general
+// category Cf: U+200B, U+200D, U+FEFF, the soft hyphen U+00AD, the bidi
+// controls) or another default-ignorable code point
+// (Other_Default_Ignorable_Code_Point: U+115F, U+3164 and the like), by
+// Go's unicode tables. Most of them show as nothing, though a few format
+// characters show (the Arabic number sign U+0600); and a variation
+// selector (U+FE0F) or the Braille blank U+2800, which show as nothing,
+// are not among them.
 func invisible(r rune) bool {
 	return unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r)
 }
@@ -523,14 +527,15 @@ func validateConfig(config *BotConfig, ids, tokens map[string]bool) error {
 	if strings.TrimSpace(config.Model) == "" {
 		return fmt.Errorf("missing 'model' field")
 	}
-	// A model with a space at its ends, or holding a character that shows
-	// as nothing, names no model the API knows, and reads in the log as one
-	// it may (I-5).
+	// A model with a space at its ends, or holding a format character or
+	// another default-ignorable one (invisible), names no model the API
+	// knows, and, as most such characters show as nothing, reads in the log
+	// as one it may (I-5).
 	if config.Model != strings.TrimSpace(config.Model) {
 		return fmt.Errorf("invalid 'model' value %q: a space at its ends", config.Model)
 	}
 	if i := strings.IndexFunc(config.Model, invisible); i >= 0 {
-		return fmt.Errorf("invalid 'model' value %q: an invisible character (%U)", config.Model, []rune(config.Model[i:])[0])
+		return fmt.Errorf("invalid 'model' value %q: a format or default-ignorable character (%U)", config.Model, []rune(config.Model[i:])[0])
 	}
 
 	switch config.Thinking {
