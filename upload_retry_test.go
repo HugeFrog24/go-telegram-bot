@@ -245,6 +245,24 @@ func TestUploadRetry_ADropped200LeavesNoUnjournaledFile(t *testing.T) { //NOSONA
 	assertNoUnjournaledFile(t, answerCut)
 }
 
+// answerNone is an uploadFront's answer: none, the connection dropped
+// before its status comes.
+func answerNone(w http.ResponseWriter) {
+	conn, _, err := w.(http.Hijacker).Hijack()
+	if err != nil {
+		return
+	}
+	_ = conn.Close()
+}
+
+// HC2-76: no answer at all after the store (the connection drops before the
+// answer's status comes), which the SDK counted as a lost connection and
+// sent again under the same name: the bot sends it again under a name of
+// its own (uploadAnswer's resend: no answer).
+func TestUploadRetry_NoAnswerAfterTheStoreLeavesNoUnjournaledFile(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	assertNoUnjournaledFile(t, answerNone)
+}
+
 // HC2-76: a 400 (the Files API refusing the upload outright: it stored
 // nothing) is not sent again, and its entry is closed at once: no entry
 // waits for a file that cannot exist. At 333fd50 the entry stayed open.
