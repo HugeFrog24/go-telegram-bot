@@ -41,7 +41,10 @@ Group=telegram-bot
 WorkingDirectory=/opt/go-telegram-bot
 # The command to start the bot
 ExecStart=/opt/go-telegram-bot/telegram-bot
-# Restart if crashed
+# Start the process again whenever it exits, but for a stop (systemctl
+# stop): a crash, or its exit once every bot of it has failed to start for
+# good ("All bots have stopped. Exiting application."), each bot then tried
+# anew
 Restart=always
 # Delay between restarts to avoid resource exhaustion
 RestartSec=5

@@ -54,11 +54,12 @@ var (
 // until an attempt of it succeeds (initTelegramBot): each attempt within
 // telegramInitTimeout, the client noting the HTTP status of its answer
 // (answerStatusKey, telegramHTTP). An attempt that fails with an error that
-// may pass (initRetryWait) is logged, with its number, its error and the
-// wait, and tried again after that wait. It returns how many attempts
-// failed, and nil once one succeeds, the error of the first that will not
-// pass, or errStartStopped once ctx, the process's run, has ended, during an
-// attempt or a wait. The bot's token is masked in what it logs and returns
+// may pass (initRetryWait) is logged, with its number, its error (the token
+// masked, then escaped and cut to 1 KiB: loggedError) and the wait, and
+// tried again after that wait. It returns how many attempts failed, and nil
+// once one succeeds, the error of the first that will not pass, or
+// errStartStopped once ctx, the process's run, has ended, during an attempt
+// or a wait. The bot's token is masked in what it logs and returns
 // (tokenMasked).
 func (b *Bot) telegramInitCall(ctx context.Context, method string, call func(context.Context) error) (failed int, err error) {
 	for attempt := 1; ; attempt++ {
@@ -90,9 +91,9 @@ func (b *Bot) telegramInitCall(ctx context.Context, method string, call func(con
 // attempt failed with err, its answer's HTTP status being status (0 for no
 // answer), may succeed if tried again, and how long to wait first
 // (initBackoff, or a 429's retry_after where that is longer). go-telegram's
-// typed errors (its errors.go) are told by errors.Is and errors.As, and a
-// 5xx, which it gives no type, by status, never by an error's text. It may
-// pass after:
+// typed errors (its errors.go) are told by errors.Is and errors.As, and an
+// answer it gives no type (a 5xx code, a gateway's JSON) by its HTTP status
+// alone, never by an error's text. It may pass after:
 //   - no answer, or one cut short: a network error, a net.Error in err's
 //     chain (the client's *url.Error: a dial, DNS or TLS failure, a reset, a
 //     refused redirect, the attempt's timeout; or a reset or a timeout as
@@ -100,16 +101,20 @@ func (b *Bot) telegramInitCall(ctx context.Context, method string, call func(con
 //   - an answer that is not Telegram's JSON, which go-telegram fails to
 //     decode (a *json.SyntaxError or *json.UnmarshalTypeError in err's
 //     chain): a proxy's or a gateway's page, whatever its status;
-//   - an answer with an HTTP status of 500 or more: Telegram's ok=false with
-//     a 5xx code, or a gateway's JSON;
+//   - an answer with an HTTP status of 500 or more, 408 or 429, whatever it
+//     holds but Telegram's refusals (below): Telegram's ok=false with a 5xx
+//     code, or a gateway's own JSON ({}, a message of its own);
 //   - Telegram's 409 (bot.ErrorConflict), and its 429
 //     (*bot.TooManyRequestsError), after its retry_after at least.
 //
 // Anything else will not pass, and ends the init: Telegram's 400, 401, 403
 // and 404 (bot.ErrorBadRequest, ErrorUnauthorized, ErrorForbidden,
-// ErrorNotFound: a bad token, or one revoked), its other codes, and a
-// request that could not be made (a token that makes no URL, which net/url
-// reports as a *url.Error of its own, "parse").
+// ErrorNotFound: a bad token, or one revoked), told first, so under any
+// status; its other codes, and a gateway's other JSON, under another status
+// (a 403 of a gateway's; a 200 that is not Telegram's answer: {}, null, or
+// Telegram's shape with a 5xx code); and a request that could not be made
+// (a token that makes no URL, which net/url reports as a *url.Error of its
+// own, "parse").
 func initRetryWait(err error, status, attempt int) (time.Duration, bool) {
 	var flood *bot.TooManyRequestsError
 	var urlErr *url.Error
@@ -160,13 +165,16 @@ func waitUnlessStopped(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// tokenMasked is err with the bot's token masked ("***") in its text, as it
-// is written and as strconv.Quote writes it, for the errors go-telegram does
-// not mask it in (it masks only a failed request's URL: its rawRequest): one
-// that quotes an answer's body (a proxy's page may echo the request's URL),
-// or a request that could not be made, whose URL net/url quotes. errors.Is
-// and errors.As see err. token is never blank: go-telegram makes no client
-// for a blank one (its New).
+// tokenMasked is err with the bot's token masked ("***") in its text, and
+// its secret part when long enough (tokenMasker: each in every form an
+// error's text can hold it in), for the errors go-telegram does not mask it
+// in (it masks only a failed request's URL, and there only the token as
+// written: its rawRequest): one that quotes an answer's body (a proxy's
+// page may echo the request's URL, percent-encoded or not), a failed
+// request whose URL holds the token escaped (a token holding a space), or a
+// request that could not be made, whose URL net/url quotes. errors.Is and
+// errors.As see err. token is never blank: go-telegram makes no client for
+// a blank one (its New).
 type tokenMasked struct {
 	err   error
 	token string
@@ -182,7 +190,7 @@ func (e tokenMasked) Unwrap() error { return e.err }
 // follows its first ':') holds for tokenMasker to mask it apart from the
 // whole token: a shorter one ("123:abc") would mask the same letters
 // wherever an error's text holds them. The whole token is masked whatever
-// its length. A token as Telegram issues it has a secret part of 35.
+// its length.
 const minMaskedSecret = 8
 
 // tokenMasker masks ("***") token, and its secret part when that is

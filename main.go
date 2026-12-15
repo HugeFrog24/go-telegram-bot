@@ -82,7 +82,9 @@ func main() {
 
 // logStartFailure logs why the bot of the config with identifier id did not
 // start (processBots.newBot's err): the process's stop, as an information,
-// or a failure for good, as an error ("Error creating bot").
+// or a failure for good, as an error ("Error creating bot"), each line
+// writing err as loggedError does (escaped, on one line, and cut to 1 KiB);
+// err itself is left as it is.
 func logStartFailure(id string, err error) {
 	if errors.Is(err, errStartStopped) {
 		InfoLogger.Printf("[%s] not started: %s", id, loggedError(err))
@@ -97,8 +99,9 @@ func logStartFailure(id string, err error) {
 // every one of them serves, so that no two of them answer each other's
 // businesses (L6), and what is known per model of its taking a
 // role:"system" message (systemProofs), so that a model is proven, sent a
-// canary or switched once for the process, and its canaries back off for
-// the process, whichever bot's call it was.
+// canary or switched once for the process, whichever bot's call it was, and
+// a canary it refused backs its canaries off for the process (one that
+// failed backs off only the bot whose call sent it).
 type processBots struct {
 	orphans *orphanSweep
 	peers   *peerRegistry

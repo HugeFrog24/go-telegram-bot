@@ -466,8 +466,8 @@ var (
 // self-test passes through the production runner, and neither ffmpeg nor
 // ffprobe is a release below the floor, a build the gate cannot judge that
 // video.accept_tool_version does not name, or a version run that failed
-// (checkToolVersions); it then logs "video watching on", which the load
-// does not, as the gate has not run by then (HC2-80). Otherwise it returns
+// (checkToolVersions). It does not log "video watching on": NewBot does,
+// once the bot's creation has succeeded (HC2-80, F-9). Otherwise it returns
 // nil, logging why when the block asked for the feature: one line, naming
 // the cause (paths are configuration, not content), or one for each tool
 // the version check turned it off for. It also reports whether the gate let
@@ -632,7 +632,11 @@ func messageType(msg *models.Message) string {
 // tgClient is given (tests): its Telegram init is tried while its errors may
 // pass, until ctx, the process's run, ends (initTelegramBot). A creation
 // that fails after the video gate let the tools run without a whole sandbox
-// gives that grant back (U-3): a bot that does not start runs no tool.
+// gives that grant back (U-3): a bot that does not start runs no tool. Once
+// the creation has succeeded, past its last step that can fail (the
+// Telegram init; with a client given, the database reads before it), a bot
+// whose gate turned video on logs "video watching on", once (F-9): a bot
+// whose init was refused, or ended by the process's stop, does not.
 func NewBot(ctx context.Context, db *gorm.DB, config BotConfig, clock Clock, tgClient TelegramClient) (_ *Bot, err error) {
 	var botEntry BotModel
 	err = db.Where("identifier = ?", config.ID).First(&botEntry).Error
@@ -3850,9 +3854,10 @@ var adminBotCommands = []models.BotCommand{
 }
 
 // registerAdminCommandsForUser sets the admin commands for telegramID's
-// chat, a failure logged, on ctx, its caller's, so the caller's end ends
-// the call, and within telegramInitTimeout, as setElevatedCommands sets
-// each at the start (I-2).
+// chat, a failure logged (headed by the bot's identifier, the token masked
+// in it, escaped and cut: tokenMasked, loggedError), on ctx, its caller's,
+// so the caller's end ends the call, and within telegramInitTimeout, as
+// setElevatedCommands sets each at the start (I-2).
 func (b *Bot) registerAdminCommandsForUser(ctx context.Context, telegramID int64) {
 	allCommands := make([]models.BotCommand, 0, len(publicBotCommands)+len(adminBotCommands))
 	allCommands = append(allCommands, publicBotCommands...)
@@ -3870,8 +3875,12 @@ func (b *Bot) registerAdminCommandsForUser(ctx context.Context, telegramID int64
 }
 
 // setElevatedCommands sets the admin commands for each of users who is the
-// owner or may set the model, once each, a failure logged, each call within
-// telegramInitTimeout and ended by ctx's end (initTelegramBot's).
+// owner or may set the model, once each, each call within
+// telegramInitTimeout and ended by ctx's end (initTelegramBot's). A failure
+// is logged, headed by id (the bot's identifier), token (the bot's) masked
+// in it (tokenMasked), escaped and cut (loggedError). ctx's end, the
+// process's stop, ends the loop too: no line for the call it ended, nor for
+// the users it did not reach.
 func setElevatedCommands(ctx context.Context, tgBot TelegramClient, users []User, id, token string) {
 	allCommands := make([]models.BotCommand, 0, len(publicBotCommands)+len(adminBotCommands))
 	allCommands = append(allCommands, publicBotCommands...)
