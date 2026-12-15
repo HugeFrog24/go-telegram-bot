@@ -484,10 +484,11 @@ func answerBody(status int, body string, headers ...string) func(w http.Response
 // absent, empty, or no JSON string (the SDK reads {"id":5} as "5"), after
 // the Files API stored the upload, is a failed attempt: nothing is
 // recorded, and its entry stays open, so the reconcile deletes the file
-// stored under its name. It is not sent again, as a 2xx whose body fails to
-// decode is not. At 2add94f the bot recorded "" or "5", which closed the one
-// entry that named the stored file: no stored file may be left that no
-// message holds and no entry names.
+// stored under its name. It is sent again only as a 2xx whose body fails to
+// decode is: when its x-should-retry says "true" (the last case). At 2add94f
+// the bot recorded "" or "5", which closed the one entry that named the
+// stored file: no stored file may be left that no message holds and no
+// entry names.
 func TestUploadRetry_A2xxThatNamesNoFileIsAFailedAttempt(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	for _, c := range []struct{ name, body string }{
 		{"no id", `{}`},
@@ -575,7 +576,7 @@ func TestUploadRetry_A408AfterTheStoreLeavesNoUnjournaledFile(t *testing.T) { //
 
 // The scoped hc2h S3: each attempt's answer is its own. A first attempt
 // whose answer was cut short, after the store, is sent again (after the
-// backoff, under half a second), and the resend's 400 is not sent a third
+// backoff, half a second at most), and the resend's 400 is not sent a third
 // time: the cut attempt's entry stays open, the 400's is closed.
 func TestUploadRetry_ACutAnswerThenA400IsNotSentAThirdTime(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	files := &filesListing{}
