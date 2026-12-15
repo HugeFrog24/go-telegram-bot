@@ -465,3 +465,96 @@ func TestUploadRetry_AnUploadNeverSentIsNotSentAgain(t *testing.T) { //NOSONAR g
 	assert.Empty(t, posts(), "nothing reached the Files API")
 	assert.Len(t, journalNames(t, b), 1, "one attempt, and its entry")
 }
+
+// answerBody is an uploadFront's answer: status, with body, as JSON, and the
+// headers given (name, value, ...).
+func answerBody(status int, body string, headers ...string) func(w http.ResponseWriter) {
+	return func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		for i := 0; i+1 < len(headers); i += 2 {
+			w.Header().Set(headers[i], headers[i+1])
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}
+}
+
+// Blind hc2h F1 (the walk's "200 {} after the store" and "200 id of the
+// wrong type after the store"): a 2xx answer that names no file, its id
+// absent, empty, or no JSON string (the SDK reads {"id":5} as "5"), after
+// the Files API stored the upload, is a failed attempt: nothing is
+// recorded, and its entry stays open, so the reconcile deletes the file
+// stored under its name. It is not sent again, as a 2xx whose body fails to
+// decode is not. At 2add94f the bot recorded "" or "5", which closed the one
+// entry that named the stored file: no stored file may be left that no
+// message holds and no entry names.
+func TestUploadRetry_A2xxThatNamesNoFileIsAFailedAttempt(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, c := range []struct{ name, body string }{
+		{"no id", `{}`},
+		{"an id of the wrong type", `{"id":5,"type":"file"}`},
+		{"an empty id", `{"id":"","type":"file"}`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			files := &filesListing{}
+			b, posts := frontedUploadBot(t, files, uploadFront{stored: true, answer: answerBody(http.StatusOK, c.body)})
+
+			fileID, err := itemUpload(b, nil)
+			if err == nil { // recorded on its row, as recordMediaRow records a success
+				holdUpload(t, b, chatKey(customer.ID), "the photo's row", fileID)
+				b.closeJournal([]string{fileID})
+			}
+			stored := filesHeld(files)
+			b.reconcileUploads(context.Background())
+
+			t.Logf("posted %v; stored %+v; returned %q, %v; reconcile deleted %v", postedNames(posts()), stored, fileID, err, files.deletes())
+			require.Len(t, stored, 1, "the upload stored")
+			assert.Empty(t, filesHeld(files), "no stored file left that no message holds: its entry named it, and the reconcile deleted it")
+			assert.Equal(t, []string{stored[0].id}, files.deletes())
+			assert.Empty(t, journalNames(t, b), "its entry closed by the reconcile")
+			require.Error(t, err, "a failed attempt")
+			assert.Contains(t, err.Error(), "anthropic files upload: ", "wrapped as the call's other errors")
+			assert.Empty(t, fileID)
+			assert.Len(t, posts(), 1, "not sent again")
+		})
+	}
+	// No answer body at all (null): its id is absent too.
+	t.Run("no body", func(t *testing.T) {
+		files := &filesListing{}
+		b, posts := frontedUploadBot(t, files, uploadFront{stored: true, answer: answerBody(http.StatusOK, `null`)})
+
+		var err error
+		assert.NotPanics(t, func() { _, err = itemUpload(b, nil) }, "a failed attempt, not a panic")
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "anthropic files upload: ")
+		sent := posts()
+		require.Len(t, sent, 1, "not sent again")
+		assert.Equal(t, []string{sent[0].name}, journalNames(t, b), "its entry open, for the reconcile")
+	})
+	// An answer's x-should-retry decides, as for any failed attempt: one that
+	// says "true" is sent again under a name of its own, and the first
+	// attempt's entry, open, has its file reconciled.
+	t.Run("no id, and x-should-retry true", func(t *testing.T) {
+		assertNoUnjournaledFile(t, answerBody(http.StatusOK, `{}`, "x-should-retry", "true", "Retry-After-Ms", "1"))
+	})
+}
+
+// A 2xx answer's file id is taken whatever its form, as long as it is a
+// JSON string, not empty (blind hc2h F1's fix makes no rule of its form: a
+// change of the Files API's id format must not fail every upload): one
+// with no file_ prefix lands, and its entry is the one its record closes.
+func TestUploadRetry_AFileIDOfAnyFormIsRecorded(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	files := &filesListing{}
+	b, posts := frontedUploadBot(t, files, uploadFront{answer: answerBody(http.StatusOK,
+		`{"id":"9f2c-upload.7","type":"file","filename":"x.jpg","mime_type":"image/jpeg","size_bytes":4,"created_at":"2026-12-15T00:00:00Z","downloadable":false}`)})
+
+	fileID, err := itemUpload(b, nil)
+
+	require.NoError(t, err)
+	assert.Equal(t, "9f2c-upload.7", fileID)
+	sent := posts()
+	require.Len(t, sent, 1)
+	assert.Equal(t, []string{sent[0].name}, journalNames(t, b), "its entry open until its file is recorded")
+	b.closeJournal([]string{fileID})
+	assert.Empty(t, journalNames(t, b), "its entry is the one its record closes")
+}

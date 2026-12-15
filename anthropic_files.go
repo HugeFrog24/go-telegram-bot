@@ -118,7 +118,8 @@ func (b *Bot) uploadsExpireAt(started time.Time) *time.Time {
 // request: the SDK never sends it again (HC2-76: it would send the same
 // name, and a second file could be stored under it, one no journal entry
 // names), as uploadItemImage does that itself, under a name of its own.
-// opts are the call's own (uploadAnswer's watch).
+// opts are the call's own (uploadAnswer's watch). An answer that names no
+// file fails it (errNoFileID).
 func (b *Bot) uploadImageToAnthropic(ctx context.Context, data []byte, filename, contentType string, opts ...option.RequestOption) (string, error) {
 	params := anthropic.FileUploadParams{File: anthropic.File(bytes.NewReader(data), filename, contentType)}
 	if expiry, ok := b.uploadExpiry(); ok {
@@ -128,8 +129,21 @@ func (b *Bot) uploadImageToAnthropic(ctx context.Context, data []byte, filename,
 	if err != nil {
 		return "", fmt.Errorf("anthropic files upload: %w", err)
 	}
+	if resp == nil || !strings.HasPrefix(resp.JSON.ID.Raw(), `"`) || resp.ID == "" {
+		return "", fmt.Errorf("anthropic files upload: %w", errNoFileID)
+	}
 	return resp.ID, nil
 }
+
+// errNoFileID is an upload's 2xx answer that names no file: no body (null),
+// or an id absent, empty, or not a JSON string (blind hc2h F1). The SDK's
+// decoder reads an id of another type into the string loosely ({"id":5}
+// reads "5", and its field counts as Valid), so the id's raw JSON is what
+// tells: a JSON string's starts with its quote. An id is taken whatever its
+// form otherwise: its format may change. Such an answer may follow a store,
+// so it is a failed attempt like any other (uploadItemImage): its entry
+// stays open for the reconcile, and nothing records the id.
+var errNoFileID = errors.New("the answer names no file id")
 
 func (b *Bot) deleteFileFromAnthropic(ctx context.Context, fileID string) error {
 	_, err := b.anthropicClient.Files.Delete(ctx, fileID, anthropic.FileDeleteParams{})
