@@ -452,11 +452,6 @@ func logConfigAdvisories(config *BotConfig) {
 			config.ID)
 	}
 
-	if config.Video != nil {
-		InfoLogger.Printf("[%s] video watching on: lookups are narrated only on models that write progress notes",
-			config.ID)
-	}
-
 	// An MCP server acts with the operator's credentials (its
 	// authorization_token) for whoever writes to the bot; with no
 	// allowed_tools, every tool it offers is enabled (buildMessageParams).

@@ -466,13 +466,14 @@ var (
 // self-test passes through the production runner, and neither ffmpeg nor
 // ffprobe is a release below the floor, a build the gate cannot judge that
 // video.accept_tool_version does not name, or a version run that failed
-// (checkToolVersions). Otherwise it returns nil, logging why when the block
-// asked for the feature: one line, naming the cause (paths are
-// configuration, not content), or one for each tool the version check
-// turned it off for. It also reports whether the gate let the tools run
-// without a whole sandbox for the process (unsandboxedGrants), a grant that
-// stays with the bot it turned video on for: NewBot gives it back when the
-// bot's creation fails after the gate (U-3).
+// (checkToolVersions); it then logs "video watching on", which the load
+// does not, as the gate has not run by then (HC2-80). Otherwise it returns
+// nil, logging why when the block asked for the feature: one line, naming
+// the cause (paths are configuration, not content), or one for each tool
+// the version check turned it off for. It also reports whether the gate let
+// the tools run without a whole sandbox for the process (unsandboxedGrants),
+// a grant that stays with the bot it turned video on for: NewBot gives it
+// back when the bot's creation fails after the gate (U-3).
 func resolveVideo(config *BotConfig, install string) (*VideoConfig, bool) {
 	if config.Video == nil {
 		return nil, false
@@ -537,6 +538,7 @@ func resolveVideo(config *BotConfig, install string) (*VideoConfig, bool) {
 	}
 	logSandbox(config.ID, noSandbox == nil, report)
 	logVideoJobs()
+	InfoLogger.Printf("[%s] video watching on: lookups are narrated only on models that write progress notes", config.ID)
 	video := config.Video.withDefaults()
 	return &video, granted
 }

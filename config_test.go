@@ -1099,6 +1099,10 @@ func TestVideoConfig_WithDefaults(t *testing.T) { //NOSONAR go:S100 -- underscor
 	}
 }
 
+// HC2-80 (I-4): the load says nothing of video, with a video block or
+// without: whether video is on is the gate's, at the bot's creation, which
+// logs "video watching on" once it turns it on
+// (TestNewBot_VideoWatchingOnIsLoggedOnceTheGateTurnsItOn).
 func TestLogConfigAdvisories_Video(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	var logged bytes.Buffer
 	prev := InfoLogger
@@ -1107,14 +1111,9 @@ func TestLogConfigAdvisories_Video(t *testing.T) { //NOSONAR go:S100 -- undersco
 
 	cfg := thinkingTestConfig("bot-video-adv")
 	logConfigAdvisories(&cfg)
-	if strings.Contains(logged.String(), "video watching on") {
-		t.Errorf("advisory logged without a video block: %q", logged.String())
-	}
-
 	cfg.Video = &VideoConfig{}
 	logConfigAdvisories(&cfg)
-	want := "[bot-video-adv] video watching on: lookups are narrated only on models that write progress notes"
-	if !strings.Contains(logged.String(), want) {
-		t.Errorf("log %q does not contain %q", logged.String(), want)
+	if strings.Contains(logged.String(), "video watching on") {
+		t.Errorf("the load advised video watching on: %q", logged.String())
 	}
 }

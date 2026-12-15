@@ -199,6 +199,54 @@ func onPath(t *testing.T) {
 	}
 }
 
+// HC2-80 (I-4): "video watching on" is logged once the gate turns video
+// on, from the bot's creation (resolveVideo), never at load, before the
+// gate has run: a config with a video block, loaded, then created with no
+// ffmpeg on PATH (the tool lookup's seam), logs the gate's off line and not
+// it; the same config created with its gate passing logs it, once.
+func TestNewBot_VideoWatchingOnIsLoggedOnceTheGateTurnsItOn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const on = "[video_on_bot] video watching on: lookups are narrated only on models that write progress notes"
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "video.json"),
+		[]byte(`{"id":"video_on_bot","active":true,"telegram_token":"t-video-on","owner_telegram_id":123,"model":"claude-haiku-4-5",`+
+			`"memory_size":10,"messages_per_hour":5,"messages_per_day":10,"temp_ban_duration":"1h","video":{}}`), 0o600))
+	// loadAndCreate loads dir and creates its bot, its video block video
+	// when that is set, and returns it with what was logged meanwhile.
+	loadAndCreate := func(t *testing.T, video *VideoConfig) (*Bot, string) {
+		t.Helper()
+		info := captureInfoLocked(t)
+		configs, _, err := loadConfigDir(dir)
+		require.NoError(t, err)
+		require.Len(t, configs, 1)
+		cfg := configs[0]
+		require.NotNil(t, cfg.Video, "the config's video block")
+		if video != nil {
+			cfg.Video = video
+		}
+		if videoTempRoot == "" {
+			useVideoTempRoot(t)
+		}
+		prev := unsandboxedGrants.Load()
+		t.Cleanup(func() { unsandboxedGrants.Store(prev) })
+		b, err := NewBot(context.Background(), setupTestDB(t), cfg, &MockClock{currentTime: time.Now()}, &MockTelegramClient{})
+		require.NoError(t, err)
+		return b, info.String()
+	}
+
+	t.Run("its gate fails: no ffmpeg on PATH", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		b, logged := loadAndCreate(t, nil)
+		assert.False(t, b.videoOn())
+		assert.Contains(t, logged, "[video_on_bot] video: ffmpeg/ffprobe not found on PATH; video watching is off")
+		assert.NotContains(t, logged, "video watching on")
+	})
+	t.Run("its gate passes", func(t *testing.T) {
+		b, logged := loadAndCreate(t, grantingVideo(t, nil))
+		require.True(t, b.videoOn())
+		assert.Equal(t, 1, strings.Count(logged, on), logged)
+	})
+}
+
 func TestNewBot_VideoGate(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	var logged, warned bytes.Buffer
 	prev, prevErr := InfoLogger, ErrorLogger
