@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
+	"github.com/anthropics/anthropic-sdk-go/v2/option"
 	"golang.org/x/time/rate"
 	"gorm.io/gorm"
 )
@@ -113,12 +114,17 @@ func (b *Bot) uploadsExpireAt(started time.Time) *time.Time {
 	return &at
 }
 
-func (b *Bot) uploadImageToAnthropic(ctx context.Context, data []byte, filename, contentType string) (string, error) {
+// uploadImageToAnthropic sends data to the Files API as filename, in one
+// request: the SDK never sends it again (HC2-76: it would send the same
+// name, and a second file could be stored under it, one no journal entry
+// names), as uploadItemImage does that itself, under a name of its own.
+// opts are the call's own (uploadAnswer's watch).
+func (b *Bot) uploadImageToAnthropic(ctx context.Context, data []byte, filename, contentType string, opts ...option.RequestOption) (string, error) {
 	params := anthropic.FileUploadParams{File: anthropic.File(bytes.NewReader(data), filename, contentType)}
 	if expiry, ok := b.uploadExpiry(); ok {
 		params.ExpiresInSeconds = anthropic.Int(int64(expiry / time.Second))
 	}
-	resp, err := b.anthropicClient.Files.Upload(ctx, params)
+	resp, err := b.anthropicClient.Files.Upload(ctx, params, append(slices.Clip(opts), option.WithMaxRetries(0))...)
 	if err != nil {
 		return "", fmt.Errorf("anthropic files upload: %w", err)
 	}

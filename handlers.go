@@ -400,34 +400,58 @@ func (b *Bot) uploadPhotoFromItem(ctx context.Context, item *models.Message, row
 // refusal is returned as it is (errPhotoCleared, errItemDeleted). What is
 // left between that check and the upload is the request's connect and
 // send: an item taken then is uploaded, then deleted again.
+//
+// An upload that fails for a reason that may pass (uploadAnswer's resend:
+// no answer, or one cut short, a 408, 409, 429 or 5xx, or as the answer's
+// x-should-retry says) is sent again, uploadAttempts times in all at most,
+// within the same photoUploadTimeout, after the wait its answer names, or
+// else a backoff (uploadRetryDelay), when that wait fits in what is left of
+// it; otherwise, and once that has run out, it is not (HC2-76). Each
+// attempt has a nonce, a name and a journal entry of its own, live asked
+// once that entry is committed, and is one request, which the SDK never
+// sends again: each file the Files API may store is named by an entry of
+// its own. An attempt the Files API refused outright stored nothing
+// (uploadAnswer's refused: a 400 to 499 but a 408 or 409), and its entry is
+// closed at once; any other failed attempt's stays open, for the reconcile,
+// which deletes its file if one was stored, or until its life ends
+// (dropStaleJournal). The last attempt's error is returned.
 func (b *Bot) uploadItemImage(ctx context.Context, row Message, itemID int, data []byte, live func() error) (string, error) {
 	uploadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), photoUploadTimeout)
 	defer cancel()
-	nonce, err := newUploadNonce()
-	if err != nil {
-		return "", err
+	for attempt := 1; ; attempt++ {
+		nonce, err := newUploadNonce()
+		if err != nil {
+			return "", err
+		}
+		filename := formatUploadFilename(b.install, b.botID, row.ChatID, itemID, nonce, "jpg")
+		// Its journal entry first (D10), with its name, nonce and all: an
+		// upload that never comes back keeps it, for the reconcile; one whose
+		// entry is not committed is not made, and fails as any upload does.
+		entry, err := b.openJournal(filename)
+		if err != nil {
+			return "", err
+		}
+		if err := live(); err != nil {
+			b.closeJournalEntries([]uint{entry})
+			return "", err
+		}
+		var answer uploadAnswer
+		fileID, err := b.uploadImageToAnthropic(uploadCtx, data, filename, "image/jpeg", answer.watch())
+		if err == nil {
+			b.uploadLanded(fileID, entry)
+			return fileID, nil
+		}
+		if answer.refused() {
+			b.closeJournalEntries([]uint{entry}) // nothing was stored
+		}
+		if attempt == uploadAttempts || !answer.resend() || !waitToResend(uploadCtx, uploadRetryDelay(answer.res, attempt-1)) {
+			return "", err
+		}
 	}
-	filename := formatUploadFilename(b.install, b.botID, row.ChatID, itemID, nonce, "jpg")
-	// Its journal entry first (D10), with its name, nonce and all: an
-	// upload that never comes back keeps it, for the reconcile; one whose
-	// entry is not committed is not made, and fails as any upload does.
-	entry, err := b.openJournal(filename)
-	if err != nil {
-		return "", err
-	}
-	if err := live(); err != nil {
-		b.closeJournalEntries([]uint{entry})
-		return "", err
-	}
-	fileID, err := b.uploadImageToAnthropic(uploadCtx, data, filename, "image/jpeg")
-	if err != nil {
-		return "", err
-	}
-	b.uploadLanded(fileID, entry)
-	return fileID, nil
 }
 
-// photoUploadTimeout bounds one photo's upload, which nothing else cancels.
+// photoUploadTimeout bounds one photo's upload, its resends with it
+// (uploadItemImage), which nothing else cancels.
 const photoUploadTimeout = 2 * time.Minute
 
 // mediaRequest is the turn request a media message of userID's to answers
