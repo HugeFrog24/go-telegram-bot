@@ -68,9 +68,10 @@ type Bot struct {
 	// with (switchModel).
 	configModel string
 	// proofs is what is known, per model, of its taking a role:"system"
-	// message (systemProofs: proven, switched, the canary in flight): the
-	// process's own, which main shares between the bots it runs and sets
-	// before Start, or this bot's alone (NewBot).
+	// message (systemProofs: proven and switched, and each bot's canary in
+	// flight and last one not accepted): the process's own, which main
+	// shares between the bots it runs and sets before Start, or this bot's
+	// alone (NewBot).
 	proofs *systemProofs
 
 	// albumsInFlight holds every album whose row is stored, or being stored,

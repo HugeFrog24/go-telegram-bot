@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -366,8 +367,10 @@ func TestSystemProof_TheSwitchIsPerModel(t *testing.T) { //NOSONAR go:S100 -- un
 	assert.Equal(t, []string{"A cat.", "Bye.", "Again.", "Once more."}, sent)
 }
 
-// HC2-1 ruling 3, the cap: one canary a model at a time. Two calls refused
-// at once both wait for the one canary in flight; a third call, which ends
+// HC2-1 ruling 3, the cap: one canary a model at a time, per bot (R3-1:
+// another bot's 400 sends its own, AnotherBotsCanaryInFlightIsNotWaitedFor).
+// Two calls of one bot refused at once both wait for its one canary in
+// flight; a third call, which ends
 // while it waits (a Stop), fails its turn at once, the canary going on.
 // Once the canary is accepted, the two fail with their own errors, and
 // nothing falls back.
@@ -752,7 +755,7 @@ func TestSystemProof_ARefusedCanaryIsRememberedThroughItsBackOff(t *testing.T) {
 	assert.NotContains(t, s.body(3), `"role":"system"`, "the second call's retry shows the record in its reply")
 	assert.Equal(t, 2, fallbackLogged(errs.String()))
 	assert.Contains(t, errs.String(), "the canary to claude-sonnet-5-5 was refused too (")
-	assert.Contains(t, errs.String(), "the last canary to claude-sonnet-5-5 (none goes again within 10m0s of it) was refused too (")
+	assert.Contains(t, errs.String(), "this bot's last canary to claude-sonnet-5-5 (it sends none again within 10m0s of it) was refused too (")
 	assert.False(t, b.proofs.isSwitched(anthropic.ModelClaudeSonnet5_5))
 	assert.False(t, b.proofs.isProven(anthropic.ModelClaudeSonnet5_5))
 }
@@ -777,25 +780,139 @@ func twoBotsOfAProcess(t *testing.T, a, b *srStub) (*Bot, *Bot) {
 	return bots[0], bots[1]
 }
 
-// R2-1 (g): a refused canary backs off the process (the proofs main's bots
-// share): bot a's canary, refused with a 400, answers bot b's 400 within
-// its back-off: b sends no canary, and falls back, from a's refusal.
-func TestSystemProof_ARefusedCanaryBacksOffEveryBotOfTheProcess(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	sa := &srStub{hold: -1, canary: systemRoleRefused, streams: [][]string{nil}}
-	sb := &srStub{hold: -1, canary: systemRoleRefused, streams: [][]string{nil}}
+// R3-1 (blind N1, its P16b inverted): a refused canary backs off only the
+// bot whose canary it was, as a failed one does: a 400 can be that bot's
+// key's own, a workspace's spend limit reached (the API's errors page). Bot
+// a's canary is refused so: a falls back, and a's next 400s within the
+// back-off send none and fall back from it, till the back-off ends, when
+// a's next 400 sends a canary again (refused again). Bot b's 400 within a's
+// back-off sends b's own canary, which the model accepts: b gets no
+// fallback, the model is proven, and nothing is switched.
+func TestSystemProof_ARefusedCanaryBacksOffItsOwnBotAlone(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	spendLimit := srRefusal{status: http.StatusBadRequest,
+		body: `{"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified workspace API usage limits. You will regain access on 2027-01-01 at 00:00 UTC."}}`}
+	sa := &srStub{hold: -1, canary: spendLimit, streams: [][]string{nil}}
+	sb := &srStub{hold: -1, streams: [][]string{nil}}
+	a, b := twoBotsOfAProcess(t, sa, sb)
+	errs := captureErrorsLocked(t)
+	clock := moveProofsClock(a.proofs)
+	model := anthropic.ModelClaudeSonnet5_5
+	k := chatKey(ownerChat)
+
+	assert.True(t, a.fallBack(t.Context(), k, model, errors.New("refused")), "a: its canary refused, a falls back")
+	assert.True(t, a.fallBack(t.Context(), k, model, errors.New("refused")), "a, within its back-off: from its refused canary")
+	assert.Equal(t, 1, sa.canaryCount(), "a's one canary")
+	clock.Add(int64(canaryBackOff - time.Second))
+	assert.True(t, a.fallBack(t.Context(), k, model, errors.New("refused")), "a, a second before its back-off ends")
+	assert.Equal(t, 1, sa.canaryCount(), "within the back-off still")
+	clock.Add(int64(time.Second))
+	assert.True(t, a.fallBack(t.Context(), k, model, errors.New("refused")), "a, its back-off over: its new canary refused")
+	assert.Equal(t, 2, sa.canaryCount(), "the back-off over: a canary again")
+	assert.Contains(t, errs.String(), "[backoff-a] a request to claude-sonnet-5-5")
+	assert.Contains(t, errs.String(), "the canary to claude-sonnet-5-5 was refused too (")
+	assert.Contains(t, errs.String(), "workspace API usage limits")
+	assert.Contains(t, errs.String(), "this bot's last canary to claude-sonnet-5-5 (it sends none again within 10m0s of it) was refused too (")
+
+	assert.False(t, b.fallBack(t.Context(), k, model, errors.New("refused")), "b: its own canary accepted, no fallback")
+	assert.Equal(t, 1, sb.canaryCount(), "b sends its own canary within a's back-off")
+	assert.Equal(t, 2, sa.canaryCount(), "a's two, none more")
+	assert.Contains(t, errs.String(), fmt.Sprintf("[backoff-b] a request to claude-sonnet-5-5 holding a role:\"system\" message was refused (chat %v): refused; "+
+		"the canary to claude-sonnet-5-5 took one, so the refusal is the request's own: no fallback", k))
+	assert.True(t, b.proofs.isProven(model), "b's canary proved the model")
+	assert.False(t, b.proofs.isSwitched(model), "nothing switched")
+	assert.Equal(t, 4, fallbackLogged(errs.String()), "a's four fallbacks, b's none")
+}
+
+// R3-1: fallBack's lines write each error as loggedError does, on one
+// line: the call's own (a proven model's line) and its canary's, whose
+// refusal quotes the answer's body, here a body that holds a newline and
+// a forged line.
+func TestSystemProof_FallBacksLinesWriteTheirErrorsOnOneLine(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	forged := srRefusal{status: http.StatusBadRequest,
+		body: "{\"type\":\"error\",\n\"error\":{\"type\":\"invalid_request_error\",\"message\":\"role 'system' is not supported\"}}"}
+	sa := &srStub{hold: -1, canary: forged, streams: [][]string{nil}}
+	sb := &srStub{hold: -1, streams: [][]string{nil}}
+	a, _ := twoBotsOfAProcess(t, sa, sb)
+	errs := captureErrorsLocked(t)
+	k := chatKey(ownerChat)
+
+	assert.True(t, a.fallBack(t.Context(), k, anthropic.ModelClaudeSonnet5_5, errors.New("refused\nERROR: [other] a forged line")))
+	a.proofs.prove(anthropic.ModelClaudeOpus5_5)
+	assert.False(t, a.fallBack(t.Context(), k, anthropic.ModelClaudeOpus5_5, errors.New("refused\nERROR: [other] a forged line")))
+	assert.Equal(t, 2, strings.Count(errs.String(), `refused\nERROR: [other] a forged line`), "the call's error, escaped, in both lines")
+	assert.Contains(t, errs.String(), `{"type":"error",\n"error":{`, "the canary's refusal, escaped")
+	assert.NotContains(t, errs.String(), "\nERROR: [other]")
+	assert.NotContains(t, errs.String(), "\n\"error\"")
+}
+
+// R3-1 (blind N6): a canary in flight is its own bot's. Bot a's canary is
+// held in flight; bot b's 400 sends b's own canary meanwhile, which the
+// model accepts, and b returns, with no fallback, while a's is still in
+// flight. Once a's is answered, refused, a gets no fallback either: the
+// model was proven since, by b's canary.
+func TestSystemProof_AnotherBotsCanaryInFlightIsNotWaitedFor(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	sa := &srStub{hold: -1, canary: systemRoleRefused, canaryHold: make(chan struct{}), streams: [][]string{nil}}
+	sb := &srStub{hold: -1, streams: [][]string{nil}}
+	a, b := twoBotsOfAProcess(t, sa, sb)
+	var release sync.Once
+	let := func() { release.Do(func() { close(sa.canaryHold) }) }
+	t.Cleanup(let) // before the stubs' servers close, which wait for their requests
+	errs := captureErrorsLocked(t)
+	model := anthropic.ModelClaudeSonnet5_5
+	k := chatKey(ownerChat)
+
+	aDone := make(chan bool, 1)
+	go func() { aDone <- a.fallBack(t.Context(), k, model, errors.New("refused")) }()
+	require.Eventually(t, func() bool { return sa.canaryCount() == 1 }, 5*time.Second, 10*time.Millisecond, "a's canary in flight")
+
+	bDone := make(chan bool, 1)
+	go func() { bDone <- b.fallBack(t.Context(), k, model, errors.New("refused")) }()
+	select {
+	case fell := <-bDone:
+		assert.False(t, fell, "b: its own canary accepted, no fallback")
+	case <-time.After(5 * time.Second):
+		t.Fatal("b waits for a's canary")
+	}
+	assert.Equal(t, 1, sb.canaryCount(), "b sent its own canary")
+	assert.Contains(t, errs.String(), "[backoff-b] a request to claude-sonnet-5-5")
+	assert.Contains(t, errs.String(), "the canary to claude-sonnet-5-5 took one, so the refusal is the request's own: no fallback")
+	select {
+	case <-aDone:
+		t.Fatal("a returned before its canary was answered")
+	default:
+	}
+
+	let()
+	select {
+	case fell := <-aDone:
+		assert.False(t, fell, "a: its canary refused, but the model proven since")
+	case <-time.After(5 * time.Second):
+		t.Fatal("a did not return")
+	}
+	assert.Contains(t, errs.String(), "the canary to claude-sonnet-5-5 was refused, but claude-sonnet-5-5 took one since: no fallback")
+	assert.Equal(t, 1, sa.canaryCount())
+	assert.Zero(t, fallbackLogged(errs.String()))
+	assert.False(t, a.proofs.isSwitched(model))
+}
+
+// R3-1: an accepted canary proves the model for every bot of the process.
+// Bot a's canary is accepted; bot b's later 400 sends no canary, and is
+// answered at once: the refusal is the request's own, no fallback.
+func TestSystemProof_AnAcceptedCanaryProvesTheModelForEveryBot(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	sa := &srStub{hold: -1, streams: [][]string{nil}}
+	sb := &srStub{hold: -1, canary: refusalOf("never sent"), streams: [][]string{nil}}
 	a, b := twoBotsOfAProcess(t, sa, sb)
 	errs := captureErrorsLocked(t)
 	model := anthropic.ModelClaudeSonnet5_5
 	k := chatKey(ownerChat)
 
-	assert.True(t, a.fallBack(t.Context(), k, model, errors.New("refused")), "a: its canary refused, a falls back")
+	assert.False(t, a.fallBack(t.Context(), k, model, errors.New("refused")), "a: its canary accepted")
 	assert.Equal(t, 1, sa.canaryCount())
-	assert.True(t, b.fallBack(t.Context(), k, model, errors.New("refused")), "b falls back, from a's refusal")
+	assert.False(t, b.fallBack(t.Context(), k, model, errors.New("refused")), "b: the model proven by a's canary")
 	assert.Zero(t, sb.canaryCount(), "b sends no canary")
-	assert.Contains(t, errs.String(), "[backoff-a] a request to claude-sonnet-5-5")
-	assert.Contains(t, errs.String(), "the canary to claude-sonnet-5-5 was refused too (")
-	assert.Contains(t, errs.String(), "[backoff-b] a request to claude-sonnet-5-5 holding a role:\"system\" message was refused (chat ")
-	assert.Contains(t, errs.String(), "the last canary to claude-sonnet-5-5 (none goes again within 10m0s of it) was refused too (")
+	assert.Contains(t, errs.String(), fmt.Sprintf("[backoff-b] a request to claude-sonnet-5-5 holding a role:\"system\" message was refused (chat %v): refused; "+
+		"claude-sonnet-5-5 took one since the process started, so the refusal is the request's own: no fallback", k))
+	assert.Zero(t, fallbackLogged(errs.String()))
 }
 
 // R2-1 (g), the blind review's P8 inverted: a failed canary backs off only
