@@ -3926,13 +3926,29 @@ var allowedUpdates = []string{
 }
 
 // telegramOptions are the options the bot's Telegram client is built with.
+// Its errors handler is the bot's own (logTelegramError), in place of
+// go-telegram's, which writes each error raw on the standard logger.
 func (b *Bot) telegramOptions() []bot.Option {
 	return []bot.Option{
 		bot.WithDefaultHandler(b.handleUpdate),
 		bot.WithSkipGetMe(), // called below, to learn the bot's username
 		bot.WithAllowedUpdates(allowedUpdates),
 		bot.WithHTTPClient(telegramPollTimeout, telegramHTTP{client: telegramHTTPClient().client, answered: b.noteAnswerDate}),
+		bot.WithErrorsHandler(b.logTelegramError),
 	}
+}
+
+// logTelegramError logs an error go-telegram reports on its own, outside
+// any call of the bot's (its errors handler): a failed getUpdates, which it
+// then tries again at its own pace, an update it could not decode (whose
+// text it quotes), the end of its run with updates not handled, a response
+// body it could not close. Each goes on ErrorLogger as "[<bot id>]
+// Telegram: <the error>", the token masked (tokenMasked) and the error
+// escaped and cut (loggedError): an answer's page, which go-telegram's
+// error quotes, can neither show the token, nor fill the log, nor forge a
+// line of it.
+func (b *Bot) logTelegramError(err error) {
+	ErrorLogger.Printf("[%s] Telegram: %s", b.config.ID, loggedError(tokenMasked{err: err, token: b.config.TelegramToken}))
 }
 
 // telegramHTTPClient is go-telegram's own client, with its timeout, but one

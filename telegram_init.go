@@ -239,15 +239,18 @@ func requestPathForm(s string) string {
 // maxLoggedError is the most of an error's text, in bytes, that a log line
 // writes through loggedError: the Telegram init's (a proxy's page is quoted
 // whole in go-telegram's error, its rawRequest, and every failed attempt is
-// logged), and fallBack's (an API error quotes its answer's body).
+// logged), go-telegram's own errors' (logTelegramError: each failed
+// getUpdates, the same), and fallBack's (an API error quotes its answer's
+// body).
 const maxLoggedError = 1 << 10
 
 // errorCutNote follows an error's text that loggedError cut.
 const errorCutNote = " … (cut)"
 
-// loggedError is err's text as a log line of the Telegram init, or of
-// fallBack, writes it, so that no page or body an answer brings can fill
-// the log or forge a line of it:
+// loggedError is err's text as a log line of the Telegram init, of
+// go-telegram's own errors (logTelegramError) or of fallBack writes it, so
+// that no page or body an answer brings can fill the log or forge a line of
+// it:
 // err's text as it is (a tokenMasked's, the token masked in it first), each
 // rune of it that strconv.IsPrint does not take (a newline, a carriage
 // return, a tab, ESC, U+2028, a byte that is not UTF-8) written as

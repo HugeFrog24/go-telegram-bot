@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -713,6 +714,49 @@ func TestTelegramInit_ATokenWithATrailingSpaceIsMaskedOnAReset(t *testing.T) { /
 	require.Len(t, *waits, 2)
 	assert.Equal(t, 2, strings.Count(warned.String(), "[init_space] Telegram init: getMe failed (attempt "))
 	assert.NotContains(t, warned.String(), secret)
+}
+
+// R3-3 (blind N3, its P19 inverted): go-telegram's own errors, outside any
+// call of the bot's (here a failed getUpdates, tried again at go-telegram's
+// own pace), go through the bot's errors handler (telegramOptions,
+// logTelegramError). A proxy's page that echoes the request's path, holds
+// new lines and a forged line, and runs past 1 KiB, is logged on
+// ErrorLogger as the bot's lines: each one line, "[<bot id>] Telegram: ",
+// then at most 1 KiB of the error and the cut's note, with no token. The
+// standard logger, go-telegram's own ("[TGBOT] [ERROR]"), gets nothing.
+func TestTelegramInit_GoTelegramsOwnErrorsAreTheBotsLines(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const secret = "SECRETruntime_0123456789abcdef"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyPage(http.StatusOK, "<html>Sign in\nINFO: 2026/12/15 10:00:00 main.go:1: [other_bot] forged line\n"+r.URL.Path+
+			strings.Repeat(" padding", 200)+"</html>")(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	std := &lockedBuffer{}
+	prevOut := log.Writer()
+	log.SetOutput(std)
+	t.Cleanup(func() { log.SetOutput(prevOut) })
+	errs := captureErrorsLocked(t)
+	b, _ := setupBotForTest(t, 123)
+	b.config.ID, b.config.TelegramToken = "runtime_bot", "123456:"+secret
+	tg, err := bot.New(b.config.TelegramToken, append(b.telegramOptions(), bot.WithServerURL(srv.URL))...)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	stop := time.AfterFunc(time.Second, cancel) // a stop, as the process's: go-telegram logs no line for it
+	defer stop.Stop()
+	defer cancel()
+	tg.Start(ctx) // until ctx ends: go-telegram's getUpdates, failing, tried again
+
+	assert.Empty(t, std.String(), "nothing on the standard logger")
+	lines := strings.Split(strings.TrimSuffix(errs.String(), "\n"), "\n")
+	require.GreaterOrEqual(t, len(lines), 2, "getUpdates tried again: %q", errs.String())
+	for _, line := range lines {
+		text, ok := strings.CutPrefix(line, "[runtime_bot] Telegram: ")
+		require.True(t, ok, "every line the bot's: %q", line)
+		assert.LessOrEqual(t, len(text), maxLoggedError+len(errorCutNote), "at most 1 KiB of the error, and the note")
+		assert.True(t, strings.HasSuffix(text, errorCutNote), "the page past 1 KiB, cut: %q", text)
+		assert.NotContains(t, line, secret)
+	}
+	assert.Contains(t, lines[0], `<html>Sign in\nINFO: 2026/12/15 10:00:00 main.go:1: [other_bot] forged line\n/bot***/getUpdates padding`)
 }
 
 // R2-1 (b): the lines that say an admin's commands were not set mask the
