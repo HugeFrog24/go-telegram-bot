@@ -172,8 +172,9 @@ func waitUnlessStopped(ctx context.Context, d time.Duration) bool {
 // rawRequest): one that quotes an answer's body (a proxy's page may echo
 // the request's URL, percent-encoded or not), or a request that could not
 // be made, whose URL net/url quotes. A request sent that failed holds no
-// path in its *url.Error (telegramHTTP.Do). errors.Is and errors.As see err. token
-// is never blank: go-telegram makes no client for a blank one (its New).
+// path in its *url.Error (telegramHTTP.Do). errors.Is and errors.As see
+// err. token is never blank: go-telegram makes no client for a blank one
+// (its New).
 type tokenMasked struct {
 	err   error
 	token string
@@ -250,9 +251,8 @@ const errorCutNote = " … (cut)"
 // loggedError is err's text as a log line of the Telegram init, of
 // go-telegram's own errors (logTelegramError) or of fallBack writes it, so
 // that no page or body an answer brings can fill the log or forge a line of
-// it:
-// err's text as it is (a tokenMasked's, the token masked in it first), each
-// rune of it that strconv.IsPrint does not take (a newline, a carriage
+// it: err's text as it is (a tokenMasked's, the token masked in it first),
+// each rune of it that strconv.IsPrint does not take (a newline, a carriage
 // return, a tab, ESC, U+2028, a byte that is not UTF-8) written as
 // strconv.Quote writes it (\n, \r, \t, \x1b, \u2028, \xff), and that cut,
 // at a rune, to maxLoggedError bytes at most, errorCutNote after it. A
