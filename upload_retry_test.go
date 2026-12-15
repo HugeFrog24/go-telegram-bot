@@ -558,3 +558,67 @@ func TestUploadRetry_AFileIDOfAnyFormIsRecorded(t *testing.T) { //NOSONAR go:S10
 	b.closeJournal([]string{fileID})
 	assert.Empty(t, journalNames(t, b), "its entry is the one its record closes")
 }
+
+// The scoped hc2h S2 (the controller's F-H1): a 409 after the store (a
+// conflict the API may have met after it took the upload) is sent again
+// under a name of its own, and the first attempt's entry is left open, as
+// a 409 may follow a store, so the reconcile deletes the file it stored.
+func TestUploadRetry_A409AfterTheStoreLeavesNoUnjournaledFile(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	assertNoUnjournaledFile(t, answerStatus(http.StatusConflict, "Retry-After-Ms", "1"))
+}
+
+// The scoped hc2h S2: the same for a 408 (the API gave up waiting for the
+// request, which it may have taken by then).
+func TestUploadRetry_A408AfterTheStoreLeavesNoUnjournaledFile(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	assertNoUnjournaledFile(t, answerStatus(http.StatusRequestTimeout, "Retry-After-Ms", "1"))
+}
+
+// The scoped hc2h S3: each attempt's answer is its own. A first attempt
+// whose answer was cut short, after the store, is sent again (after the
+// backoff, under half a second), and the resend's 400 is not sent a third
+// time: the cut attempt's entry stays open, the 400's is closed.
+func TestUploadRetry_ACutAnswerThenA400IsNotSentAThirdTime(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	files := &filesListing{}
+	b, posts := frontedUploadBot(t, files,
+		uploadFront{stored: true, answer: answerCut},
+		uploadFront{answer: answerStatus(http.StatusBadRequest)})
+
+	_, err := itemUpload(b, nil)
+
+	require.Error(t, err, "the 400 ends the upload")
+	assert.Contains(t, err.Error(), "400")
+	sent := posts()
+	require.Len(t, sent, 2, "the 400 is not sent again")
+	assert.Equal(t, []string{sent[0].name}, journalNames(t, b), "the cut attempt's entry open, the 400's closed")
+}
+
+// The scoped hc2h S3: the last attempt's failure is returned at once, with
+// no wait for a resend that is never made, even one its answer asks for and
+// that would fit (a Retry-After of 30 s, the first two answers' waits a
+// millisecond each). Bounded, so as not to wait out a wait to prove there
+// was none: the upload must be back within 15 s, and is, at once, when
+// right; one that waited after its last attempt fails the test at the 15 s,
+// before its 30 s are out.
+func TestUploadRetry_TheLastAttemptsFailureIsReturnedWithoutAWait(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	files := &filesListing{}
+	b, posts := frontedUploadBot(t, files,
+		uploadFront{answer: answerStatus(http.StatusServiceUnavailable, "Retry-After-Ms", "1")},
+		uploadFront{answer: answerStatus(http.StatusServiceUnavailable, "Retry-After-Ms", "1")},
+		uploadFront{answer: answerStatus(http.StatusServiceUnavailable, "Retry-After", "30")})
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		_, err := itemUpload(b, nil)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "503")
+	case <-time.After(15 * time.Second): // bounded: fails on what it finds, never hangs
+		t.Fatal("the upload waited after its last attempt")
+	}
+	assert.Less(t, time.Since(start), 10*time.Second, "no wait after the last attempt")
+	assert.Len(t, posts(), 3, "three attempts")
+}
