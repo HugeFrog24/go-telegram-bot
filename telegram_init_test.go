@@ -1014,3 +1014,141 @@ func TestTelegramInit_AStopDuringTheElevatedCommandsLogsNoLineForThem(t *testing
 	assert.Equal(t, 2, tg.callsOf("setMyCommands"), "the default commands, then the first elevated user's")
 	assert.False(t, shared.orphans.failedToStart(cfg.ID))
 }
+
+// boundInitAttempts lowers the bound on each call of the Telegram init
+// (telegramInitTimeout) to d for the test, so a call that is never
+// answered ends within it.
+func boundInitAttempts(t *testing.T, d time.Duration) {
+	t.Helper()
+	prev := telegramInitTimeout
+	telegramInitTimeout = d
+	t.Cleanup(func() { telegramInitTimeout = prev })
+}
+
+// R2-2 (the scoped review's P5, S-1): the waits stay within a minute
+// however many attempts fail, past the 34th, where a second doubled for
+// each would overflow: each the attempt-th backoff, a second doubled for
+// each attempt before, a minute at most, less under a quarter of it.
+func TestTelegramInit_TheWaitsStayWithinAMinuteHoweverManyAttempts(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for attempt := 1; attempt <= 70; attempt++ {
+		base := telegramInitMaxWait
+		if attempt <= 6 {
+			base = telegramInitFirstWait << (attempt - 1)
+		}
+		wait := initBackoff(attempt)
+		require.Greater(t, wait, base-base/4, "attempt %d's wait", attempt)
+		require.LessOrEqual(t, wait, base, "attempt %d's wait", attempt)
+	}
+}
+
+// R2-2 (the scoped review's P9, S-2): a getMe that is never answered ends
+// at the attempt's bound (telegramInitTimeout, lowered here), not at the
+// client's minute, and is tried again.
+func TestTelegramInit_AHungGetMeEndsAtItsAttemptsBound(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	_ = captureWarnings(t)
+	boundInitAttempts(t, 200*time.Millisecond)
+	tg := newTelegramStub(t)
+	arrived := make(chan struct{})
+	tg.script("getMe", holdAnswer(t, arrived))
+	waits := recordInitWaits(t)
+
+	start := time.Now()
+	_, b, err := startInit(t, initTestConfig("init_hung_getme"))
+	require.NoError(t, err)
+	assert.Equal(t, "stub_bot", b.username)
+	assert.Equal(t, 2, tg.callsOf("getMe"))
+	assert.Len(t, *waits, 1)
+	assert.Less(t, time.Since(start), 5*time.Second, "the attempt's bound, not the client's minute")
+}
+
+// R2-2 (the scoped review's P10, S-3): an elevated user's setMyCommands
+// that is never answered ends at its bound (telegramInitTimeout, lowered
+// here), not at the client's minute, a failure only logged, and the bot
+// starts.
+func TestTelegramInit_AHungElevatedUsersCommandsEndAtTheirBound(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	errs := captureErrors(t)
+	boundInitAttempts(t, 200*time.Millisecond)
+	tg := newTelegramStub(t)
+	arrived := make(chan struct{})
+	tg.script("setMyCommands", func(w http.ResponseWriter, _ *http.Request) { telegramOK(w, `true`) }, holdAnswer(t, arrived))
+
+	start := time.Now()
+	_, b, err := startInit(t, initTestConfig("init_hung_owner"))
+	require.NoError(t, err)
+	require.NotNil(t, b)
+	assert.Less(t, time.Since(start), 5*time.Second, "the call's bound, not the client's minute")
+	assert.Contains(t, errs.String(), "[init_hung_owner] Warning: could not set admin commands for user 1: ")
+}
+
+// R2-2 (the scoped review's P11, S-4): Telegram's typed refusal wins over
+// the answer's status: a 401 under a 503 status ends the start at once.
+func TestTelegramInit_ATypedRefusalUnderA5xxStatusEndsTheStart(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	_ = captureWarnings(t)
+	tg := newTelegramStub(t)
+	tg.script("getMe", jsonAnswer(http.StatusServiceUnavailable, `{"ok":false,"error_code":401,"description":"Unauthorized"}`))
+	waits := recordInitWaits(t)
+	cfg := initTestConfig("init_401_under_503")
+
+	shared, _, err := startInit(t, cfg)
+	require.ErrorIs(t, err, bot.ErrorUnauthorized)
+	assert.Equal(t, 1, tg.callsOf("getMe"), "one attempt")
+	assert.Empty(t, *waits)
+	assert.True(t, shared.orphans.failedToStart(cfg.ID))
+}
+
+// R2-2 (the scoped review's P12, S-5): a start that goes through after a
+// failed setMyCommands says so, as one after a failed getMe does.
+func TestTelegramInit_ALateSuccessOfTheCommandsIsLogged(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	_ = captureWarnings(t)
+	logged := captureInfo(t)
+	tg := newTelegramStub(t)
+	tg.script("setMyCommands", telegramRefusal(http.StatusInternalServerError, "Internal Server Error", 0))
+	_ = recordInitWaits(t)
+
+	_, _, err := startInit(t, initTestConfig("init_late_commands"))
+	require.NoError(t, err)
+	assert.Contains(t, logged.String(), "[init_late_commands] Telegram init: succeeded after 1 failed attempt(s)")
+}
+
+// cutBody answers 200 with a Content-Length longer than what it writes,
+// then closes the connection cleanly: the body's read ends in
+// io.ErrUnexpectedEOF, no net.Error.
+func cutBody(w http.ResponseWriter, _ *http.Request) {
+	conn, buf, err := w.(http.Hijacker).Hijack()
+	if err != nil {
+		return
+	}
+	_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{\"ok\":true,")
+	_ = buf.Flush()
+	_ = conn.Close()
+}
+
+// R2-2 (the controller's C1): an answer whose body is cut short
+// (io.ErrUnexpectedEOF, no net.Error) is tried again, and the bot starts.
+func TestTelegramInit_ABodyCutShortIsTriedAgain(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	_ = captureWarnings(t)
+	tg := newTelegramStub(t)
+	tg.script("getMe", cutBody)
+	waits := recordInitWaits(t)
+
+	_, b, err := startInit(t, initTestConfig("init_cut_body"))
+	require.NoError(t, err, "a body cut short does not end the start")
+	assert.Equal(t, "stub_bot", b.username)
+	assert.Equal(t, 2, tg.callsOf("getMe"))
+	assert.Len(t, *waits, 1)
+}
+
+// R2-2 (the controller's C1): Telegram's ok=true with a result of the wrong
+// JSON type (a *json.UnmarshalTypeError) is tried again, and the bot starts.
+func TestTelegramInit_AnAnswerOfTheWrongTypeIsTriedAgain(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	_ = captureWarnings(t)
+	tg := newTelegramStub(t)
+	tg.script("getMe", func(w http.ResponseWriter, _ *http.Request) { telegramOK(w, `"not a user"`) })
+	waits := recordInitWaits(t)
+
+	_, b, err := startInit(t, initTestConfig("init_wrong_type"))
+	require.NoError(t, err, "an answer of the wrong JSON type does not end the start")
+	assert.Equal(t, "stub_bot", b.username)
+	assert.Equal(t, 2, tg.callsOf("getMe"))
+	assert.Len(t, *waits, 1)
+}

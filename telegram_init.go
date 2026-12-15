@@ -26,9 +26,6 @@ import (
 // not dropped for it, and the other bots of the process run on whatever one
 // bot's init meets.
 const (
-	// telegramInitTimeout bounds each attempt of a call of the init: the five
-	// seconds getMe always had, and as many for setMyCommands.
-	telegramInitTimeout = 5 * time.Second
 	// telegramInitFirstWait is the wait after a call's first failed attempt,
 	// doubling after each one, up to telegramInitMaxWait (initBackoff).
 	telegramInitFirstWait = time.Second
@@ -40,12 +37,17 @@ const (
 // and is not marked as one whose start failed (processBots.newBot).
 var errStartStopped = errors.New("the process stopped before the bot's Telegram init succeeded")
 
-// The Telegram init's server and its wait between attempts: variables so
-// that tests can stand a stub in for Telegram (bot.WithServerURL) and take
-// the waits without waiting them out.
+// The Telegram init's server, its wait between attempts and its bound on
+// each: variables so that tests can stand a stub in for Telegram
+// (bot.WithServerURL), take the waits without waiting them out, and lower
+// the bound.
 var (
 	telegramInitOptions []bot.Option
 	telegramInitWait    = waitUnlessStopped
+	// telegramInitTimeout bounds each attempt of a call of the init: the five
+	// seconds getMe always had, and as many for setMyCommands (an elevated
+	// user's, and a promoted one's, each call).
+	telegramInitTimeout = 5 * time.Second
 )
 
 // telegramInitCall makes call, the call of the Telegram init named method,
