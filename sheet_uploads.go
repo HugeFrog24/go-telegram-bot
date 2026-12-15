@@ -38,13 +38,13 @@ import (
 // The residual: bots whose keys are of one organization, or that share a
 // key (a bot with no anthropic_api_key uses the environment's), share that
 // limit, so one bot's uploads can make another bot's slow, or fail (429s
-// past the retries the client makes within an upload's 2 minutes): that
+// past the bot's resends within an upload's 2 minutes, uploadItemImage): that
 // bot's sheets are then "could not be processed", and an album of its
 // whose not-watched picture's upload fails so fails whole. What no bot
 // does is wait for, or run out waiting for, another bot's tokens. Within a
 // bot the wait (sheetUploadWait) equals the hold (an
 // upload's photoUploadTimeout), 2 minutes each: while its Files API is slow
-// (429s, and the retries the client makes within an upload's 2 minutes),
+// (429s, and the bot's resends within an upload's 2 minutes),
 // its 4 uploads can each hold their token that long, so its uploads go out
 // at about 4 every 2 minutes, each to the same slow API, and nearly every
 // one of its sheets that comes to wait in that window fails: its wait runs

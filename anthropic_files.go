@@ -562,13 +562,17 @@ func queuedFiles(ctx context.Context) context.Context {
 // role), its sticker, its images' labels, its media notes, and the Telegram
 // messages it stood for or answered.
 // Its sender's record then counts it as no message of theirs (pruneUsers).
-// A blanking that fails is logged, and marks the database (keptBlankFailed):
-// the next sweep tick of a bot of this process blanks the kept rows again,
-// from the first (maintain, blankOldKeptRows), as every start does (scoped
-// H-B1 r5 F1, blind r5 #1). That pass finds a row by its kept_row cleanup,
-// which a row whose record failed too lacks: its ids go into the
-// database's set of blankings to try again (blankRetries), which every tidy
-// tick tries by id, record or not (blind H-B1 r5b #1, scoped r5b F-A).
+// A blanking that fails is logged, and its rows go into the database's set
+// of blankings to try again (blankRetries), which the next tidy tick of any
+// bot of this process sharing the database blanks by id, within the minute,
+// and every tick after until that goes through (reblankFailed; blind H-B1
+// r5b #1, scoped r5b F-A, F-D). That set is kept in memory only: a process
+// that stops first leaves the row to the next start's pass
+// (blankOldKeptRows), which finds a row by its kept_row cleanup, if that
+// record was stored, or else to the retention sweep. The failure also marks
+// the database (keptBlankFailed), and the next sweep tick of a bot of this
+// process runs that pass again, from the first (maintain; scoped H-B1 r5
+// F1, blind r5 #1, r5b F-C).
 //
 // It reports whether the blanking went through.
 func (b *Bot) keepForFileCleanup(ids []uint) bool {

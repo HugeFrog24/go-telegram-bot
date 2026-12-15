@@ -14,8 +14,14 @@ import (
 // no upload made, when what it was for was taken, or given up, while the
 // entry was written (for example, a clear or a deletion took its item, its
 // Business connection was disabled, or a photo's album failed:
-// uploadItemImage's live, HC2-60). An upload that
-// timed out, or was in flight when the process stopped, keeps its entry.
+// uploadItemImage's live, HC2-60), or when the Files API refused the
+// upload outright and stored nothing (uploadAnswer.refused, HC2-76). An
+// entry so removed at once whose removal fails (closeJournalEntries logs
+// it) stays until its life ends, when dropStaleJournal drops it: no file
+// bears its name for the reconcile to find. An upload that timed out,
+// failed otherwise (each of uploadItemImage's attempts is an upload of its
+// own, with an entry of its own), or was in flight when the process
+// stopped, keeps its entry.
 // The reconcile deletes a listed file only while an open entry of its bot's
 // names it (reconcileUploads), so it never takes an upload its own database
 // did not start: a copy of the database's, or a restored backup's, new

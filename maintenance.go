@@ -131,7 +131,7 @@ func (b *Bot) sweepState() { b.sweepStateIn(context.Background()) }
 // restorations of what the owner's deleted hand replies answered whose
 // reads failed, a few conversations a tick (retryHandReplies, HC2-57: off
 // the tick, as a payment's restoration is), the rows whose blanking failed
-// with no cleanup record to find them by (reblankFailed), and last the
+// as they were kept, by their ids (reblankFailed), and last the
 // truncation of the database's log, once a tick for all the bots sharing it
 // (checkpointErased), here so a Files API that hangs, holding the cleanup
 // job up, never delays it (blind H-B1 r5b #4).
