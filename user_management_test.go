@@ -176,9 +176,9 @@ func TestPromoteUserToAdmin(t *testing.T) {
 }
 
 // I-2: a promotion sets the new admin's commands on its caller's context
-// (the handler's), bounded by telegramInitTimeout: the call's context
-// carries the caller's values, has a deadline within that bound, and ends
-// as the caller's does.
+// (a test's here: no command promotes today), bounded by
+// telegramInitTimeout: the call's context carries the caller's values, has
+// a deadline within that bound, and ends as the caller's does.
 func TestPromoteUserToAdmin_ItsCommandsGoOnTheCallersContextBounded(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, tg := setupBotForTest(t, 123)
 	const target = int64(7777)

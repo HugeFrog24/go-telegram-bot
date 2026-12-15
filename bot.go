@@ -839,9 +839,10 @@ func (b *Bot) Start(ctx context.Context) {
 }
 
 // runContext is the bot's run (Start's context), for work that no caller's
-// context reaches: a join's restoration (join). It ends as the bot stops,
-// so once the bot is stopping no turn starts on it (answerRestored), and
-// one started on it before is cut short by the stop, as any turn.
+// context reaches: a join's restoration (join), and a canary, which no
+// call's end ends (fallBack). It ends as the bot stops, so once the bot is
+// stopping no turn starts on it (answerRestored), and one started on it
+// before is cut short by the stop, as any turn, and a canary on it fails.
 // context.Background for a bot never started (tests).
 func (b *Bot) runContext() context.Context {
 	if ctx := b.run.Load(); ctx != nil {

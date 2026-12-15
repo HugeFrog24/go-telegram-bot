@@ -158,10 +158,10 @@ func assertBackoff(t *testing.T, wait time.Duration, attempt int) {
 	assert.LessOrEqual(t, wait, base, "attempt %d's wait", attempt)
 }
 
-// The digest's red: thatskymod_bot's start was dropped for one "connection
-// reset by peer" on getMe (progress.md L525). Two resets, then Telegram
-// answers: the bot starts, its name learned, after a second's and two
-// seconds' wait, each failure logged, then that the init succeeded.
+// The digest's red: a bot's start was dropped for one "connection reset by
+// peer" on getMe (progress.md L525). Two resets, then Telegram answers: the
+// bot starts, its name learned, after a second's and two seconds' wait,
+// each failure logged, then that the init succeeded.
 func TestTelegramInit_TwoResetsThenAnAnswerStartTheBot(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	warned, logged := captureWarnings(t), captureInfo(t)
 	tg := newTelegramStub(t)
