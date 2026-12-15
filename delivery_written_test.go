@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"net/url"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -276,6 +279,84 @@ func TestDelivery_TheBotsTelegramClientTellsAProxysRefusal(t *testing.T) { //NOS
 			assert.Equal(t, maybe, got.text != "", "possibly delivered")
 		})
 	}
+}
+
+// R3-2 (blind N2): every *url.Error a Telegram request returns through the
+// bot's own client (telegramHTTP.Do) names only the request's scheme and
+// host: no path (the token), no query, no fragment. A refused redirect,
+// whose Location carries the request's URL in its query (a captive
+// portal's, query-escaped or in base64) and a fragment; a refused
+// connection; a reset. Its Op and its chain are as net/http made them.
+func TestDelivery_TheTelegramClientsErrorsNameOnlyTheHost(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const token = "123456:SECRETdelivery_0123456789"
+	portal := func(encode func(string) string) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://portal.invalid/login?orig_url="+encode("https://api.telegram.org"+r.URL.Path)+"#frag", http.StatusFound)
+		}))
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+	refused := func() string {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		addr := l.Addr().String()
+		require.NoError(t, l.Close())
+		return "http://" + addr
+	}
+	reset := httptest.NewServer(http.HandlerFunc(cutConnection))
+	t.Cleanup(reset.Close)
+	base64Of := func(s string) string { return base64.URLEncoding.EncodeToString([]byte(s)) }
+	for _, c := range []struct {
+		name, base string
+		redirect   bool
+	}{
+		{"a redirect, the request's URL query-escaped in its Location", portal(url.QueryEscape), true},
+		{"a redirect, the request's URL in base64 in its Location", portal(base64Of), true},
+		{"a refused connection", refused(), false},
+		{"a reset", reset.URL, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, c.base+"/bot"+token+"/getMe", strings.NewReader("{}"))
+			require.NoError(t, err)
+			resp, err := telegramHTTPClient().Do(req)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			require.Error(t, err)
+			var urlErr *url.Error
+			require.ErrorAs(t, err, &urlErr)
+			assert.Equal(t, c.base, urlErr.URL, "the request's scheme and host alone")
+			assert.Equal(t, "Post", urlErr.Op, "the Op net/http made")
+			assert.Equal(t, c.redirect, errors.Is(err, errRedirectRefused))
+			for _, part := range []string{"SECRET", base64Of("https://api.telegram.org/bot" + token), "/bot", "getMe", "orig_url", "#frag"} {
+				assert.NotContains(t, err.Error(), part)
+			}
+		})
+	}
+}
+
+// R3-2: mayHaveReached reads what it read once telegramHTTP.Do has cut the
+// *url.Error's URL: a send through the bot's own Telegram client
+// (telegramOptions) answered with a redirect is not delivered, its error
+// still a redirect refused. (A write-side failure through the same Do:
+// NothingWrittenIsNotPossiblyDelivered, its uncounted cases, and
+// ARequestCutShortOnTheWireIsNotDelivered.)
+func TestDelivery_ARedirectedSendIsNotDelivered(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	srv := telegramAnswering(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://portal.invalid/login?orig_url="+url.QueryEscape(r.URL.Path), http.StatusFound)
+	})
+	b, _ := setupBotForTest(t, 123)
+	tg, err := bot.New("123:test", append(b.telegramOptions(), bot.WithServerURL(srv.URL))...)
+	require.NoError(t, err)
+	b.tgBot = tg
+
+	got, err := b.deliverText(context.Background(), replyTarget{chatID: customer.ID}, "Open the Farm tab.", newFloodBudget())
+
+	require.Error(t, err)
+	require.ErrorIs(t, err, errRedirectRefused)
+	assert.Empty(t, got.text, "a redirected send is not delivered")
+	assert.Contains(t, err.Error(), `"`+srv.URL+`"`, "the URL: the request's scheme and host")
+	assert.NotContains(t, err.Error(), "orig_url")
 }
 
 // A request cut short on its way out, its first bytes written before the

@@ -166,15 +166,14 @@ func waitUnlessStopped(ctx context.Context, d time.Duration) bool {
 }
 
 // tokenMasked is err with the bot's token masked ("***") in its text, and
-// its secret part when long enough (tokenMasker: each in every form an
-// error's text can hold it in), for the errors go-telegram does not mask it
-// in (it masks only a failed request's URL, and there only the token as
-// written: its rawRequest): one that quotes an answer's body (a proxy's
-// page may echo the request's URL, percent-encoded or not), a failed
-// request whose URL holds the token escaped (a token holding a space), or a
-// request that could not be made, whose URL net/url quotes. errors.Is and
-// errors.As see err. token is never blank: go-telegram makes no client for
-// a blank one (its New).
+// its secret part when long enough, in each form tokenMasker names, for the
+// errors whose text can hold it past go-telegram's mask (which covers only
+// a failed request's URL, and there only the token as written: its
+// rawRequest): one that quotes an answer's body (a proxy's page may echo
+// the request's URL, percent-encoded or not), or a request that could not
+// be made, whose URL net/url quotes. A request sent that failed holds no
+// path in its *url.Error (telegramHTTP.Do). errors.Is and errors.As see err. token
+// is never blank: go-telegram makes no client for a blank one (its New).
 type tokenMasked struct {
 	err   error
 	token string
@@ -194,14 +193,15 @@ func (e tokenMasked) Unwrap() error { return e.err }
 const minMaskedSecret = 8
 
 // tokenMasker masks ("***") token, and its secret part when that is
-// minMaskedSecret characters or more, each in every form an error's text
-// can hold it in: as written; as strconv.Quote writes it (a URL that does
-// not parse, which net/url quotes); as url.PathEscape and url.QueryEscape
-// write it (a proxy's page that echoes the request's URL, or part of it,
-// percent-encoded: "123%3ASECRET"); and as a request's URL writes it in its
-// path (requestPathForm: a failed request's *url.Error, which go-telegram
-// masks only as written). An empty form is never masked; a longer form is
-// masked before one it holds.
+// minMaskedSecret characters or more, each in five forms: as written; as
+// strconv.Quote writes it (a URL that does not parse, which net/url
+// quotes); as url.PathEscape and url.QueryEscape write it (a proxy's page
+// that echoes the request's URL, or part of it, percent-encoded:
+// "123%3ASECRET"); and as a request's URL writes it in its path
+// (requestPathForm: a page that echoes the request's path as sent). It
+// cannot mask a token a page writes in any other form: base64, case-folded,
+// split by a line wrap or by markup. An empty form is never masked; a
+// longer form is masked before one it holds.
 func tokenMasker(token string) *strings.Replacer {
 	parts := []string{token}
 	if _, secret, ok := strings.Cut(token, ":"); ok && utf8.RuneCountInString(secret) >= minMaskedSecret {
@@ -223,9 +223,9 @@ func tokenMasker(token string) *strings.Replacer {
 }
 
 // requestPathForm is s as net/url writes it in the path of a request's URL
-// (go-telegram's "<server>/bot<token>/<method>", which a failed request's
-// *url.Error quotes as URL.String writes it): s as written, or, where s
-// holds a character a URL's path escapes (a space, a non-ASCII letter, '"'),
+// (go-telegram's "<server>/bot<token>/<method>", as URL.String writes it,
+// and as the request goes out): s as written, or, where s holds a
+// character a URL's path escapes (a space, a non-ASCII letter, '"'),
 // percent-encoded as that path writes it, which leaves '/', ';' and ','
 // as they are (url.PathEscape does not). "" when s makes no URL.
 func requestPathForm(s string) string {

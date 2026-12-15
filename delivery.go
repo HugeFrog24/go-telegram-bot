@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -192,11 +193,13 @@ func countWrites(base http.RoundTripper) http.RoundTripper {
 	return t
 }
 
-// telegramHTTP is the HTTP client the bot gives go-telegram: client, which
-// follows no redirect (refuseRedirect), and which tells a send that asks
-// (answerStatusKey) the HTTP status of its answer, which go-telegram does
-// not report when the answer is not Telegram's JSON (a proxy's or a
-// gateway's page).
+// telegramHTTP is the HTTP client the bot gives go-telegram, for every
+// request of its to Telegram, the init's and those after the start: client,
+// which follows no redirect (refuseRedirect), and which tells a send that
+// asks (answerStatusKey) the HTTP status of its answer, which go-telegram
+// does not report when the answer is not Telegram's JSON (a proxy's or a
+// gateway's page). The *url.Error a failed request returns names only the
+// request's scheme and host (Do).
 type telegramHTTP struct {
 	client *http.Client
 	// answered, when set, is told of every answer (the bot notes its Date:
@@ -204,6 +207,14 @@ type telegramHTTP struct {
 	answered func(*http.Response)
 }
 
+// Do sends req on c.client. The URL of the *url.Error it returns, if any,
+// is cut to req's scheme and host ("https://api.telegram.org"): no path,
+// which holds the bot's token, no query and no fragment. net/http quotes
+// the request's URL there, or, for a redirect refused, the redirect's
+// target, whose query a captive portal may fill with the request's URL,
+// the token in it written in a form no mask knows (base64). The *url.Error
+// itself, its Op and its chain are left as they are: errors.Is and
+// errors.As see what they saw (mayHaveReached, initRetryWait).
 func (c telegramHTTP) Do(req *http.Request) (*http.Response, error) {
 	resp, err := c.client.Do(req) // #nosec G704 -- go-telegram's own request, to the Bot API server it was built for
 	if status, ok := req.Context().Value(answerStatusKey{}).(*atomic.Int64); ok && resp != nil {
@@ -211,6 +222,10 @@ func (c telegramHTTP) Do(req *http.Request) (*http.Response, error) {
 	}
 	if c.answered != nil && resp != nil {
 		c.answered(resp)
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		urlErr.URL = (&url.URL{Scheme: req.URL.Scheme, Host: req.URL.Host}).String()
 	}
 	return resp, err
 }

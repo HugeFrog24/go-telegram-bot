@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -559,7 +560,7 @@ func echoPage(status int, echo func(*http.Request) string) http.HandlerFunc {
 // request's URL writes it in its path; never an empty form, so a token
 // that makes no URL (its URL form none) leaves the rest of the text as it
 // was.
-func TestTelegramInit_TheTokenIsMaskedInEveryFormAnErrorCanHoldIt(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+func TestTelegramInit_TheTokenIsMaskedInEachOfTheMaskersForms(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	for _, c := range []struct{ name, token, text, want string }{
 		{"as written", "123456:SECRETabcdefgh", "x /bot123456:SECRETabcdefgh/getMe y", "x /bot***/getMe y"},
 		{"query-escaped (a page's link)", "123456:SECRETabcdefgh",
@@ -592,9 +593,10 @@ func TestTelegramInit_TheTokenIsMaskedInEveryFormAnErrorCanHoldIt(t *testing.T) 
 // R2-1 (a), the scoped review's P1 inverted: a token that a URL's path
 // escapes (a space in it, as a pasted config can hold, a non-ASCII letter,
 // a quote; a ',' and a space, which url.PathEscape writes otherwise than
-// the URL does) is masked in each retry's line, where net/http's
-// *url.Error quotes the URL, escaped, past go-telegram's mask (the token as
-// written): no line carries the token or its secret part in any form.
+// the URL does) shows in no retry's line: net/http's *url.Error, which
+// quoted the URL, escaped, past go-telegram's mask (the token as written),
+// names only its scheme and host (R3-2: telegramHTTP.Do), so no line
+// carries the token or its secret part in any form.
 func TestTelegramInit_AnEscapedTokenIsMaskedInEachRetrysLine(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -616,9 +618,50 @@ func TestTelegramInit_AnEscapedTokenIsMaskedInEachRetrysLine(t *testing.T) { //N
 			_, _, err := startInit(t, cfg)
 			require.ErrorIs(t, err, errStartStopped)
 			require.Equal(t, 2, strings.Count(warned.String(), "[init_escaped] Telegram init: getMe failed (attempt "), warned.String())
-			assert.Contains(t, warned.String(), "/bot***/getMe", "the URL, its token masked")
+			assert.Contains(t, warned.String(), `getMe, Post "http://`+addr+`": `, "the URL: its scheme and host alone")
+			assert.NotContains(t, warned.String(), "/bot", "no path")
 			assert.NotContains(t, warned.String(), "SECRET", "no line carries the token")
 			assert.NotContains(t, err.Error(), "SECRET")
+		})
+	}
+}
+
+// R3-2 (blind N2, its P14c inverted): a captive portal's redirect, whose
+// Location carries the request's URL in its query, query-escaped or in
+// base64 (its "orig_url"), and which the bot follows not (refuseRedirect):
+// neither the retry's line nor the error a later call returns holds the
+// token, its base64, or the Location's query, the *url.Error naming the
+// request's scheme and host alone (telegramHTTP.Do).
+func TestTelegramInit_ARedirectsLocationReachesNoLine(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const secret = "SECRETportal_ABCdef-0123456789xyz"
+	base64Of := func(s string) string { return base64.URLEncoding.EncodeToString([]byte(s)) }
+	for name, encode := range map[string]func(string) string{"query-escaped": url.QueryEscape, "base64": base64Of} {
+		t.Run(name, func(t *testing.T) {
+			warned := captureWarnings(t)
+			tg := newTelegramStub(t)
+			hosts := make(chan string, 4)
+			portal := func(w http.ResponseWriter, r *http.Request) {
+				hosts <- r.Host
+				http.Redirect(w, r, "http://portal.invalid/login?orig_url="+encode("https://api.telegram.org"+r.URL.Path), http.StatusFound)
+			}
+			tg.script("getMe", portal)
+			waits := recordInitWaits(t)
+			cfg := initTestConfig("init_portal")
+			cfg.TelegramToken = "123456:" + secret
+
+			_, b, err := startInit(t, cfg)
+			require.NoError(t, err)
+			require.Len(t, *waits, 1, "a refused redirect is tried again")
+			line := warned.String()
+			assert.Contains(t, line, `[init_portal] Telegram init: getMe failed (attempt 1): error do request for method getMe, Post "http://`+<-hosts+`": redirect refused: to portal.invalid; trying again in `)
+			tg.next("setMyCommands", portal)
+			_, err = b.tgBot.SetMyCommands(t.Context(), &bot.SetMyCommandsParams{})
+			require.ErrorIs(t, err, errRedirectRefused)
+			for _, text := range []string{line, err.Error()} {
+				for _, part := range []string{secret, base64Of("https://api.telegram.org/bot123456:" + secret), "orig_url", "/bot"} {
+					assert.NotContains(t, text, part)
+				}
+			}
 		})
 	}
 }
