@@ -422,6 +422,31 @@ func TestValidateConfig_AModelOfSpacesIsMissing(t *testing.T) { //NOSONAR go:S10
 	}
 }
 
+// I-5: a model with a space at its ends, or holding a character that
+// shows as nothing (a format character, Unicode's Cf, as U+200B; a
+// default-ignorable one, Other_Default_Ignorable_Code_Point, as U+3164,
+// the Hangul filler, which is no Cf), is refused at load, the error
+// naming the model quoted and why; a model ID as the API writes it passes.
+func TestValidateConfig_AModelThatShowsAsAnotherIsRefused(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, c := range []struct{ model, why string }{
+		{"claude-x ", "a space at its ends"},
+		{" claude-x", "a space at its ends"},
+		{"\u200bclaude-x", "an invisible character (U+200B)"},
+		{"\u3164", "an invisible character (U+3164)"},
+		{"claude-\u00adx", "an invisible character (U+00AD)"},
+	} {
+		config := BotConfig{ID: "edge_model", TelegramToken: "t-edge", Model: c.model, MessagePerHour: 5, MessagePerDay: 10}
+		err := validateConfig(&config, map[string]bool{}, map[string]bool{})
+		if want := fmt.Sprintf("invalid 'model' value %q: %s", c.model, c.why); err == nil || err.Error() != want {
+			t.Errorf("validateConfig(model %q) = %v, want %s", c.model, err, want)
+		}
+	}
+	config := BotConfig{ID: "plain_model", TelegramToken: "t-plain", Model: "claude-haiku-4-5", MessagePerHour: 5, MessagePerDay: 10}
+	if err := validateConfig(&config, map[string]bool{}, map[string]bool{}); err != nil {
+		t.Errorf("validateConfig(model claude-haiku-4-5) = %v, want nil", err)
+	}
+}
+
 func TestLoadAllConfigs(t *testing.T) {
 	tempDir, err := os.MkdirTemp("", "load_all_configs_test")
 	if err != nil {

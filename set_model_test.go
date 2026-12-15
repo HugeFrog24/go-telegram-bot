@@ -347,17 +347,16 @@ func TestSetModel_TheConfigsModelIsTakenBeforeThePattern(t *testing.T) { //NOSON
 // The config's own model is taken whatever spaces it holds (HC2-2 round
 // 4): the argument and the config's model are compared after
 // strings.Fields, one space between their words, so a config's model with
-// a space at its end (claude-x ), one inside (claude x) or a no-break
-// space inside is typed back as /set_model claude-x or /set_model claude
-// x, and as the stored reply writes it. Each clears the choice: the row
-// holds NULL, and the bot runs the model as the file writes it. The
-// config file is never written.
+// a space inside (claude x) or a no-break space inside is typed back as
+// /set_model claude x, and as the stored reply writes it. Each clears the
+// choice: the row holds NULL, and the bot runs the model as the file
+// writes it. The config file is never written. A model with a space at its
+// ends no longer loads at all (I-5).
 func TestSetModel_TheConfigsModelIsTakenWhateverSpacesItHolds(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	_ = captureWarningsLocked(t)
 	_ = captureInfoLocked(t)
 	_ = captureErrors(t)
 	for _, c := range []struct{ model, typed string }{
-		{"claude-x ", "claude-x"},
 		{"claude x", "claude x"},
 		{"claude\u00a0x", "claude x"},
 	} {

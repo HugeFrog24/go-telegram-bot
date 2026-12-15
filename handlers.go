@@ -1923,9 +1923,10 @@ func (b *Bot) switchModel(model string) (cleared bool, err error) {
 // the config's own model is taken first, whether or not modelIDPattern
 // takes it (a gateway's "vendor/model": HC2-2 round 3): word for word, the
 // argument and the config's model each compared after strings.Fields, one
-// space between their words, so a space at the model's ends, a run of
-// spaces or a no-break space in it is typed as one space or none (round
-// 4); it switches to the model as the config file writes it, which clears
+// space between their words, so a run of spaces or a no-break space in the
+// model is typed as one space (round 4; a model with a space at its ends
+// the load refuses: validateConfig, I-5); it switches to the model as the
+// config file writes it, which clears
 // the choice. Any other argument that is not one model ID (modelIDPattern:
 // a space in it, a quote, a leading '-', a '/', over 128 bytes) is
 // refused, with nothing stored, and logged by its length alone.

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 )
 
 type MCPServer struct {
@@ -416,6 +417,14 @@ func loadConfigDir(dir string) ([]BotConfig, configsNotRun, error) {
 	return configs, notRun, nil
 }
 
+// invisible reports whether r shows as nothing: a format character
+// (Unicode's general category Cf: U+200B, U+200D, U+FEFF and the like) or
+// a default-ignorable one (Other_Default_Ignorable_Code_Point: U+115F,
+// U+3164 and the like), by Go's unicode tables.
+func invisible(r rune) bool {
+	return unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r)
+}
+
 // logConfigAdvisories emits non-fatal boot-time notes about settings that are
 // valid but likely to surprise: silently ineffective, or costlier than intended.
 func logConfigAdvisories(config *BotConfig) {
@@ -513,6 +522,15 @@ func validateConfig(config *BotConfig, ids, tokens map[string]bool) error {
 	// to go back to it (setModel; HC2-2 round 4).
 	if strings.TrimSpace(config.Model) == "" {
 		return fmt.Errorf("missing 'model' field")
+	}
+	// A model with a space at its ends, or holding a character that shows
+	// as nothing, names no model the API knows, and reads in the log as one
+	// it may (I-5).
+	if config.Model != strings.TrimSpace(config.Model) {
+		return fmt.Errorf("invalid 'model' value %q: a space at its ends", config.Model)
+	}
+	if i := strings.IndexFunc(config.Model, invisible); i >= 0 {
+		return fmt.Errorf("invalid 'model' value %q: an invisible character (%U)", config.Model, []rune(config.Model[i:])[0])
 	}
 
 	switch config.Thinking {
