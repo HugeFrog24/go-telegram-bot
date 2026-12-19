@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -164,4 +165,89 @@ func TestBusiness_ANoticeWhoseSendPanicsIsMarkedPossiblyDelivered(t *testing.T) 
 	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 4700))
 	waitAllIdle(t, b)
 	assert.False(t, storedAnywhere(t, b, shopNotice), "the deletion may be of it: it goes")
+}
+
+// threePartNotice is a notice long enough to go out as three messages.
+var threePartNotice = strings.Repeat("A LONG NOTICE. ", telegramMessageLimit/6)
+
+// The scoped I2 review's Q1 (R2-1): a Business notice whose send panics once
+// a part of it went out under an id leaves that part on screen, and its row,
+// marked possibly delivered, records none of it. What it went out as is
+// noted as the bot's own before the panic goes on, every message of it: a
+// later deletion of one takes no uncertain reply, and the notice's row
+// stays, marked. At 2157be8 its registration ended with nothing noted, and
+// the deletion took the uncertain reply. A panic before anything went out
+// notes nothing: the chat gets no entry among the bot's own messages.
+func TestBusiness_WhatANoticeWhoseSendPanicsWentOutAsIsTheBotsOwn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, c := range []struct {
+		name      string
+		text      string
+		panicking int32 // the send that panics, those before it out from 4400
+		deleted   int
+	}{
+		{"one part out", longNotice, 2, 4400},
+		{"two parts out, the second deleted", threePartNotice, 3, 4401},
+		{"nothing out", longNotice, 1, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b, _ := setupBotForTest(t, 123)
+			_ = captureInfo(t)
+			_ = captureErrors(t)
+			mock := b.tgBot.(*MockTelegramClient)
+			installSends(mock, nil)
+			var calls atomic.Int32
+			mock.SendMessageFunc = func(context.Context, *bot.SendMessageParams) (*models.Message, error) {
+				n := calls.Add(1)
+				if n == c.panicking {
+					panic("send panicked")
+				}
+				return &models.Message{ID: 4399 + int(n)}, nil
+			}
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				_ = b.sendResponse(context.Background(), replyTarget{chatID: customer.ID, businessConnectionID: "bc1", shared: true}, c.text)
+			}()
+			require.Equal(t, "send panicked", recovered, "the panic goes on")
+			require.Equal(t, c.panicking, calls.Load(), "it panicked once the parts before it went out")
+			row := rowByText(t, b, c.text)
+			require.NotZero(t, row.ID, "the notice's row is left")
+			require.True(t, row.PossiblyDelivered, "marked")
+			require.Empty(t, row.TelegramMessageIDs, "recording none of what it went out as")
+			assertNoNoticeIDsHeld(t, b)
+			if c.deleted == 0 {
+				b.ownMessages.mu.Lock()
+				defer b.ownMessages.mu.Unlock()
+				assert.Nil(t, b.ownMessages.chats.get(tombstoneChat{conn: "bc1", chatID: customer.ID}), "nothing went out under an id: nothing is noted")
+				return
+			}
+
+			maybeRow(t, b, shopChat, uncertainReply, 1)
+			b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, c.deleted))
+			waitAllIdle(t, b)
+			assert.True(t, storedAnywhere(t, b, uncertainReply), "the deleted message is the bot's own notice's: the uncertain reply stays")
+			assert.EqualValues(t, 1, noticeRowsLeft(t, b), "the notice's row stays, marked")
+		})
+	}
+}
+
+// The scoped I2 review's Q1c, the control: the same notice, its second part
+// timing out once its request is out (no panic), leaves its row recording
+// 4400, which is noted nowhere else; a deletion of 4400 takes the notice by
+// it, and no uncertain reply.
+func TestBusiness_ANoticeCutShortWithoutAPanicLeavesWhatItWentOutAsToItsRow(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := setupBotForTest(t, 123)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	maybeNoticeIn4400And4401(t, b)
+	var row Message
+	require.NoError(t, b.db.Where("text LIKE ?", "A LONG NOTICE.%").First(&row).Error, "its row, cut to what went out")
+	require.Equal(t, []int{4400}, row.TelegramMessageIDs, "its row records 4400")
+	assert.Equal(t, []int{4400}, b.notOwn(shopChat, []int{4400}), "its row stands for 4400: it is not noted as the bot's own as well")
+
+	maybeRow(t, b, shopChat, uncertainReply, 1)
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 4400))
+	waitAllIdle(t, b)
+	assert.True(t, storedAnywhere(t, b, uncertainReply), "the deletion is of the notice's 4400: the uncertain reply stays")
+	assert.Zero(t, noticeRowsLeft(t, b), "the notice goes by its recorded 4400")
 }

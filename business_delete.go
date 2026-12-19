@@ -250,11 +250,12 @@ func (b *Bot) noticeSent(k convKey, n *noticeOut) int {
 
 // noticeIDs is what a Business notice, its row row, has gone out as so
 // far, each message from the moment its send returned (noteSending),
-// until its row records them (recordSentIDs) or is gone (noticeIDsDone, as
-// sendResponse returns): a deletion of one meanwhile is of the bot's own
-// message, not of a reply no row stands for (notOwn), and one that takes
-// the row whole meanwhile notes them as the bot's own, all of them
-// (noteOwnTaken; I-7). Guarded by turnsMu.
+// until its row records them (recordSentIDs), is gone, or, its send having
+// panicked, leaves them noted as the bot's own (deliverNotice, R2-1); it
+// ends as sendResponse returns or unwinds (noticeIDsDone): a deletion of
+// one meanwhile is of the bot's own message, not of a reply no row stands
+// for (notOwn), and one that takes the row whole meanwhile notes them as
+// the bot's own, all of them (noteOwnTaken; I-7). Guarded by turnsMu.
 type noticeIDs struct {
 	row uint
 	ids []int
@@ -281,8 +282,10 @@ func (b *Bot) noticeIDsSending(to replyTarget, row uint) *noticeIDs {
 	return n
 }
 
-// noticeIDsDone ends notice n's registration in conversation k: its row
-// records what it went out as by now, or is gone (nil n: none).
+// noticeIDsDone ends notice n's registration in conversation k: by now its
+// row records what it went out as, or is gone, or that is noted as the
+// bot's own (its record failing, I-7, or its send having panicked, R2-1)
+// (nil n: none).
 func (b *Bot) noticeIDsDone(k convKey, n *noticeIDs) {
 	if n == nil {
 		return

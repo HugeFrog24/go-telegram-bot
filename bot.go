@@ -4042,9 +4042,11 @@ func initTelegramBot(ctx context.Context, token string, b *Bot) (TelegramClient,
 // returns until its row records it, or the row is gone (noticeIDsSending;
 // a deletion of it meanwhile takes no possibly delivered reply), and stays
 // so, in the bot's bounded memory of them (noteOwnMessages), when that
-// record cannot be written (I-7). A send that panics ends that as it
-// unwinds, its row marked PossiblyDelivered first (deliverNotice, N4): a
-// deletion of one of them then takes the row (ruling R-f).
+// record cannot be written (I-7), or will not be, its send having
+// panicked. A send that panics ends its registration as it unwinds, what
+// went out noted as the bot's own and its row marked PossiblyDelivered
+// first (deliverNotice, N4, R2-1): a deletion of a message no row stands
+// for then takes the row (ruling R-f).
 func (b *Bot) sendResponse(ctx context.Context, to replyTarget, text string) error {
 	notice := b.createMessage(to.conv(), 0, "", "assistant", text, false)
 	notice.Aside = true
@@ -4053,7 +4055,7 @@ func (b *Bot) sendResponse(ctx context.Context, to replyTarget, text string) err
 		return err
 	}
 	sending := b.noticeIDsSending(to, notice.ID)
-	defer b.noticeIDsDone(to.conv(), sending) // its row records them by then, or is gone
+	defer b.noticeIDsDone(to.conv(), sending) // by then its row records them, or is gone, or they are noted the bot's own
 	got, deleted, err := b.deliverNotice(ctx, to, notice, sending)
 	if got.text == "" {
 		b.dropNotice(notice) // it never went out
@@ -4097,12 +4099,17 @@ func (b *Bot) sendResponse(ctx context.Context, to replyTarget, text string) err
 // is done, on every path, a panic included: a deletion of a message no row
 // stands for, handled until then, is noted on it, and one handled after
 // finds its row marked (possiblyDeliveredRows), so none falls between the
-// two (F-C1). deleted is the newest message such a deletion named, 0 for
-// none (noticeSent). Each message it goes out as joins sending as its send
-// returns (deliverTurnText). A panic once its send is under way, which
-// leaves no record of what of it went out, marks its row PossiblyDelivered
-// (markPossiblyDelivered), before its registration ends, and goes on: a
-// deletion of a message no row stands for then takes it (ruling R-f, N4).
+// two (F-C1), but for a panic: a deletion noted on it then is dropped, as
+// nothing reads deleted once the panic unwinds, and the row, marked, is
+// left for a later one to take (F-3). deleted is the newest message such a
+// deletion named, 0 for none (noticeSent). Each message it goes out as
+// joins sending as its send returns (deliverTurnText). A panic once its
+// send is under way, which leaves no record of what of it went out, notes
+// what sending holds of it as the bot's own (noteOwnMessages: those
+// messages stay on screen, and its row will record none of them, R2-1),
+// then marks its row PossiblyDelivered (markPossiblyDelivered), both before
+// its registrations end, and goes on: a deletion of a message no row stands
+// for then takes it (ruling R-f, N4).
 func (b *Bot) deliverNotice(ctx context.Context, to replyTarget, notice Message, sending *noticeIDs) (got delivered, deleted int, err error) {
 	var out *noticeOut
 	if to.businessConnectionID != "" {
@@ -4112,6 +4119,12 @@ func (b *Bot) deliverNotice(ctx context.Context, to replyTarget, notice Message,
 	ended := false // true on each return: only a panic leaves it false
 	defer func() {
 		if !ended {
+			// What of it went out under an id stays on screen, and its row
+			// will record none of it: the bot's own, noted while its
+			// registration still holds it (R2-1).
+			if ids := b.noticeSentIDs(to.conv(), notice.ID); len(ids) > 0 {
+				b.noteOwnMessages(to, ids...)
+			}
 			b.markPossiblyDelivered(notice.ID)
 		}
 	}()
@@ -4142,7 +4155,8 @@ func (b *Bot) deliverNotice(ctx context.Context, to replyTarget, notice Message,
 
 // markPossiblyDelivered marks notice row row PossiblyDelivered, its send
 // having panicked (deliverNotice): a message of it may be on screen with no
-// id the bot knows. Unscoped, as deliverNotice's own mark.
+// id the bot knows (those it knows the id of are noted as its own by then,
+// R2-1). Unscoped, as deliverNotice's own mark.
 func (b *Bot) markPossiblyDelivered(row uint) {
 	if err := b.db.Unscoped().Model(&Message{}).Where("id = ?", row).Update("possibly_delivered", true).Error; err != nil {
 		ErrorLogger.Printf("[%s] marking notice %d, whose send panicked, possibly delivered: %v", b.config.ID, row, err)

@@ -17,15 +17,15 @@ const (
 )
 
 // ownMessages holds, per Business chat, the Telegram ids of the bot's own
-// messages there that no row stands for, as its status line's, what a
-// reply went out as that was not stored (recordTurnReply), what a notice
-// went out as that its row could not record (sendResponse), or what a reply
-// or a notice went out as that a deletion took whole and did not name, all
-// of it when the deletion was handled before the row recorded them
-// (noteOwnTaken, which reads a notice's from its registration,
-// noticeSentIDs, until its row records them; sendResponse, for a notice
-// taken on a guess as it went out), and of those it deleted itself, newest
-// last (noteOwnMessages);
+// messages there that no row stands for, as its status line's, what a reply
+// went out as that was not stored (recordTurnReply), what a notice went out
+// as that its row could not record (sendResponse) or will not, its send
+// having panicked (deliverNotice), or what a reply or a notice went out as
+// that a deletion took whole and did not name, all of it when the deletion
+// was handled before the row recorded them (noteOwnTaken, which reads a
+// notice's from its registration, noticeSentIDs, until its row records
+// them; sendResponse, for a notice taken on a guess as it went out), and of
+// those it deleted itself, newest last (noteOwnMessages);
 // and, in a table of their own, those of the messages it refused before
 // storing anything of them, and the items of an album the rate limit
 // refused at its flush, for a tombstone's life (noteRefused). A deletion
