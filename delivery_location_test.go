@@ -138,3 +138,28 @@ func TestDelivery_ADownloadsLocationThatDoesNotParseReachesNoError(t *testing.T)
 	assert.ErrorIs(t, err, errRedirectRefused)
 	assert.False(t, strings.Contains(err.Error(), "failed to parse Location header"), "net/http's cause, gone")
 }
+
+// The scoped I2 review's Q3 (R2-4): a 300 or a 304 is no redirect to
+// net/http, which follows only a 301, 302, 303, 307 or 308: it returns it
+// as the request's answer, its Location never parsed, here one that does
+// not parse. The send counts as possibly delivered, not refused, and its
+// error holds no part of the Location.
+func TestDelivery_A3xxNetHTTPDoesNotFollowIsAnAnswerItsLocationNeverRead(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, status := range []int{http.StatusMultipleChoices, http.StatusNotModified} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			b, tg := maskedBot(t, "r24_3xx")
+			_, _ = captureErrorsLocked(t), captureWarnings(t)
+			tg.next("sendMessage", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Location", portalLocation(r))
+				w.WriteHeader(status)
+			})
+			got, err := b.deliverText(context.Background(), replyTarget{chatID: customer.ID}, "Open the Farm tab.", newFloodBudget())
+			require.Error(t, err)
+			t.Logf("err=%q; counted as sent=%v", err.Error(), got.text != "")
+			assert.NotErrorIs(t, err, errRedirectRefused, "no redirect: not refused")
+			assert.Equal(t, "Open the Farm tab.", got.text, "possibly delivered: kept as sent")
+			assert.True(t, got.maybe)
+			assertNoLocation(t, err.Error(), "/bot7000041:"+maskedSecret+"/sendMessage")
+		})
+	}
+}

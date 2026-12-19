@@ -19,13 +19,15 @@ import (
 	"github.com/go-telegram/bot"
 )
 
-// Every message the bot writes into a chat goes out through deliverText, or
-// deliverTurnText, its form for a part of a turn's reply and for a notice:
-// a turn's reply in segments, its final message after a draft, a stopped
-// partial, an error reply, a sticker's answer, a voice note's text
-// fallback, and a notice. It splits the text to Telegram's limit and rides
-// out flood control within a bound, and it tells its caller what reached
-// the user, so that only that is recorded (H1).
+// Every message the bot writes into a chat, but for its progress notes
+// (status.go), a reply's drafts (draft.go) and a voice reply's audio
+// (sendVoiceReply), which go out on their own, goes out through
+// deliverText, or deliverTurnText, its form for a part of a turn's reply
+// and for a notice: a turn's reply in segments, its final message after a
+// draft, a stopped partial, an error reply, a sticker's answer, a voice
+// note's text fallback, and a notice. It splits the text to Telegram's
+// limit and rides out flood control within a bound, and it tells its
+// caller what reached the user, so that only that is recorded (H1).
 const (
 	// telegramMessageLimit is the text cap of sendMessage and
 	// sendMessageDraft: "1-4096 characters after entities parsing". The Bot
@@ -257,8 +259,11 @@ var errLocationUnparsed = fmt.Errorf("%w: to a Location that does not parse", er
 // whose Location does not parse (locationUnparsed), which quotes the
 // Location: a captive portal's may hold the request's URL, the token in
 // it, in a form no mask knows (base64). A Location that parses is refused
-// by refuseRedirect, which names its host alone; with none, a 3xx answer
-// is no redirect to net/http, which returns it as the request's answer.
+// by refuseRedirect, which names its host alone. net/http follows only a
+// 301, 302, 303, 307 or 308 with a Location: a 300, 304, 305 or 306, a 307
+// or 308 whose body cannot be sent again, and any 3xx with no Location are
+// no redirect to it, and it returns each as the request's answer, its
+// Location, if any, never parsed: possibly delivered (mayHaveReached).
 func locationCut(cause error) error {
 	if cause != nil && strings.HasPrefix(cause.Error(), locationUnparsed) {
 		return errLocationUnparsed
@@ -291,10 +296,11 @@ func locationCut(cause error) error {
 //     followed.
 //
 // Possibly delivered: Telegram's ok=false with a 5xx code, an answer not in
-// its JSON, or with no error code, with a 5xx (or a 2xx, or a 3xx with no
-// Location, which redirects nowhere) status, and any other failure once the
-// request was out: a timeout, or a connection dropped while waiting for the
-// answer.
+// its JSON, or with no error code, with a 5xx, a 2xx or a 3xx status that
+// net/http does not follow (a 300, 304, 305 or 306, a 307 or 308 whose body
+// cannot be sent again, and any 3xx with no Location: no redirect to it,
+// locationCut), and any other failure once the request was out: a timeout,
+// or a connection dropped while waiting for the answer.
 func mayHaveReached(err error, seen sendTrace) bool {
 	if telegramRefused(err) || errors.Is(err, errRedirectRefused) {
 		return false
