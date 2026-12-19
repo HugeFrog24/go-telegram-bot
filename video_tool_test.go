@@ -645,8 +645,8 @@ func TestViewFrames_ScopingAndExpiry(t *testing.T) { //NOSONAR go:S100 -- unders
 }
 
 // The plan's test: a call of a tool the bot has none of is is_error
-// "unknown tool <name>", counted against no budget, and the calls around
-// it go on.
+// "unknown tool <name>", using one of the budget, as a failed lookup does
+// (I-27), and the calls around it go on.
 func TestRunClientTools_UnknownTool(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b := lookupBot(t, nil)
 	logged := captureInfoLocked(t)
@@ -663,8 +663,8 @@ func TestRunClientTools_UnknownTool(t *testing.T) { //NOSONAR go:S100 -- undersc
 	assert.Equal(t, "unknown tool other", views[0].text())
 	assert.Equal(t, "toolu_2", views[1].ToolUseID)
 	assert.False(t, views[1].IsError)
-	assert.Equal(t, "frame at 0:01.0, lookups left: 5", views[1].text(), "the unknown tool took no lookup")
-	assert.Equal(t, 1, budget.used)
+	assert.Equal(t, "frame at 0:01.0, lookups left: 4", views[1].text(), "the unknown tool took a lookup")
+	assert.Equal(t, 2, budget.used)
 
 	name := strings.Repeat("x", 300)
 	views = resultViews(t, b.runClientTools(inTurnReadingAll(t.Context(), t, b), privateChat, toolCallMessage(t, [2]string{name, `{}`}), budget))
@@ -1870,13 +1870,14 @@ func TestGetAnthropicResponse_ToolsOnRequestsAfterTheBudgetIsUsedUp(t *testing.T
 
 // R2-1: a call of a tool the bot does not have turns the tools off only
 // once the budget is used up, as a lookup past it does; one made before
-// leaves them on, as before batch B2a, and counts against no budget.
-// Within one response, the calls run in order: an unknown tool's call
-// ahead of the lookup that uses the budget up finds a lookup left, one
-// after it finds none. A budget of none (max 0; a bot's config allows 1
-// at least, and a bot with video off, whose budget is 0, offers no client
-// tool) finds none from the first call: the tools go off after it, as
-// they did before batch B2a.
+// leaves them on, as before batch B2a, and uses one of the budget, as a
+// lookup does (I-27). Within one response, the calls run in order: an
+// unknown tool's call ahead of the lookup that uses the budget up finds a
+// lookup left, and takes it (with max_lookups 1, the lookup after it is
+// refused), one after it finds none. A budget of none (max 0; a bot's
+// config allows 1 at least, and a bot with video off, whose budget is 0,
+// offers no client tool) finds none from the first call: the tools go off
+// after it, as they did before batch B2a.
 func TestGetAnthropicResponse_AnUnknownToolTurnsToolsOffOnlyPastTheBudget(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	unknown := [2]string{"other_tool", `{}`}
 	look := func(at float64) [2]string { return [2]string{viewFramesToolName, frameAt("v1", at, at, 1)} }
@@ -1893,9 +1894,10 @@ func TestGetAnthropicResponse_AnUnknownToolTurnsToolsOffOnlyPastTheBudget(t *tes
 		off     []bool // per request after the first: tool_choice none
 		renders int32
 	}{
-		"before any lookup":                  {1, [][]string{step("toolu_a", unknown), step("toolu_b", look(1))}, []bool{false, false}, 1},
-		"between two lookups":                {2, [][]string{step("toolu_a", look(1)), step("toolu_b", unknown), step("toolu_c", look(2))}, []bool{false, false, false}, 2},
-		"ahead of the last lookup, one step": {1, [][]string{step("toolu_a", unknown, look(1))}, []bool{false}, 1},
+		"before any lookup":                  {2, [][]string{step("toolu_a", unknown), step("toolu_b", look(1))}, []bool{false, false}, 1},
+		"between two lookups":                {3, [][]string{step("toolu_a", look(1)), step("toolu_b", unknown), step("toolu_c", look(2))}, []bool{false, false, false}, 2},
+		"ahead of the last lookup, one step": {2, [][]string{step("toolu_a", unknown, look(1))}, []bool{false}, 1},
+		"ahead of the only lookup, one step": {1, [][]string{step("toolu_a", unknown, look(1))}, []bool{true}, 0},
 		"after the last lookup, one step":    {1, [][]string{step("toolu_a", look(1), unknown)}, []bool{true}, 1},
 		"with a budget of none":              {0, [][]string{step("toolu_a", unknown)}, []bool{true}, 0},
 	} {
@@ -1927,7 +1929,7 @@ func TestGetAnthropicResponse_AnUnknownToolTurnsToolsOffOnlyPastTheBudget(t *tes
 					}
 				}
 			}
-			assert.Equal(t, c.renders, tools.renders.Load(), "the unknown tool took no lookup")
+			assert.Equal(t, c.renders, tools.renders.Load(), "the lookups the budget left ran")
 		})
 	}
 }

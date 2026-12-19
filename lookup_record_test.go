@@ -338,6 +338,7 @@ func TestLookupBudget_TheRecordNamesTheSuccessfulLookupsAlone(t *testing.T) { //
 	tools.mu.Unlock()
 	require.NoError(t, b.db.Model(&Video{}).Where("id = ?", v.ID).Update("duration", 300).Error)
 
+	b.video.MaxLookups = 7 // the unknown tool's call takes one of them too (I-27)
 	budget := b.newLookupBudget()
 	assert.Empty(t, budget.record(len(budget.seen)), "none yet")
 	tools.set(nil, nil, func(_ context.Context, _ string, spec sheetSpec) error {
@@ -360,7 +361,7 @@ func TestLookupBudget_TheRecordNamesTheSuccessfulLookupsAlone(t *testing.T) { //
 	for i, isErr := range []bool{false, true, true, true, true, false, false, true} {
 		assert.Equal(t, isErr, results[i].IsError, "call %d: %s", i+1, results[i].text())
 	}
-	assert.Equal(t, "lookup budget used up (6 per turn); answer from what you have", results[7].text())
+	assert.Equal(t, "lookup budget used up (7 per turn); answer from what you have", results[7].text())
 	assert.Equal(t, recordOf("v1 2:05.3 (1 frame)", "v1 1:00.0–1:20.0 (3 frames)", "v1 0:02.0 (1 frame)"), budget.record(len(budget.seen)))
 	assert.Equal(t, recordOf("v1 2:05.3 (1 frame)"), budget.record(1), "the first sent ones")
 
