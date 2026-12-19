@@ -845,6 +845,35 @@ func TestSystemProof_FallBacksLinesWriteTheirErrorsOnOneLine(t *testing.T) { //N
 	assert.NotContains(t, errs.String(), "\n\"error\"")
 }
 
+// Scoped I1 r3 Q1 (F-1, I-43): a canary that failed, a 529 whose body
+// holds a newline before a key that reads as a log line, then 4 KiB more:
+// fallBack's "failed (...)" line writes the canary's error as loggedError
+// does, on one line, the newline escaped, no forged line after it, cut to
+// 1 KiB, the note after it, the line's own words after the note.
+func TestSystemProof_AFailedCanarysErrorIsWrittenAsLoggedErrorDoes(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	overloaded := srRefusal{status: 529, body: "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"},\n" +
+		"\"ERROR: [other] a forged line\":1,\"filler\":\"" + strings.Repeat("filler ", 4<<10/7) + "\"}"}
+	sa := &srStub{hold: -1, canary: overloaded, streams: [][]string{nil}}
+	sb := &srStub{hold: -1, streams: [][]string{nil}}
+	a, _ := twoBotsOfAProcess(t, sa, sb)
+	errs := captureErrorsLocked(t)
+
+	assert.False(t, a.fallBack(t.Context(), chatKey(ownerChat), anthropic.ModelClaudeSonnet5_5, errors.New("refused")), "a failed canary: no fallback")
+	out := errs.String()
+	assert.NotContains(t, "\n"+out, "\n\"ERROR: [other]", "no forged line")
+	var line string
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, "the canary to claude-sonnet-5-5 failed (") {
+			line = l
+		}
+	}
+	require.NotEmpty(t, line, "the failed line in %q", out[:min(len(out), 600)])
+	assert.True(t, strings.HasPrefix(line, "[backoff-a] "), "the bot's id heads it")
+	assert.Contains(t, line, `"Overloaded"},\n"ERROR: [other] a forged line":1,`, "the canary's error, its newline escaped")
+	assert.True(t, strings.HasSuffix(line, errorCutNote+"): no fallback"), "cut, the note after it: %q", line[max(0, len(line)-80):])
+	assert.LessOrEqual(t, len(line), maxLoggedError+len(errorCutNote)+400, "its words and 1 KiB of the error at most")
+}
+
 // R3-1 (blind N6): a canary in flight is its own bot's. Bot a's canary is
 // held in flight; bot b's 400 sends b's own canary meanwhile, which the
 // model accepts, and b returns, with no fallback, while a's is still in
@@ -893,6 +922,59 @@ func TestSystemProof_AnotherBotsCanaryInFlightIsNotWaitedFor(t *testing.T) { //N
 	assert.Equal(t, 1, sa.canaryCount())
 	assert.Zero(t, fallbackLogged(errs.String()))
 	assert.False(t, a.proofs.isSwitched(model))
+}
+
+// Scoped I1 r3 Q2 (F-2, I-43): two bots' canaries to one model in flight
+// at once. Bot a's settles, refused, and a falls back; that leaves bot b's
+// in flight (settle takes out a's entry alone): b's next 400 waits for b's
+// own canary, and sends none, till b's is accepted, when both of b's calls
+// return with no fallback.
+func TestSystemProof_AnotherBotsSettleLeavesThisBotsCanaryInFlight(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	sa := &srStub{hold: -1, canary: systemRoleRefused, canaryHold: make(chan struct{}), streams: [][]string{nil}}
+	sb := &srStub{hold: -1, canaryHold: make(chan struct{}), streams: [][]string{nil}}
+	a, b := twoBotsOfAProcess(t, sa, sb)
+	var onceA, onceB sync.Once
+	letA := func() { onceA.Do(func() { close(sa.canaryHold) }) }
+	letB := func() { onceB.Do(func() { close(sb.canaryHold) }) }
+	t.Cleanup(letA) // before the stubs' servers close, which wait for their requests
+	t.Cleanup(letB)
+	_ = captureErrorsLocked(t)
+	model := anthropic.ModelClaudeSonnet5_5
+	k := chatKey(ownerChat)
+	call := func(of *Bot) chan bool {
+		done := make(chan bool, 1)
+		go func() { done <- of.fallBack(t.Context(), k, model, errors.New("refused")) }()
+		return done
+	}
+	wait := func(done chan bool, who string) bool {
+		select {
+		case fell := <-done:
+			return fell
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s did not return", who)
+			return false
+		}
+	}
+
+	aDone := call(a)
+	require.Eventually(t, func() bool { return sa.canaryCount() == 1 }, 5*time.Second, 10*time.Millisecond, "a's canary in flight")
+	b1 := call(b)
+	require.Eventually(t, func() bool { return sb.canaryCount() == 1 }, 5*time.Second, 10*time.Millisecond, "b's canary in flight")
+	letA()
+	assert.True(t, wait(aDone, "a"), "a: its canary refused, the model not proven: a falls back")
+	b2 := call(b)
+	assert.Never(t, func() bool { return sb.canaryCount() > 1 }, 300*time.Millisecond, 10*time.Millisecond,
+		"b's second 400 waits for b's own canary in flight, and sends none")
+	select {
+	case <-b2:
+		t.Fatal("b's second 400 returned before b's canary came back")
+	default:
+	}
+	letB()
+	assert.False(t, wait(b1, "b's first call"), "b: its canary accepted")
+	assert.False(t, wait(b2, "b's second call"), "b: its canary accepted")
+	assert.Equal(t, 1, sb.canaryCount())
+	assert.Equal(t, 1, sa.canaryCount())
 }
 
 // R3-1: an accepted canary proves the model for every bot of the process.
