@@ -712,8 +712,14 @@ func formatSeconds(s float64) string {
 	return strconv.FormatFloat(s, 'f', 6, 64)
 }
 
-// signedSeconds formats a checked time as a term to add: "+1.500000" or "-1.500000".
+// signedSeconds formats a checked time as a term to add: "+1.500000" or
+// "-1.500000", and "+0.000000" for a zero of either sign (I-8: -0, as
+// sheetFilter's -(origin+start) gives for a video that starts at 0 and a
+// sheet from 0, would read "+-0.000000").
 func signedSeconds(s float64) string {
+	if s == 0 {
+		return "+" + formatSeconds(0)
+	}
 	if s < 0 {
 		return "-" + formatSeconds(-s)
 	}
