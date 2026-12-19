@@ -183,6 +183,10 @@ type Bot struct {
 	// out, or whose mark is being written once it is (noticeSending,
 	// deliverNotice; HC2-73). Guarded by turnsMu.
 	noticesOut map[convKey]map[*noticeOut]bool
+	// noticeIDsOut holds, per Business conversation, what its notices have
+	// gone out as that their rows do not record yet (noticeIDsSending,
+	// sendResponse; I-7). Guarded by turnsMu.
+	noticeIDsOut map[convKey]map[*noticeIDs]bool
 
 	// textsOnWay holds, per conversation, the text messages that joined
 	// memory but whose batch or turn is not on record yet (joinText,
@@ -4031,7 +4035,14 @@ func initTelegramBot(ctx context.Context, token string, b *Bot) (TelegramClient,
 // chat the row records the messages it went out as, so a deletion of them
 // takes it (R2), and a deletion of a message no row stands for takes it
 // when it is PossiblyDelivered (ruling R-f), whether handled once it is
-// marked or before that, from its send on (deliverNotice, HC2-73).
+// marked or before that, from its send on (deliverNotice, HC2-73). Each
+// message it goes out as there is the bot's own from the moment its send
+// returns until its row records it, or the row is gone (noticeIDsSending;
+// a deletion of it meanwhile takes no possibly delivered reply), and stays
+// so, in the bot's bounded memory of them (noteOwnMessages), when that
+// record cannot be written (I-7). A send that panics ends that as it
+// unwinds, its row marked PossiblyDelivered first (deliverNotice, N4): a
+// deletion of one of them then takes the row (ruling R-f).
 func (b *Bot) sendResponse(ctx context.Context, to replyTarget, text string) error {
 	notice := b.createMessage(to.conv(), 0, "", "assistant", text, false)
 	notice.Aside = true
@@ -4039,7 +4050,9 @@ func (b *Bot) sendResponse(ctx context.Context, to replyTarget, text string) err
 		ErrorLogger.Printf("Error storing notice: %v", err)
 		return err
 	}
-	got, deleted, err := b.deliverNotice(ctx, to, notice)
+	sending := b.noticeIDsSending(to, notice.ID)
+	defer b.noticeIDsDone(to.conv(), sending) // its row records them by then, or is gone
+	got, deleted, err := b.deliverNotice(ctx, to, notice, sending)
 	if got.text == "" {
 		b.dropNotice(notice) // it never went out
 		return err
@@ -4057,14 +4070,17 @@ func (b *Bot) sendResponse(ctx context.Context, to replyTarget, text string) err
 		// What of it went out under an id stays on screen with no row
 		// standing for it once it is taken: a deletion of that is the
 		// bot's own, and takes no possibly delivered reply (R2-4). Noted
-		// here: notice as held records none of them yet, so the noting of
-		// what a deletion takes whole (noteOwnTaken, R3-1) finds none.
+		// here, though notice as held records none of them yet: the noting
+		// of what a deletion takes whole (noteOwnTaken, R3-1) finds them
+		// too, in the notice's registration (noticeSentIDs, I-7).
 		b.noteOwnMessages(to, got.ids...)
 		b.applyDeletion(context.Background(), to.conv(), map[int]bool{}, []Message{notice}, nil)
 		return err
 	}
 	if len(got.ids) > 0 && to.businessConnectionID != "" {
-		b.recordSentIDs(to.conv(), notice.ID, got.ids)
+		if recErr := b.recordSentIDs(to.conv(), notice.ID, got.ids); recErr != nil {
+			b.noteOwnMessages(to, got.ids...) // no row records them: the bot's own, remembered (I-7)
+		}
 		notice.TelegramMessageID, notice.TelegramMessageIDs = got.ids[0], got.ids
 		b.discardIfDeleted(notice) // a deletion of it handled before (R1)
 	}
@@ -4080,15 +4096,26 @@ func (b *Bot) sendResponse(ctx context.Context, to replyTarget, text string) err
 // stands for, handled until then, is noted on it, and one handled after
 // finds its row marked (possiblyDeliveredRows), so none falls between the
 // two (F-C1). deleted is the newest message such a deletion named, 0 for
-// none (noticeSent).
-func (b *Bot) deliverNotice(ctx context.Context, to replyTarget, notice Message) (got delivered, deleted int, err error) {
+// none (noticeSent). Each message it goes out as joins sending as its send
+// returns (deliverTurnText). A panic once its send is under way, which
+// leaves no record of what of it went out, marks its row PossiblyDelivered
+// (markPossiblyDelivered), before its registration ends, and goes on: a
+// deletion of a message no row stands for then takes it (ruling R-f, N4).
+func (b *Bot) deliverNotice(ctx context.Context, to replyTarget, notice Message, sending *noticeIDs) (got delivered, deleted int, err error) {
 	var out *noticeOut
 	if to.businessConnectionID != "" {
 		out = b.noticeSending(to.conv()) // a deletion while it is out may be of it (HC2-73)
 		defer func() { deleted = b.noticeSent(to.conv(), out) }()
 	}
-	got, err = b.deliverText(ctx, to, notice.Text, newFloodBudget())
+	ended := false // true on each return: only a panic leaves it false
+	defer func() {
+		if !ended {
+			b.markPossiblyDelivered(notice.ID)
+		}
+	}()
+	got, err = b.deliverTurnText(ctx, nil, sending, to, notice.Text, newFloodBudget())
 	if got.text == "" {
+		ended = true
 		return got, 0, err // it never went out: its row goes (dropNotice)
 	}
 	went := map[string]any{}
@@ -4107,7 +4134,17 @@ func (b *Bot) deliverNotice(ctx context.Context, to replyTarget, notice Message)
 			ErrorLogger.Printf("[%s] recording what of notice %d went out: %v", b.config.ID, notice.ID, updErr)
 		}
 	}
+	ended = true
 	return got, 0, err
+}
+
+// markPossiblyDelivered marks notice row row PossiblyDelivered, its send
+// having panicked (deliverNotice): a message of it may be on screen with no
+// id the bot knows. Unscoped, as deliverNotice's own mark.
+func (b *Bot) markPossiblyDelivered(row uint) {
+	if err := b.db.Unscoped().Model(&Message{}).Where("id = ?", row).Update("possibly_delivered", true).Error; err != nil {
+		ErrorLogger.Printf("[%s] marking notice %d, whose send panicked, possibly delivered: %v", b.config.ID, row, err)
+	}
 }
 
 // dropNotice deletes the row of a notice that never went out, for good: the
@@ -4216,8 +4253,8 @@ func (b *Bot) replySent(turn *chatTurn) delivered {
 // recordSentIDs writes the messages the bot's row went out as onto the row
 // (TelegramMessageIDs; TelegramMessageID is the first), and onto its copy in
 // conversation k's memory, if memory holds one: the two agree on what a
-// clear reaches (scoped r5 F5).
-func (b *Bot) recordSentIDs(k convKey, row uint, ids []int) {
+// clear reaches (scoped r5 F5). It returns the row's write's error, logged.
+func (b *Bot) recordSentIDs(k convKey, row uint, ids []int) error {
 	err := b.db.Unscoped().Model(&Message{}).Where("id = ?", row).Select("TelegramMessageID", "TelegramMessageIDs").
 		Updates(&Message{TelegramMessageID: ids[0], TelegramMessageIDs: ids}).Error
 	if err != nil {
@@ -4230,6 +4267,7 @@ func (b *Bot) recordSentIDs(k convKey, row uint, ids []int) {
 			mem.Messages[i].TelegramMessageID, mem.Messages[i].TelegramMessageIDs = ids[0], slices.Clone(ids)
 		}
 	}
+	return err
 }
 
 // sendSegment sends text as one message to the target, and returns the

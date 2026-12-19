@@ -18,11 +18,14 @@ const (
 
 // ownMessages holds, per Business chat, the Telegram ids of the bot's own
 // messages there that no row stands for, as its status line's, what a
-// reply went out as that was not stored (recordTurnReply), or what a reply
+// reply went out as that was not stored (recordTurnReply), what a notice
+// went out as that its row could not record (sendResponse), or what a reply
 // or a notice went out as that a deletion took whole and did not name, all
 // of it when the deletion was handled before the row recorded them
-// (noteOwnTaken; sendResponse, for a notice taken on a guess as it went
-// out), and of those it deleted itself, newest last (noteOwnMessages);
+// (noteOwnTaken, which reads a notice's from its registration,
+// noticeSentIDs, until its row records them; sendResponse, for a notice
+// taken on a guess as it went out), and of those it deleted itself, newest
+// last (noteOwnMessages);
 // and, in a table of their own, those of the messages it refused before
 // storing anything of them, and the items of an album the rate limit
 // refused at its flush, for a tombstone's life (noteRefused). A deletion
@@ -116,16 +119,22 @@ func (b *Bot) noteOwnMessages(to replyTarget, ids ...int) {
 // or by their tombstone as they are filed. All but those gone names: a
 // message a row stood for that the deletion did not name stays on screen
 // with no row standing for it, and a deletion of it later takes no
-// possibly delivered reply (R3-1). A nil gone names none. The customer's
-// rows and the owner's are not the bot's own, and nothing in a chat that
-// is no Business chat is noted.
+// possibly delivered reply (R3-1). A nil gone names none. A notice's row
+// that does not record what it went out as yet stands for what its
+// registration holds (noticeSentIDs: each message from the moment its send
+// returned, I-7). The customer's rows and the owner's are not the bot's
+// own, and nothing in a chat that is no Business chat is noted.
 func (b *Bot) noteOwnTaken(rows []Message, gone map[int]bool) {
 	for _, row := range rows {
 		if row.IsUser || ownerSide(row) {
 			continue
 		}
+		went := append([]int{row.TelegramMessageID}, row.TelegramMessageIDs...)
+		if row.Aside { // a notice's: what it went out as, not recorded yet
+			went = append(went, b.noticeSentIDs(row.conv(), row.ID)...)
+		}
 		var ids []int
-		for _, id := range append([]int{row.TelegramMessageID}, row.TelegramMessageIDs...) {
+		for _, id := range went {
 			if id > 0 && !gone[id] {
 				ids = append(ids, id)
 			}
@@ -183,10 +192,11 @@ func (b *Bot) noteRefused(to replyTarget, ids ...int) {
 
 // notOwn is ids without those noted as the bot's own in conversation k's
 // chat (noteOwnMessages), those the reply of k's running turn has gone out
-// as so far, not filed yet (runningSentIDs, R2-6), and those it refused
-// there within tombstoneTTL (noteRefused).
+// as so far, not filed yet (runningSentIDs, R2-6), those its notices have
+// gone out as that their rows do not record yet (noticeSentIDs, I-7), and
+// those it refused there within tombstoneTTL (noteRefused).
 func (b *Bot) notOwn(k convKey, ids []int) []int {
-	sent := b.runningSentIDs(k) // read apart, before o.mu: no other lock is taken under that one
+	sent := append(b.runningSentIDs(k), b.noticeSentIDs(k, 0)...) // read apart, before o.mu: no other lock is taken under that one
 	o := &b.ownMessages
 	o.mu.Lock()
 	defer o.mu.Unlock()

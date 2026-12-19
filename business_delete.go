@@ -248,6 +248,68 @@ func (b *Bot) noticeSent(k convKey, n *noticeOut) int {
 	return n.deletedUnplaced
 }
 
+// noticeIDs is what a Business notice, its row row, has gone out as so
+// far, each message from the moment its send returned (noteSending),
+// until its row records them (recordSentIDs) or is gone (noticeIDsDone, as
+// sendResponse returns): a deletion of one meanwhile is of the bot's own
+// message, not of a reply no row stands for (notOwn), and one that takes
+// the row whole meanwhile notes them as the bot's own, all of them
+// (noteOwnTaken; I-7). Guarded by turnsMu.
+type noticeIDs struct {
+	row uint
+	ids []int
+}
+
+// noticeIDsSending registers what notice row row of to's Business chat
+// goes out as, until noticeIDsDone; nil outside a Business chat, where no
+// unplaced deletion is applied.
+func (b *Bot) noticeIDsSending(to replyTarget, row uint) *noticeIDs {
+	if to.businessConnectionID == "" {
+		return nil
+	}
+	k := to.conv()
+	b.turnsMu.Lock()
+	defer b.turnsMu.Unlock()
+	if b.noticeIDsOut == nil {
+		b.noticeIDsOut = make(map[convKey]map[*noticeIDs]bool)
+	}
+	if b.noticeIDsOut[k] == nil {
+		b.noticeIDsOut[k] = make(map[*noticeIDs]bool)
+	}
+	n := &noticeIDs{row: row}
+	b.noticeIDsOut[k][n] = true
+	return n
+}
+
+// noticeIDsDone ends notice n's registration in conversation k: its row
+// records what it went out as by now, or is gone (nil n: none).
+func (b *Bot) noticeIDsDone(k convKey, n *noticeIDs) {
+	if n == nil {
+		return
+	}
+	b.turnsMu.Lock()
+	defer b.turnsMu.Unlock()
+	delete(b.noticeIDsOut[k], n)
+	if len(b.noticeIDsOut[k]) == 0 {
+		delete(b.noticeIDsOut, k)
+	}
+}
+
+// noticeSentIDs is what the notices of conversation k still registered
+// (noticeIDsSending) have gone out as, of every one of them for row 0, of
+// that row's alone otherwise: a copy, read under turnsMu.
+func (b *Bot) noticeSentIDs(k convKey, row uint) []int {
+	b.turnsMu.Lock()
+	defer b.turnsMu.Unlock()
+	var ids []int
+	for n := range b.noticeIDsOut[k] {
+		if row == 0 || n.row == row {
+			ids = append(ids, n.ids...)
+		}
+	}
+	return ids
+}
+
 // possiblyDeliveredRows is conversation k's possibly delivered replies,
 // soft-deleted ones included, that answer a message older than newest, or
 // none with an id: message newest may be theirs. Unless filedBefore is 0,
