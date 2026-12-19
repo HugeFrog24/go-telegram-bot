@@ -137,3 +137,44 @@ func TestBusiness_AReplyInTwoMessagesIsFiledWithEachOnce(t *testing.T) { //NOSON
 	assert.Equal(t, 2001, row.TelegramMessageID)
 	assert.Equal(t, []int{2001, 2002}, row.TelegramMessageIDs, "filed with each message it went out as, once")
 }
+
+// threeMessagePart is one part of a reply, long enough to go out as three
+// messages.
+var threeMessagePart = strings.Repeat("REPLY LONG PART. ", telegramMessageLimit*5/34)
+
+// F-C4 (G2 round 3, I-13.2): one part of a Business reply goes out as three
+// messages (2001, 2002, 2003) through the same path. While the third is
+// being sent, a deletion of the second, on screen already, is handled:
+// every message of the part whose send returned is the bot's own by then,
+// not the part's first alone, so it takes no uncertain reply.
+func TestBusiness_TheSecondMessageOfAPartInThreeIsTheBotsOwnWhileTheThirdIsSent(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := setupBotForTest(t, 123)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	maybeRow(t, b, shopChat, uncertainReply, 1)
+	turn, to := sendingTurn(t, b)
+	mock := b.tgBot.(*MockTelegramClient)
+	installSends(mock, nil)
+	var calls atomic.Int32
+	var ownAtDeletion []int
+	mock.SendMessageFunc = func(context.Context, *bot.SendMessageParams) (*models.Message, error) {
+		n := calls.Add(1)
+		if n == 3 {
+			ownAtDeletion = b.runningSentIDs(shopChat)
+			b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 2002))
+		}
+		return &models.Message{ID: 2000 + int(n)}, nil
+	}
+
+	got, err := b.sendReply(context.Background(), turn, to, threeMessagePart, replyPart)
+	require.NoError(t, err)
+	b.recordDelivered(turn, shopChat)
+	b.finishTurn(turn)
+	waitAllIdle(t, b)
+
+	require.Equal(t, int32(3), calls.Load(), "the part went out as three messages")
+	assert.Equal(t, []int{2001, 2002, 2003}, got.ids)
+	assert.Equal(t, []int{2001, 2002}, ownAtDeletion, "2001 and 2002 are the bot's own as soon as their sends returned")
+	assert.True(t, storedAnywhere(t, b, uncertainReply), "the deletion of the bot's own 2002 takes no uncertain reply")
+	assert.Contains(t, memoryIn(b, shopChat), uncertainReply)
+}
