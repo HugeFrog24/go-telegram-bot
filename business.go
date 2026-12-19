@@ -555,14 +555,16 @@ func (b *Bot) standDownTurnLocked(k convKey, mem *ChatMemory, running *chatTurn)
 // handRepliesDeleted undoes the stand-down of the business owner's hand
 // replies with these Telegram ids in conversation k, which a deletion took
 // (user decision D5): the customer messages they alone answered are
-// unanswered again, in memory and in their rows, and the bot answers them.
-// A message a hand reply still there answers too (one sent after it) stays
-// answered, by that reply now. A message a reply of the bot's answered is no
-// stood-down message any more (fileReply): nothing is answered twice (I3),
-// but for a reply of the bot's that went out and was not recorded (its
-// record's write failing, or the bot exiting as it went out), which marks
-// nothing: a message it answered that stood down stays so, and is answered
-// again here.
+// unanswered again, in memory and in their rows, and the bot answers them;
+// one memory's window trimmed, and not aside, is taken back in its row
+// alone, and left there unanswered, outside the window, as the log line's
+// count leaves it out (I-9). A message a hand reply still there answers too
+// (one sent after it) stays answered, by that reply now. A message a reply
+// of the bot's answered is no stood-down message any more (fileReply):
+// nothing is answered twice (I3), but for a reply of the bot's that went
+// out and was not recorded (its record's write failing, or the bot exiting
+// as it went out), which marks nothing: a message it answered that stood
+// down stays so, and is answered again here.
 // One no reply of the bot's answered, though one came after it (a turn that
 // read it as answered by hand), joins again after that reply, as one
 // handled after the hand reply does (D5, strict reading). A message handled
@@ -617,7 +619,6 @@ func (b *Bot) handRepliesDeleted(ctx context.Context, k convKey, handReplies []i
 		rows = append(rows, found...)
 	}
 	restored, again, held := b.restoreStoodDown(k, gone, &kept, cover)
-	back := 0
 	var rejoin []Message
 	covers := make(map[int]bool)
 	for _, row := range rows {
@@ -642,16 +643,19 @@ func (b *Bot) handRepliesDeleted(ctx context.Context, k convKey, handReplies []i
 		if taken.RowsAffected == 0 {
 			continue
 		}
-		back++
 		if row.Aside && !held[row.ID] {
 			row.StoodDownBy, row.AnsweredOn = 0, nil
 			rejoin = append(rejoin, row)
 		}
 	}
 	rejoin = append(rejoin, again...)
-	if back > 0 {
+	// What comes back to be answered: restored to memory, or rejoined. A
+	// row taken back that memory does not hold and that is not aside (a
+	// question memory's window trimmed) is left unanswered in its row,
+	// outside the window, as before, and is not counted (I-9).
+	if n := len(restored) + len(rejoin); n > 0 {
 		InfoLogger.Printf("[%s] %d message(s) in chat %v are unanswered again: the owner's hand reply that answered them was deleted (by either side)",
-			b.config.ID, back, k)
+			b.config.ID, n, k)
 	}
 	b.answerRestored(ctx, k, restored, rejoin, served)
 	// A cover deleted meanwhile, whose own deletion read the rows it answers
