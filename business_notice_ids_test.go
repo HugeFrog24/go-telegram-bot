@@ -174,10 +174,12 @@ var threePartNotice = strings.Repeat("A LONG NOTICE. ", telegramMessageLimit/6)
 // a part of it went out under an id leaves that part on screen, and its row,
 // marked possibly delivered, records none of it. What it went out as is
 // noted as the bot's own before the panic goes on, every message of it: a
-// later deletion of one takes no uncertain reply, and the notice's row
-// stays, marked. At 2157be8 its registration ended with nothing noted, and
-// the deletion took the uncertain reply. A panic before anything went out
-// notes nothing: the chat gets no entry among the bot's own messages.
+// later deletion of one takes no uncertain reply, the last part's or an
+// earlier one's (the scoped I2 round 2 review's Q11, I-45), and the
+// notice's row stays, marked. At 2157be8 its registration ended with
+// nothing noted, and the deletion took the uncertain reply. A panic before
+// anything went out notes nothing: the chat gets no entry among the bot's
+// own messages.
 func TestBusiness_WhatANoticeWhoseSendPanicsWentOutAsIsTheBotsOwn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	for _, c := range []struct {
 		name      string
@@ -187,6 +189,7 @@ func TestBusiness_WhatANoticeWhoseSendPanicsWentOutAsIsTheBotsOwn(t *testing.T) 
 	}{
 		{"one part out", longNotice, 2, 4400},
 		{"two parts out, the second deleted", threePartNotice, 3, 4401},
+		{"two parts out, the first deleted", threePartNotice, 3, 4400},
 		{"nothing out", longNotice, 1, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
