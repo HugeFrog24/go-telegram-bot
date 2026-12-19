@@ -11,9 +11,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// stubReport is a testing.TB for the Anthropic stub's own test: it records
-// what the stub reports with Errorf, where a *testing.T would fail, and
-// passes the rest (Name, Helper, Cleanup) to the test it wraps.
+// stubReport is a testing.TB for a test helper's own test (the Anthropic
+// stub's, requireJobsFree's): it records what the helper reports with
+// Errorf, where a *testing.T would fail, and passes the rest (Name, Helper,
+// Cleanup) to the test it wraps.
 type stubReport struct {
 	testing.TB
 	mu     sync.Mutex
@@ -26,7 +27,7 @@ func (r *stubReport) Errorf(format string, args ...any) {
 	r.errors = append(r.errors, fmt.Sprintf(format, args...))
 }
 
-// reported is what the stub reported so far.
+// reported is what the helper reported so far.
 func (r *stubReport) reported() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()

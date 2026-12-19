@@ -502,13 +502,16 @@ func freshVideoPlaces(t *testing.T) {
 // (videoJobsAtWork), which a job's workDone leaves just after it frees its
 // slot; that no frame lookup holds a slot of the lookups' pool
 // (lookupSlots, R7-4); and that no upload holds one of b's sheet upload
-// tokens (sheetUploadPool, HC2-23; the bot's own since batch D2).
-func requireJobsFree(t *testing.T, b *Bot) {
+// tokens (sheetUploadPool, HC2-23; the bot's own since batch D2), nor one
+// of any other bot's that setupBotForTest made in the process, an earlier
+// test's included (testSheetPools, I-13.5).
+func requireJobsFree(t testing.TB, b *Bot) {
 	t.Helper()
 	assert.Zero(t, len(videoJobSlots), "no job slot is held")
 	assert.Zero(t, len(stickerJobSlots), "no sticker job slot is held")
 	assert.Zero(t, len(lookupSlots), "no lookup slot is held")
 	assert.Zero(t, len(b.sheetUploadPool()), "no sheet upload token of the bot's is held")
+	assert.Empty(t, heldSheetUploads(), "no sheet upload token of any bot of the process is held")
 	assert.Zero(t, heldVideoPlaces(), "no place in the video line is held")
 	assert.Zero(t, heldSenderChatPlaces(), "no sender chats' shared place is held")
 	assert.Zero(t, sharedPlaceWaiters(), "no sender chat's post waits for a shared place")
@@ -519,6 +522,47 @@ func requireJobsFree(t *testing.T, b *Bot) {
 	b.videoJobsMu.Lock()
 	defer b.videoJobsMu.Unlock()
 	assert.Empty(t, b.videoJobs, "no conversation's job runs")
+}
+
+// testSheetPools is the sheet upload pool of every bot setupBotForTest made
+// in the process, with the name of the test that made it (I-13.5, D2's
+// F10). A bot's pool is its own, made on its first use (sheetUploadPool),
+// and the process keeps no list of its bots, nor a count of their tokens,
+// so the tests keep this one, for the process's life: a token that a bot
+// of an earlier test left held is seen by a later test's requireJobsFree,
+// as the process's one pool's was before D2.
+var testSheetPools struct {
+	sync.Mutex
+	pools []testSheetPool
+}
+
+// testSheetPool is a bot's sheet upload pool, and the test that made the
+// bot.
+type testSheetPool struct {
+	test string
+	pool chan struct{}
+}
+
+// trackSheetPool adds b's sheet upload pool, made now if it was not yet, to
+// testSheetPools, under t's name.
+func trackSheetPool(t testing.TB, b *Bot) {
+	testSheetPools.Lock()
+	defer testSheetPools.Unlock()
+	testSheetPools.pools = append(testSheetPools.pools, testSheetPool{test: t.Name(), pool: b.sheetUploadPool()})
+}
+
+// heldSheetUploads names each pool of testSheetPools that holds a token:
+// by the test that made its bot, with how many it holds.
+func heldSheetUploads() []string {
+	testSheetPools.Lock()
+	defer testSheetPools.Unlock()
+	var held []string
+	for _, p := range testSheetPools.pools {
+		if n := len(p.pool); n > 0 {
+			held = append(held, fmt.Sprintf("a bot of %s: %d", p.test, n))
+		}
+	}
+	return held
 }
 
 // V2, V3, V4, V5 (the plan's test): a 5 s clip, with a caption, in a

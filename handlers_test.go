@@ -653,6 +653,8 @@ func setupBotForTest(t *testing.T, ownerID int64) (*Bot, *MockTelegramClient) {
 		// repository's data/videos.
 		b.videoRoot = filepath.Join(t.TempDir(), "videos")
 		t.Cleanup(func() { stopPendingTimers(b) })
+		// Its sheet upload pool is kept for requireJobsFree (I-13.5).
+		trackSheetPool(t, b)
 	}
 	return b, mockTgClient
 }
