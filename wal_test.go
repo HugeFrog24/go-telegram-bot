@@ -438,9 +438,11 @@ func TestWAL_AnErasureLeftInTheLogByAClosedProcessLeavesAtTheOthersTick(t *testi
 
 // J6 (scoped H-B1 r4 F7): an erasing path with no mark, as a user's
 // username change (its record's Save), leaves its old value in the log
-// only until the next tick.
+// only until the next tick. The "hello" that changes it runs a turn, which
+// the stub answers with a short text (I-10: a stub with no stream fails its
+// test on a request).
 func TestWAL_AUsernameChangesOldValueLeavesTheLogAtTheTick(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	b, _ := historyTestBot(t, newAnthropicStub(t))
+	b, _ := historyTestBot(t, newAnthropicStub(t, answer("Hi.")))
 	_ = captureInfo(t)
 	_ = captureErrors(t)
 	fdb, path := fileBot(t, b)

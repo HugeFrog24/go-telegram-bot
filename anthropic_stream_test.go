@@ -138,7 +138,10 @@ func sseFrames(events []string) string {
 }
 
 // anthropicStub answers every POST to /v1/messages with the next of its
-// streams, repeating the last one once they run out.
+// streams, repeating the last one once they run out. A stub made with no
+// stream has none to answer with: a messages request to it fails the test
+// that made the stub, with the request's number and the test's name, and is
+// answered 500.
 type anthropicStub struct {
 	url     string
 	streams [][]string
@@ -256,7 +259,9 @@ func newGatedAnthropicStub(t *testing.T, events []string, split int) (stub *anth
 	return stub, open
 }
 
-func serveAnthropicStub(t *testing.T, stub *anthropicStub) *anthropicStub {
+// serveAnthropicStub serves stub for t: a *testing.T, or, in the stub's own
+// test, a testing.TB that records what the stub reports.
+func serveAnthropicStub(t testing.TB, stub *anthropicStub) *anthropicStub {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/v1/files") {
@@ -326,6 +331,11 @@ func serveAnthropicStub(t *testing.T, stub *anthropicStub) *anthropicStub {
 			t.Errorf("request %d: %s", n, wrong)
 		}
 
+		if len(stub.streams) == 0 {
+			t.Errorf("request %d to the Anthropic stub of %s, which scripted no stream", n, t.Name())
+			http.Error(w, `{"type":"error","error":{"type":"api_error","message":"no stream scripted"}}`, http.StatusInternalServerError)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		events := stub.streams[min(n, len(stub.streams)-1)]
 		if stub.gate != nil {
