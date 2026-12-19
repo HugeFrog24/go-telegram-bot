@@ -768,19 +768,18 @@ func (b *Bot) lookupLive(k convKey, v Video) (bool, error) {
 // runClientTools answers response msg's client tool calls (tool_use
 // blocks), one tool_result each, in their order, against budget, for
 // conversation k: a view_frames call's success holds its text and its
-// image, a failure is is_error with its text alone, and a call of any
-// other tool is is_error "unknown tool <name>", and uses one of the
-// budget, as a failed lookup does (I-27): one made once the budget is used
-// up is refused for good, as a lookup past it is (refuse), which turns the
-// call's tools off (clientToolStep); one made before leaves them on. The
-// calls run one after another; once
-// ctx has ended (a restart, a Stop, a Business stand-down) none runs:
-// each left is is_error, and the loop sends nothing more
-// (getAnthropicResponse). Once the last has run, each of the response's
-// successful lookups is checked again (dropDeadFrames): one whose video
-// died while a later call of it waited or rendered loses its frames,
-// before any request carries them. Its results become the newest user
-// message, after every thinking block, so they are edited in place,
+// image, a failure is is_error with its text alone, and a call of any other
+// tool is is_error "unknown tool <name>", and uses one of the budget, as a
+// failed lookup does (I-27): one made once the budget is used up is refused
+// for good, as a lookup past it is (refuse), which turns the call's tools
+// off (clientToolStep); one made before leaves them on. The calls run one
+// after another; once ctx has ended (a restart, a Stop, a Business
+// stand-down) none runs: each left is is_error, and the loop sends nothing
+// more (getAnthropicResponse). Once the last has run, each of the
+// response's successful lookups is checked again (dropDeadFrames): one
+// whose video died while a later call of it waited or rendered loses its
+// frames, before any request carries them. Its results become the newest
+// user message, after every thinking block, so they are edited in place,
 // thinking or not (lastThinking).
 func (b *Bot) runClientTools(ctx context.Context, k convKey, msg anthropic.BetaMessage, budget *lookupBudget) []anthropic.BetaContentBlockParamUnion {
 	var results []anthropic.BetaContentBlockParamUnion

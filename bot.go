@@ -336,7 +336,8 @@ type Bot struct {
 
 	// ownMessages holds the ids of the bot's own messages in each Business
 	// chat that no row stands for, as its status line's, a reply's that was
-	// not stored, or a reply's or a notice's that a deletion took whole
+	// not stored, a notice's that its row could not record (sendResponse,
+	// I-7), or a reply's or a notice's that a deletion took whole
 	// (noteOwnTaken), and of those it deleted itself (noteOwnMessages),
 	// under a lock of its own, under which no other is taken: a deletion of
 	// one of them takes no possibly delivered reply.
@@ -3968,14 +3969,15 @@ func telegramHTTPClient() telegramHTTP {
 
 // initTelegramBot makes the bot's Telegram client (maskedTelegram, each of
 // its calls' errors the token masked in), learns the bot's name from getMe,
-// and sets its commands: the default list, then each elevated user's. getMe and the default list's setMyCommands are each tried until
-// an attempt succeeds, an attempt that fails with an error that may pass
-// tried again after a wait, until ctx, the process's run, ends
-// (telegramInitCall): only these Telegram calls, nothing else of the bot's
-// creation (NewBot). One that will not pass (a bad token) ends the init at
-// once, as does ctx's end (errStartStopped), which an elevated user's
-// commands, set once each, a failure only logged, end too. An init that
-// succeeds after a failed attempt says so in the log.
+// and sets its commands: the default list, then each elevated user's. getMe
+// and the default list's setMyCommands are each tried until an attempt
+// succeeds, an attempt that fails with an error that may pass tried again
+// after a wait, until ctx, the process's run, ends (telegramInitCall): only
+// these Telegram calls, nothing else of the bot's creation (NewBot). One
+// that will not pass (a bad token) ends the init at once, as does ctx's end
+// (errStartStopped), which an elevated user's commands, set once each, a
+// failure only logged, end too. An init that succeeds after a failed
+// attempt says so in the log.
 func initTelegramBot(ctx context.Context, token string, b *Bot) (TelegramClient, error) {
 	tgBot, err := bot.New(token, append(b.telegramOptions(), telegramInitOptions...)...)
 	if err != nil {

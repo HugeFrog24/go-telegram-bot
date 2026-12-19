@@ -184,11 +184,12 @@ type Message struct {
 	Aside bool `gorm:"default:false"`
 	// PossiblyDelivered marks a reply or a notice of the bot's a message of
 	// which may have reached the chat with no Telegram id the bot knows: its
-	// send failed once its request was out (rulings R-b, R-e). A reply is
-	// filed as any reply; in a Business chat a deletion there of a message
-	// the bot has no row of, newer than the one the reply answers
-	// (AnswersTelegramID), takes it, from memory as from the database (ruling
-	// R-f, revised): that message may be the reply's.
+	// send failed once its request was out (rulings R-b, R-e), or, for a
+	// notice, its send panicked (deliverNotice, N4). A reply is filed as any
+	// reply; in a Business chat a deletion there of a message the bot has no
+	// row of, newer than the one the reply answers (AnswersTelegramID), takes
+	// it, from memory as from the database (ruling R-f, revised): that message
+	// may be the reply's.
 	PossiblyDelivered bool `gorm:"default:false"`
 	// LookupNote is, on the bot's reply, the record of the frames the call
 	// of the model that wrote it looked at (video Task 7 rounds 2 to 4):

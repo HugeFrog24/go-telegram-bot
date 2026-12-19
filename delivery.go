@@ -19,12 +19,13 @@ import (
 	"github.com/go-telegram/bot"
 )
 
-// Every message the bot writes into a chat goes out through deliverText: a
-// turn's reply in segments, its final message after a draft, a stopped
-// partial, an error reply, a sticker's answer, a voice note's text fallback,
-// and a notice. It splits the text to Telegram's limit and rides out flood
-// control within a bound, and it tells its caller what reached the user, so
-// that only that is recorded (H1).
+// Every message the bot writes into a chat goes out through deliverText, or
+// deliverTurnText, its form for a part of a turn's reply and for a notice:
+// a turn's reply in segments, its final message after a draft, a stopped
+// partial, an error reply, a sticker's answer, a voice note's text
+// fallback, and a notice. It splits the text to Telegram's limit and rides
+// out flood control within a bound, and it tells its caller what reached
+// the user, so that only that is recorded (H1).
 const (
 	// telegramMessageLimit is the text cap of sendMessage and
 	// sendMessageDraft: "1-4096 characters after entities parsing". The Bot
