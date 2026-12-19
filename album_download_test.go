@@ -139,6 +139,52 @@ func TestAlbum_AnItemPastItsCheckDoesNotUploadForAFailedAlbum(t *testing.T) { //
 	assert.Equal(t, []string{"Sorry, I couldn't process one of your images."}, sentTexts(sent))
 }
 
+// I-13.7 (F2 round 2's sc_photo_live_no_ctx, alive on TestAlbum_): photo 2
+// of an album passes its checks and writes its upload's journal entry, and
+// photo 1's download fails as that entry is written, which fails the album.
+// Photo 2, itself still live, is not uploaded: its check once the entry is
+// committed asks the album's context as well as mediaItemLive
+// (uploadPhotoFromItem's live, through uploadItemImage), and its entry is
+// closed.
+func TestAlbum_AnItemWhoseAlbumFailsAsItsEntryIsWrittenIsNotUploaded(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	files := &recordingFiles{}
+	p1Fail, albumFailed := make(chan struct{}), make(chan struct{})
+	var failedOnce sync.Once
+	var fired atomic.Bool
+	b, sent := photoFilesBot(t, files, func(ctx context.Context, fileID string) error {
+		switch fileID {
+		case "p1":
+			<-p1Fail
+			return errors.New("telegram: the file is gone")
+		case "p3": // waits for the album to fail, and tells
+			<-ctx.Done()
+			failedOnce.Do(func() { close(albumFailed) })
+			return ctx.Err()
+		}
+		return nil
+	})
+	onJournalEntry(t, b, "-9601-", func() {
+		fired.Store(true)
+		close(p1Fail) // photo 1's download fails now, failing the album
+		select {
+		case <-albumFailed:
+		case <-time.After(10 * time.Second): // bounded: the test fails on what it finds, never hangs
+			t.Error("the album did not fail as photo 2's entry was written")
+		}
+	})
+	for i, f := range []string{"p1", "p2", "p3"} {
+		b.handleUpdate(context.Background(), nil, albumItem(9600+i, f))
+	}
+
+	b.flushAlbum(context.Background(), albumKey{conv: chatKey(ownerChat), mediaGroupID: "g1"})
+	waitIdle(t, b, ownerChat)
+
+	require.True(t, fired.Load(), "the album failed as photo 2's entry was written")
+	assert.Zero(t, files.uploads(), "photo 2 is not uploaded for an album that failed")
+	assert.Zero(t, openEntries(t, b), "its entry closed")
+	assert.Equal(t, []string{"Sorry, I couldn't process one of your images."}, sentTexts(sent))
+}
+
 // H1 carry (prefill scoped r7 #2, probe S3): a single photo whose upload
 // finishes after its update's context ended (the bot is shutting down) is
 // not answered by an error reply that never goes out: no turn runs for it,
