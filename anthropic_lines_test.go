@@ -93,7 +93,10 @@ func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f
 
 // R2-2, line by line: one case a function whose line R2-2 changed, each
 // line of anthropicErrorReplyIn and of reconcileUploads; each call answered
-// by the page (4 KiB of filler). The accumulate line of streamMessages
+// by the page (4 KiB of filler). I-44 added a voice note's transcription,
+// ElevenLabs' answer the page, and the reply assembler's line on a model
+// call (getAnthropicResponse heads it with the bot's id), its segment's
+// send failing with the page's text. The accumulate line of streamMessages
 // writes the SDK's own text, which holds nothing loggedError changes: its
 // case holds its head alone.
 func TestAnthropicCalls_EachLineThatLogsACallsErrorWritesItAsLoggedErrorDoes(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
@@ -175,6 +178,19 @@ func TestAnthropicCalls_EachLineThatLogsACallsErrorWritesItAsLoggedErrorDoes(t *
 			v.config.DebugScreening = true // ElevenLabs' error quotes its answer's body then
 			v.handleUpdate(context.Background(), nil, customerVoiceNote(5, 0, 0))
 			waitAllIdle(t, v)
+		}},
+		{"handleVoiceMessage, its transcription", "Error transcribing voice message from user 8001: ", captureErrorsLocked, func(t *testing.T, _ *Bot, srv *httptest.Server) {
+			v, _, _, _, _ := voiceNoteBot(t, true) // its own bot, its id b's (setupBotForTest's)
+			v.sttURL = srv.URL
+			v.config.DebugScreening = true // ElevenLabs' error quotes its answer's body then
+			v.handleUpdate(context.Background(), nil, customerVoiceNote(5, 0, 0))
+			waitAllIdle(t, v)
+		}},
+		{"getAnthropicResponse, its assembler's line", "[stream] onSegment failed: ", captureErrorsLocked, func(t *testing.T, b *Bot, _ *httptest.Server) {
+			useAnthropicStub(b, newAnthropicStub(t, answer("Hi.")))
+			rec := &sinkRecorder{segmentErr: errors.New("<html>Access denied\n" + maskedForged + "\n" + strings.Repeat("filler ", 4<<10/7) + "</html>")}
+			_, _ = askStubbedModel(t, b, rec.sinks(false))
+			assert.Equal(t, []string{"Hi."}, rec.segments, "the segment was handed on, and its send failed")
 		}},
 		{"streamMessages, its close", "[stream] close failed: ", captureErrorsLocked, func(t *testing.T, b *Bot, srv *httptest.Server) {
 			closeErr := errors.New("<html>Access denied\n" + maskedForged + "\n" + strings.Repeat("filler ", 4<<10/7) + "</html>")
