@@ -1580,20 +1580,23 @@ func (b *Bot) editHeldRow(k convKey, msgID uint, telegramID int, senderID int64,
 // reapplyDeletions reads again, live (the default scope: a row a clear
 // deleted meanwhile is left as the clear left it), the rows an edit of
 // Telegram message telegramID in conversation k just wrote, by written,
-// and passes each to discardIfDeleted: a deletion of the message handled
-// since the edit's look at the tombstones (R1) is applied to the text the
-// edit wrote, as to a row stored late. A deletion that lays its tombstone
-// after this reads the rows after the edit's write, and its own trim
-// (trimAlbumRow) takes the text written. Its caller holds no memory lock;
-// it writes only through discardIfDeleted.
+// with their JSON columns as read (readStored), and passes each to
+// discardIfDeletedAsRead: a deletion of the message handled since the
+// edit's look at the tombstones (R1) is applied to the text the edit
+// wrote, as to a row stored late, its trim's first compare holding the
+// columns as stored, so a value no writer here makes matches on that first
+// try (I-6). A deletion that lays its tombstone after this reads the rows
+// after the edit's write, and its own trim (trimAlbumRow) takes the text
+// written. Its caller holds no memory lock; it writes only through
+// discardIfDeletedAsRead.
 func (b *Bot) reapplyDeletions(k convKey, telegramID int, written *gorm.DB) {
-	var rows []Message
-	if err := written.Find(&rows).Error; err != nil {
+	rows, stored, err := readStored(written)
+	if err != nil {
 		ErrorLogger.Printf("[%s] reading the row of edited message %d in chat %v again: %v", b.config.ID, telegramID, k, err)
 		return
 	}
 	for _, row := range rows {
-		b.discardIfDeleted(row)
+		b.discardIfDeletedAsRead(row, stored)
 	}
 }
 
