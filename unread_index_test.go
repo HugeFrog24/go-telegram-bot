@@ -207,10 +207,34 @@ func checkIndex(t *testing.T, b *Bot, convs []convKey, probes []Message, step in
 // payments and placings: after each step, each conversation's index is
 // what its records make (each message's keys too: R2-1), and its view of
 // every row is the base's; after a placing, every record that names the
-// message holds it placed, and no other gained it.
+// message holds it placed, and no other gained it. The sequence runs from
+// the clock's seed, logged, and from each seed of unreadIndexSeeds (I-11),
+// a subtest named by its seed, so a run whose clock seed lets a fault
+// through still meets the fixed ones.
 func TestDebt_TheUnreadIndexViewsAsTheRecordsDo(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	seed := uint64(time.Now().UnixNano())
 	t.Logf("seed %d", seed)
+	unreadIndexSequence(t, seed)
+	for _, seed := range unreadIndexSeeds {
+		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) { unreadIndexSequence(t, seed) })
+	}
+}
+
+// unreadIndexSeeds are TestDebt_TheUnreadIndexViewsAsTheRecordsDo's fixed
+// seeds (I-11): the first 16 of seeds 1 to 400 whose sequence catches a
+// message's entry taken out of the index while one record's key is left in
+// it, not none (367 of the 400 do; seed 11 does not). The six other faults
+// measured with it (a settled record left in the index, a hide never taken
+// out, an emptied index kept, in two forms, a record taken off whose key
+// stays in its messages' names, possiblyReplying without its
+// PossiblyDelivered) are caught by every seed of the 400, these 16 among
+// them.
+var unreadIndexSeeds = []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17}
+
+// unreadIndexSequence is TestDebt_TheUnreadIndexViewsAsTheRecordsDo's
+// sequence of 300 steps from seed, on a bot of its own.
+func unreadIndexSequence(t *testing.T, seed uint64) {
+	t.Helper()
 	rng := rand.New(rand.NewPCG(seed, 0x48c2)) //nolint:gosec // G404: a test's sequence, not a secret
 	b, _ := historyTestBot(t, nil)
 	_ = captureInfo(t)
