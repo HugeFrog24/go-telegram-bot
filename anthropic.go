@@ -178,6 +178,7 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 	// tool round trips and self-heal retries the user watches one reply grow.
 	a := newReplyAssembler(sinks)
 	a.logNotes = b.config.DebugScreening // a note's text in the log only with debug_screening (HC2-3)
+	a.botID = b.config.ID
 	var lastMsg anthropic.BetaMessage
 	fileRetries, pauseContinuations, toolSteps := 0, 0, 0
 	healBound := selfHealBound(history)

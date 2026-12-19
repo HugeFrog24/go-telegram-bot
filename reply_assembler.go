@@ -52,6 +52,9 @@ type replyAssembler struct {
 	// logNotes: the [note] log line prints a note's text, the bot's
 	// debug_screening on; otherwise only its size (HC2-3).
 	logNotes bool
+	// botID heads the line of a segment whose send failed: the bot's
+	// identifier.
+	botID string
 }
 
 func newReplyAssembler(s replySinks) *replyAssembler {
@@ -151,7 +154,7 @@ func (a *replyAssembler) commit(text string) {
 		return
 	}
 	if err := a.sinks.onSegment(text); err != nil {
-		ErrorLogger.Printf("[stream] onSegment failed: %v", err)
+		ErrorLogger.Printf("[%s] [stream] onSegment failed: %s", a.botID, loggedError(err))
 	}
 }
 

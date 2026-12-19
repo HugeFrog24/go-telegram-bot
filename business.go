@@ -154,8 +154,8 @@ func (b *Bot) lookUpBusinessConnection(ctx context.Context, id string) (business
 		if !passing || attempt >= businessLookupAttempts || time.Until(deadline) < wait {
 			return businessConn{}, err
 		}
-		InfoLogger.Printf("[%s] business connection %s: lookup %d failed, trying again in %v: %v",
-			b.config.ID, id, attempt, wait, err)
+		InfoLogger.Printf("[%s] business connection %s: lookup %d failed, trying again in %v: %s",
+			b.config.ID, id, attempt, wait, loggedError(err))
 		select {
 		case <-time.After(wait):
 		case <-ctx.Done():
@@ -256,8 +256,8 @@ func (b *Bot) forgetBusinessRights(connectionID string) {
 func (b *Bot) businessNotesAllowed(ctx context.Context, connectionID string) bool {
 	conn, err := b.businessConnection(ctx, connectionID, businessRightsTTL)
 	if err != nil {
-		ErrorLogger.Printf("[%s] business rights lookup for connection %s failed, no progress notes: %v",
-			b.config.ID, connectionID, err)
+		ErrorLogger.Printf("[%s] business rights lookup for connection %s failed, no progress notes: %s",
+			b.config.ID, connectionID, loggedError(err))
 		return false
 	}
 	return conn.enabled && conn.rights.CanReply && conn.rights.CanDeleteSentMessages
@@ -293,8 +293,8 @@ func (b *Bot) businessServed(ctx context.Context, id string, chatID int64, msgID
 	conn, err := b.businessConnection(ctx, id, 0)
 	switch {
 	case err != nil:
-		ErrorLogger.Printf("[%s] update dropped: business connection %s, chat %d, message %d: the connection could not be looked up: %v",
-			b.config.ID, id, chatID, msgID, err)
+		ErrorLogger.Printf("[%s] update dropped: business connection %s, chat %d, message %d: the connection could not be looked up: %s",
+			b.config.ID, id, chatID, msgID, loggedError(err))
 		return conn, false
 	case !b.mayConnect(conn.userID):
 		b.logRefusedOnce(id, conn.userID)

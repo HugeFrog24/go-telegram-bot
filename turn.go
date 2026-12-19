@@ -881,7 +881,7 @@ func (b *Bot) deliverTurn(turn *chatTurn, req turnRequest, out replyOutput, join
 			return true
 		}
 		if sendErr != nil {
-			ErrorLogger.Printf("Error sending response: %v", sendErr)
+			ErrorLogger.Printf("[%s] Error sending response: %s", b.config.ID, loggedError(sendErr))
 		}
 		return false
 	}
@@ -891,7 +891,7 @@ func (b *Bot) deliverTurn(turn *chatTurn, req turnRequest, out replyOutput, join
 		return true // a draft's final message, caught before any of it reached the user (replyFinal)
 	}
 	if finishErr != nil && !errors.Is(finishErr, errStaleReply) {
-		ErrorLogger.Printf("[%s] delivering reply to chat %d: %v", b.config.ID, req.chatID, finishErr)
+		ErrorLogger.Printf("[%s] delivering reply to chat %d: %s", b.config.ID, req.chatID, loggedError(finishErr))
 	}
 	b.recordDelivered(turn, req.conv())
 	return false
@@ -913,7 +913,7 @@ func (b *Bot) deliverStoppedTurn(turn *chatTurn, req turnRequest, out replyOutpu
 		return
 	}
 	if _, err := b.sendReply(req.ctx, turn, req.target(), partial, replyPart); err != nil && !errors.Is(err, errStaleReply) {
-		ErrorLogger.Printf("[%s] sending stopped partial to chat %d: %v", b.config.ID, req.chatID, err)
+		ErrorLogger.Printf("[%s] sending stopped partial to chat %d: %s", b.config.ID, req.chatID, loggedError(err))
 	}
 	b.recordDelivered(turn, req.conv())
 }

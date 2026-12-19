@@ -139,7 +139,7 @@ func (b *Bot) commandAllowed(ctx context.Context, to replyTarget, user User, key
 	InfoLogger.Printf("[%s] command from user %d refused: over the command limit", b.config.ID, user.TelegramID)
 	if notify {
 		if err := b.sendResponse(ctx, to, commandsLimited); err != nil {
-			ErrorLogger.Printf("Error sending the command limit notice: %v", err)
+			ErrorLogger.Printf("[%s] Error sending the command limit notice: %s", b.config.ID, loggedError(err))
 		}
 	}
 	return false

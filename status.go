@@ -330,8 +330,8 @@ func (s *statusLine) edit(text string) {
 func (s *statusLine) failed(call string, err error) {
 	s.freeze()
 	if s.deliverCtx.Err() == nil {
-		InfoLogger.Printf("[%s] status message %s in chat %d failed, no more notes this turn: %v",
-			s.b.config.ID, call, s.to.chatID, err)
+		InfoLogger.Printf("[%s] status message %s in chat %d failed, no more notes this turn: %s",
+			s.b.config.ID, call, s.to.chatID, loggedError(err))
 	}
 }
 
@@ -356,8 +356,8 @@ func (s *statusLine) deleteShown(ctx context.Context) {
 	}
 	if err != nil {
 		// The one case where a status message is left behind.
-		ErrorLogger.Printf("[%s] could not delete status message %d in chat %d: %v",
-			s.b.config.ID, id, s.to.chatID, err)
+		ErrorLogger.Printf("[%s] could not delete status message %d in chat %d: %s",
+			s.b.config.ID, id, s.to.chatID, loggedError(err))
 		if s.to.businessConnectionID != "" {
 			// The rights may have changed mid-turn: look them up again next turn.
 			s.b.forgetBusinessRights(s.to.businessConnectionID)

@@ -479,8 +479,8 @@ func (b *Bot) deliverTurnText(ctx context.Context, turn *chatTurn, to replyTarge
 		if err != nil {
 			out.lost = true
 			if maybe {
-				WarnLogger.Printf("[%s] a message to chat %v may have reached it before its send failed (%v): it counts as sent (R-b)",
-					b.config.ID, to.conv(), err)
+				WarnLogger.Printf("[%s] a message to chat %v may have reached it before its send failed (%s): it counts as sent (R-b)",
+					b.config.ID, to.conv(), loggedError(err))
 				out.text = strings.TrimSpace(text[:chunk.end])
 				out.maybe = true
 			}

@@ -323,8 +323,8 @@ func messageIDs(ids []int) []int {
 func (b *Bot) servesDeletions(ctx context.Context, k convKey, n int) bool {
 	served, err := b.servesNow(ctx, k)
 	if err != nil {
-		ErrorLogger.Printf("[%s] deletion of %d message(s) in chat %d of business connection %s: the connection could not be looked up, so no tombstones are laid: %v",
-			b.config.ID, n, k.chatID, k.businessConnectionID, err)
+		ErrorLogger.Printf("[%s] deletion of %d message(s) in chat %d of business connection %s: the connection could not be looked up, so no tombstones are laid: %s",
+			b.config.ID, n, k.chatID, k.businessConnectionID, loggedError(err))
 	}
 	return served
 }

@@ -3962,9 +3962,9 @@ func telegramHTTPClient() telegramHTTP {
 	return telegramHTTP{client: client}
 }
 
-// initTelegramBot makes the bot's Telegram client, learns the bot's name
-// from getMe, and sets its commands: the default list, then each elevated
-// user's. getMe and the default list's setMyCommands are each tried until
+// initTelegramBot makes the bot's Telegram client (maskedTelegram, each of
+// its calls' errors the token masked in), learns the bot's name from getMe,
+// and sets its commands: the default list, then each elevated user's. getMe and the default list's setMyCommands are each tried until
 // an attempt succeeds, an attempt that fails with an error that may pass
 // tried again after a wait, until ctx, the process's run, ends
 // (telegramInitCall): only these Telegram calls, nothing else of the bot's
@@ -4015,7 +4015,7 @@ func initTelegramBot(ctx context.Context, token string, b *Bot) (TelegramClient,
 		return nil, fmt.Errorf("%w (setting the elevated users' commands)", errStartStopped)
 	}
 
-	return tgBot, nil
+	return maskedTelegram{client: tgBot, token: token}, nil
 }
 
 // sendResponse sends a notice that is not part of the conversation: a
@@ -4133,7 +4133,7 @@ func (b *Bot) noticeJoinFailed(ctx context.Context, to replyTarget, outcome join
 // sendNotice is sendResponse for a caller that can only log a failure.
 func (b *Bot) sendNotice(ctx context.Context, to replyTarget, text string) {
 	if err := b.sendResponse(ctx, to, text); err != nil {
-		ErrorLogger.Printf("Error sending response: %v", err)
+		ErrorLogger.Printf("[%s] Error sending response: %s", b.config.ID, loggedError(err))
 	}
 }
 
@@ -4251,13 +4251,13 @@ func (b *Bot) sendSegment(ctx context.Context, to replyTarget, text string) (int
 		// Flood control doing its job, not a failure of the bot's: the
 		// delivery waits and sends again, or gives up and says so
 		// (withFloodRetries; scoped H-A F7).
-		WarnLogger.Printf("[%s] flood control on a send to chat %d with BusinessConnectionID %s: %v",
-			b.config.ID, to.chatID, to.businessConnectionID, err)
+		WarnLogger.Printf("[%s] flood control on a send to chat %d with BusinessConnectionID %s: %s",
+			b.config.ID, to.chatID, to.businessConnectionID, loggedError(err))
 		return 0, err
 	}
 	if err != nil {
-		ErrorLogger.Printf("[%s] Error sending segment to chat %d with BusinessConnectionID %s: %v",
-			b.config.ID, to.chatID, to.businessConnectionID, err)
+		ErrorLogger.Printf("[%s] Error sending segment to chat %d with BusinessConnectionID %s: %s",
+			b.config.ID, to.chatID, to.businessConnectionID, loggedError(err))
 		return 0, err
 	}
 	if sent == nil {
@@ -4272,7 +4272,7 @@ func (b *Bot) sendStats(ctx context.Context, to replyTarget, userID int64, targe
 		if err != nil {
 			ErrorLogger.Printf("Error fetching stats: %v\n", err)
 			if err := b.sendResponse(ctx, to, "Sorry, I couldn't retrieve the stats at this time."); err != nil {
-				ErrorLogger.Printf("Error sending response: %v", err)
+				ErrorLogger.Printf("[%s] Error sending response: %s", b.config.ID, loggedError(err))
 			}
 			return
 		}
@@ -4316,7 +4316,7 @@ func (b *Bot) sendStats(ctx context.Context, to replyTarget, userID int64, targe
 		}
 
 		if err := b.sendResponse(ctx, to, statsMessage); err != nil {
-			ErrorLogger.Printf("Error sending stats message: %v", err)
+			ErrorLogger.Printf("[%s] Error sending stats message: %s", b.config.ID, loggedError(err))
 		}
 		return
 	}
@@ -4325,7 +4325,7 @@ func (b *Bot) sendStats(ctx context.Context, to replyTarget, userID int64, targe
 		if !b.hasScopeIn(to, userID, ScopeStatsViewAny) {
 			InfoLogger.Printf("User %d attempted to view stats for user %d without permission", userID, targetUserID)
 			if err := b.sendResponse(ctx, to, "Permission denied. Only admins and owners can view other users' statistics."); err != nil {
-				ErrorLogger.Printf("Error sending response: %v", err)
+				ErrorLogger.Printf("[%s] Error sending response: %s", b.config.ID, loggedError(err))
 			}
 			return
 		}
@@ -4335,7 +4335,7 @@ func (b *Bot) sendStats(ctx context.Context, to replyTarget, userID int64, targe
 	if err != nil {
 		ErrorLogger.Printf("Error fetching user stats: %v\n", err)
 		if err := b.sendResponse(ctx, to, fmt.Sprintf("Sorry, I couldn't retrieve statistics for user ID %d.", targetUserID)); err != nil {
-			ErrorLogger.Printf("Error sending response: %v", err)
+			ErrorLogger.Printf("[%s] Error sending response: %s", b.config.ID, loggedError(err))
 		}
 		return
 	}
@@ -4357,7 +4357,7 @@ func (b *Bot) sendStats(ctx context.Context, to replyTarget, userID int64, targe
 	)
 
 	if err := b.sendResponse(ctx, to, statsMessage); err != nil {
-		ErrorLogger.Printf("Error sending user stats message: %v", err)
+		ErrorLogger.Printf("[%s] Error sending user stats message: %s", b.config.ID, loggedError(err))
 	}
 }
 
@@ -4425,7 +4425,7 @@ func (b *Bot) sendWhoAmI(ctx context.Context, to replyTarget, userID int64, user
 	if err != nil {
 		ErrorLogger.Printf("Error getting or creating user: %v", err)
 		if err := b.sendResponse(ctx, to, "Sorry, I couldn't retrieve your information."); err != nil {
-			ErrorLogger.Printf("Error sending response: %v", err)
+			ErrorLogger.Printf("[%s] Error sending response: %s", b.config.ID, loggedError(err))
 		}
 		return
 	}
@@ -4434,7 +4434,7 @@ func (b *Bot) sendWhoAmI(ctx context.Context, to replyTarget, userID int64, user
 	if err != nil {
 		ErrorLogger.Printf("Error getting role by name: %v", err)
 		if err := b.sendResponse(ctx, to, "Sorry, I couldn't retrieve your role information."); err != nil {
-			ErrorLogger.Printf("Error sending response: %v", err)
+			ErrorLogger.Printf("[%s] Error sending response: %s", b.config.ID, loggedError(err))
 		}
 		return
 	}
@@ -4448,7 +4448,7 @@ func (b *Bot) sendWhoAmI(ctx context.Context, to replyTarget, userID int64, user
 	)
 
 	if err := b.sendResponse(ctx, to, whoAmIMessage); err != nil {
-		ErrorLogger.Printf("Error sending /whoami message: %v", err)
+		ErrorLogger.Printf("[%s] Error sending /whoami message: %s", b.config.ID, loggedError(err))
 	}
 }
 

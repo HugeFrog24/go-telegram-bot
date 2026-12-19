@@ -194,8 +194,8 @@ func (d *draftStream) send(text string) bool {
 		d.markFailed()
 		if d.ctx.Err() == nil {
 			// Cosmetic from here on: the final message is still sent.
-			InfoLogger.Printf("[%s] draft %s for chat %d failed, falling back to final message only: %v",
-				d.b.config.ID, d.draftID, d.to.chatID, err)
+			InfoLogger.Printf("[%s] draft %s for chat %d failed, falling back to final message only: %s",
+				d.b.config.ID, d.draftID, d.to.chatID, loggedError(err))
 		}
 		return false
 	}

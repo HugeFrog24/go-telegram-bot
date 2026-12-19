@@ -39,8 +39,8 @@ func (b *Bot) startChatAction(
 		}
 		if _, err := b.tgBot.SendChatAction(actionCtx, params); err != nil {
 			// Cosmetic only: a failed indicator must never abort the turn.
-			InfoLogger.Printf("[%s] chat action %q failed for chat %d: %v",
-				b.config.ID, action, to.chatID, err)
+			InfoLogger.Printf("[%s] chat action %q failed for chat %d: %s",
+				b.config.ID, action, to.chatID, loggedError(err))
 		}
 	}
 

@@ -2099,7 +2099,7 @@ func (b *Bot) watchVideo(ctx context.Context, job *videoJob, row Message, item i
 	case errors.Is(err, errTooLarge):
 		return noted(float64(w.Duration), w.noteSize(w.FileSize), tooLarge, "its download is over the limit")
 	case err != nil:
-		return noted(float64(w.Duration), w.noteSize(w.FileSize), videoFailed, "its download failed: "+err.Error())
+		return noted(float64(w.Duration), w.noteSize(w.FileSize), videoFailed, "its download failed: "+loggedError(err))
 	}
 	size := int64(len(data))
 	if err := b.videoStopped(row, item, "during its download"); err != nil {
@@ -2604,8 +2604,8 @@ func (b *Bot) previewFrame(ctx context.Context, row Message, item *models.Messag
 		data, err = previewOf(data)
 	}
 	if err != nil {
-		InfoLogger.Printf("[%s] video item %d of album row %d in chat %v: its preview frame is not used (%v): the placeholder instead",
-			b.config.ID, item.ID, row.ID, row.conv(), err)
+		InfoLogger.Printf("[%s] video item %d of album row %d in chat %v: its preview frame is not used (%s): the placeholder instead",
+			b.config.ID, item.ID, row.ID, row.conv(), loggedError(err))
 		return placeholderJPEG()
 	}
 	return data

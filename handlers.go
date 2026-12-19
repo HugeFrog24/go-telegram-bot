@@ -124,7 +124,7 @@ func (b *Bot) handleVoiceMessage(ctx context.Context, message *models.Message, u
 		// ElevenLabs' request or answer, an empty transcript), its request
 		// sent again past its bound among them (errSpeechResentTooOften):
 		// its sender is told.
-		ErrorLogger.Printf("Error transcribing voice message from user %d: %v", userID, err)
+		ErrorLogger.Printf("[%s] Error transcribing voice message from user %d: %s", b.config.ID, userID, loggedError(err))
 		b.refuseVoice(ctx, to, "Sorry, I couldn't understand your voice message.")
 		return
 	}
@@ -238,7 +238,7 @@ func (b *Bot) answerVoice(ctx context.Context, v voiceAnswer) (again bool) {
 		return true
 	}
 	if err != nil {
-		ErrorLogger.Printf("[%s] sending the answer to a voice note in chat %v: %v", b.config.ID, v.to.conv(), err)
+		ErrorLogger.Printf("[%s] sending the answer to a voice note in chat %v: %s", b.config.ID, v.to.conv(), loggedError(err))
 	}
 	return false
 }
@@ -284,7 +284,7 @@ func (b *Bot) speakReply(ctx context.Context, turn *chatTurn, to replyTarget, re
 			case errors.Is(err, errReplyRedo):
 				return err
 			}
-			ErrorLogger.Printf("Error sending audio to chat %d, falling back to text: %v", to.chatID, err)
+			ErrorLogger.Printf("[%s] Error sending audio to chat %d, falling back to text: %s", b.config.ID, to.chatID, loggedError(err))
 		} else {
 			ErrorLogger.Printf("Error generating speech, falling back to text: %v", err)
 		}
@@ -307,8 +307,8 @@ func (b *Bot) sendVoiceReply(ctx context.Context, turn *chatTurn, to replyTarget
 		if maybe {
 			// It may be out: it counts as sent, and nothing more goes out,
 			// its text fallback included, which could repeat it (R-b).
-			WarnLogger.Printf("[%s] an audio message to chat %v may have reached it before its send failed (%v): it counts as sent (R-b)",
-				b.config.ID, to.conv(), err)
+			WarnLogger.Printf("[%s] an audio message to chat %v may have reached it before its send failed (%s): it counts as sent (R-b)",
+				b.config.ID, to.conv(), loggedError(err))
 			return delivered{text: text, lost: true, maybe: true}, err
 		}
 		if err != nil {
@@ -348,7 +348,7 @@ func (b *Bot) sendAudio(ctx context.Context, to replyTarget, audio []byte) (int,
 // stays aside: it never joins the conversation.
 func (b *Bot) refuseVoice(ctx context.Context, to replyTarget, notice string) {
 	if err := b.sendResponse(ctx, to, notice); err != nil {
-		ErrorLogger.Printf("Error sending voice notice: %v", err)
+		ErrorLogger.Printf("[%s] Error sending voice notice: %s", b.config.ID, loggedError(err))
 	}
 }
 
@@ -833,9 +833,9 @@ func (b *Bot) uploadPhotoItems(ctx context.Context, items []*models.Message, row
 			InfoLogger.Printf("[%s] photo message %d in chat %d not uploaded: a clear deleted it", b.config.ID, row.ID, to.chatID)
 			return photoUploads{}, errTurnSilent
 		}
-		ErrorLogger.Printf("[%s] photo upload failed: %v", b.config.ID, err)
+		ErrorLogger.Printf("[%s] photo upload failed: %s", b.config.ID, loggedError(err))
 		if sendErr := b.sendResponse(ctx, to, "Sorry, I couldn't process one of your images."); sendErr != nil {
-			ErrorLogger.Printf("Error sending photo failure message: %v", sendErr)
+			ErrorLogger.Printf("[%s] Error sending photo failure message: %s", b.config.ID, loggedError(sendErr))
 		}
 		return photoUploads{}, errTurnSilent
 	}
@@ -1763,7 +1763,7 @@ func (b *Bot) runCommand(ctx context.Context, to replyTarget, command string, me
 	userID, username, text := from.id, from.username, message.Text
 	reply := func(notice string) {
 		if err := b.sendResponse(ctx, to, notice); err != nil {
-			ErrorLogger.Printf("Error sending response: %v", err)
+			ErrorLogger.Printf("[%s] Error sending response: %s", b.config.ID, loggedError(err))
 		}
 	}
 	switch command {
@@ -1975,7 +1975,7 @@ func (b *Bot) setModel(text string, userID int64, reply func(string)) {
 
 func (b *Bot) sendRateLimitExceededMessage(ctx context.Context, to replyTarget) {
 	if err := b.sendResponse(ctx, to, "Rate limit exceeded. Please try again later."); err != nil {
-		ErrorLogger.Printf("Error sending rate limit exceeded message: %v", err)
+		ErrorLogger.Printf("[%s] Error sending rate limit exceeded message: %s", b.config.ID, loggedError(err))
 	}
 }
 
@@ -2053,7 +2053,7 @@ func (b *Bot) handleStickerMessage(ctx context.Context, turn *chatTurn, to reply
 		return true
 	}
 	if err != nil {
-		ErrorLogger.Printf("Error sending response: %v", err)
+		ErrorLogger.Printf("[%s] Error sending response: %s", b.config.ID, loggedError(err))
 	}
 	return false
 }

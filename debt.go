@@ -741,7 +741,7 @@ func (b *Bot) handRepliesDeletedLater(ctx context.Context, k convKey, handReplie
 		defer b.hold(k)() // in flight while it is applied (L1)
 		served, err := b.servesNow(ctx, k)
 		if err != nil {
-			ErrorLogger.Printf("[%s] the owner's hand replies deleted in chat %v: the connection could not be looked up, so what they answered waits: %v", b.config.ID, k, err)
+			ErrorLogger.Printf("[%s] the owner's hand replies deleted in chat %v: the connection could not be looked up, so what they answered waits: %s", b.config.ID, k, loggedError(err))
 		}
 		b.handRepliesDeleted(ctx, k, handReplies, served && ctx.Err() == nil) // read after the lookup: a stop during it counts
 	})
