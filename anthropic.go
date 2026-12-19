@@ -1250,7 +1250,7 @@ func (b *Bot) streamMessages(ctx context.Context, params anthropic.BetaMessageNe
 	stream := b.anthropicClient.Beta.Messages.NewStreaming(ctx, params, idleTimeout(b.streamIdle, cancel), recheckOnResend(died, cancel))
 	defer func() {
 		if err := stream.Close(); err != nil {
-			ErrorLogger.Printf("[stream] close failed: %v", err)
+			ErrorLogger.Printf("[%s] [stream] close failed: %s", b.config.ID, loggedError(err))
 		}
 	}()
 
@@ -1276,7 +1276,7 @@ func (b *Bot) streamMessages(ctx context.Context, params anthropic.BetaMessageNe
 	for stream.Next() {
 		e := stream.Current()
 		if accErr := message.Accumulate(e); accErr != nil {
-			ErrorLogger.Printf("[stream] accumulate failed: %v", accErr)
+			ErrorLogger.Printf("[%s] [stream] accumulate failed: %s", b.config.ID, loggedError(accErr))
 		}
 		switch e.Type {
 		case "content_block_start":

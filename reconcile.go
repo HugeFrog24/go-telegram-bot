@@ -87,7 +87,7 @@ func (b *Bot) reconcileUploads(ctx context.Context) (deleted int) {
 		files, next, served, err := b.listFiles(ctx, page)
 		if err != nil {
 			if ctx.Err() == nil {
-				ErrorLogger.Printf("[%s] reconcile: listing the Files API: %v", b.config.ID, err)
+				ErrorLogger.Printf("[%s] reconcile: listing the Files API: %s", b.config.ID, loggedError(err))
 			}
 			if !limited(err) {
 				b.reconcilePage = "" // a cursor that failed is not tried again
@@ -135,7 +135,7 @@ func (b *Bot) reconcileUploads(ctx context.Context) (deleted int) {
 			err := b.deleteFileFromAnthropic(call, orphan.id)
 			cancel()
 			if err != nil {
-				ErrorLogger.Printf("[%s] reconcile: deleting unrecorded upload %s failed, to be retried: %v", b.config.ID, orphan.id, err)
+				ErrorLogger.Printf("[%s] reconcile: deleting unrecorded upload %s failed, to be retried: %s", b.config.ID, orphan.id, loggedError(err))
 				if b.recordCleanups([]FileCleanup{b.retryLater(orphan.id, 0, false)}) == nil { // logged; a later run lists it again
 					b.closeJournalEntries([]uint{orphan.entry})
 				}

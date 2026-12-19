@@ -248,8 +248,11 @@ func requestPathForm(s string) string {
 // whole in go-telegram's error, its rawRequest, and every failed attempt is
 // logged), go-telegram's own errors' (logTelegramError: each failed
 // getUpdates, the same), each line that writes an error a call of the bot's
-// Telegram client returned (maskedTelegram: a send's, the same), and
-// fallBack's (an API error quotes its answer's body).
+// Telegram client returned (maskedTelegram: a send's, the same), and each
+// that writes an error a call of the Anthropic API returned, a model call's
+// (fallBack's lines, its canary's among them) or the Files API's upload,
+// delete or list (an API error quotes its answer's body), or one of
+// ElevenLabs' (with debug_screening its error quotes its answer's body).
 const maxLoggedError = 1 << 10
 
 // errorCutNote follows an error's text that loggedError cut.
@@ -257,14 +260,16 @@ const errorCutNote = " … (cut)"
 
 // loggedError is err's text as a log line of the Telegram init, of
 // go-telegram's own errors (logTelegramError), of an error a call of the
-// bot's Telegram client returned (maskedTelegram) or of fallBack writes it,
-// so that no page or body an answer brings can fill the log or forge a line
-// of it: err's text as it is (a tokenMasked's, the token masked in it first),
-// each rune of it that strconv.IsPrint does not take (a newline, a carriage
-// return, a tab, ESC, U+2028, a byte that is not UTF-8) written as
-// strconv.Quote writes it (\n, \r, \t, \x1b, \u2028, \xff), and that cut,
-// at a rune, to maxLoggedError bytes at most, errorCutNote after it. A
-// text within the bound is written whole, with no note.
+// bot's Telegram client returned (maskedTelegram), or of one a call of the
+// Anthropic API (a model call, the Files API's) or of ElevenLabs returned
+// writes it, so that no page or body an answer brings can fill the log or
+// forge a line of it: err's text as it is (a tokenMasked's, the token
+// masked in it first), each rune of it that strconv.IsPrint does not take
+// (a newline, a carriage return, a tab, ESC, U+2028, a byte that is not
+// UTF-8) written as strconv.Quote writes it (\n, \r, \t, \x1b, \u2028,
+// \xff), and that cut, at a rune, to maxLoggedError bytes at most,
+// errorCutNote after it. A text within the bound is written whole, with no
+// note.
 func loggedError(err error) string {
 	text := err.Error()
 	var logged strings.Builder

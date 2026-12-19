@@ -264,7 +264,7 @@ func (b *Bot) compensatingDelete(ctx context.Context, row uint, fileIDs []string
 			continue
 		}
 		if err := b.deleteFileFromAnthropic(ctx, fid); err != nil {
-			ErrorLogger.Printf("[%s] compensating delete for %s failed, to be retried: %v", b.config.ID, fid, err)
+			ErrorLogger.Printf("[%s] compensating delete for %s failed, to be retried: %s", b.config.ID, fid, loggedError(err))
 			later = append(later, b.retryLater(fid, row, false))
 			continue
 		}
@@ -759,7 +759,7 @@ func (b *Bot) deleteRowFiles(ctx context.Context, row Message, batch *inlineDele
 			continue
 		}
 		if err := b.deleteFileFromAnthropic(ctx, fid); err != nil {
-			ErrorLogger.Printf("[%s] anthropic delete %s (row %d), to be retried: %v", b.config.ID, fid, row.ID, err)
+			ErrorLogger.Printf("[%s] anthropic delete %s (row %d), to be retried: %s", b.config.ID, fid, row.ID, loggedError(err))
 			failed = append(failed, fid)
 		}
 	}

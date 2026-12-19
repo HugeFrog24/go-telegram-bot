@@ -2218,7 +2218,7 @@ func (b *Bot) sheetFailed(ctx context.Context, row Message, w watchable, duratio
 		b.notWatched(row, "its render found nothing to show: "+err.Error())
 		return videoPrep{note: videoNote(w.noteKind(), duration, w.noteSize(size), videoUndecodable)}, true
 	}
-	b.notWatched(row, "its sheet failed: "+err.Error())
+	b.notWatched(row, "its sheet failed: "+loggedError(err)) // its upload's error quotes the Files API's answer
 	return videoPrep{note: videoNote(w.noteKind(), duration, w.noteSize(size), videoFailed)}, true
 }
 

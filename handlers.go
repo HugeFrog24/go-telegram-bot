@@ -286,7 +286,7 @@ func (b *Bot) speakReply(ctx context.Context, turn *chatTurn, to replyTarget, re
 			}
 			ErrorLogger.Printf("[%s] Error sending audio to chat %d, falling back to text: %s", b.config.ID, to.chatID, loggedError(err))
 		} else {
-			ErrorLogger.Printf("Error generating speech, falling back to text: %v", err)
+			ErrorLogger.Printf("[%s] Error generating speech, falling back to text: %s", b.config.ID, loggedError(err))
 		}
 		return b.sendTurnReply(ctx, turn, to, response[start:])
 	}
@@ -961,11 +961,11 @@ func (b *Bot) runTextTurn(turn *chatTurn, turnCtx context.Context, req turnReque
 // quotes.
 func (b *Bot) anthropicErrorReplyIn(to replyTarget, err error, userID int64) string {
 	if privateWithBot(to) && to.chatID == userID && b.hasScopeIn(to, userID, ScopeModelSet) {
-		ErrorLogger.Printf("[%s] model call failed in chat %d, the error shown to its sender: %v", b.config.ID, to.chatID, err)
+		ErrorLogger.Printf("[%s] model call failed in chat %d, the error shown to its sender: %s", b.config.ID, to.chatID, loggedError(err))
 		return b.anthropicErrorReply(err, true)
 	}
 	ref := errorRef()
-	ErrorLogger.Printf("[%s] model call failed in chat %d (ref %s): %v", b.config.ID, to.chatID, ref, err)
+	ErrorLogger.Printf("[%s] model call failed in chat %d (ref %s): %s", b.config.ID, to.chatID, ref, loggedError(err))
 	return b.anthropicErrorReply(err, false) + " (ref " + ref + ")"
 }
 
@@ -2041,7 +2041,7 @@ func (b *Bot) handleStickerMessage(ctx context.Context, turn *chatTurn, to reply
 		return false
 	}
 	if err != nil {
-		ErrorLogger.Printf("Error generating sticker response: %v", err)
+		ErrorLogger.Printf("[%s] Error generating sticker response: %s", b.config.ID, loggedError(err))
 		if message.Sticker.IsAnimated {
 			response = "Wow, that's a cool animated sticker!"
 		} else if message.Sticker.IsVideo {

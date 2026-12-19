@@ -159,8 +159,8 @@ func limited(err error) bool {
 func (b *Bot) cleanupFailed(c FileCleanup, err error) {
 	attempts := c.Attempts + 1
 	next := wallUTC(b.clock.Now().Add(cleanupBackoff(attempts)))
-	ErrorLogger.Printf("[%s] cleanup job: deleting file %s failed (attempt %d), next try at %s: %v",
-		b.config.ID, c.FileID, attempts, next.Format(time.RFC3339), err)
+	ErrorLogger.Printf("[%s] cleanup job: deleting file %s failed (attempt %d), next try at %s: %s",
+		b.config.ID, c.FileID, attempts, next.Format(time.RFC3339), loggedError(err))
 	if updErr := b.db.Model(&FileCleanup{}).Where("id = ?", c.ID).
 		Updates(map[string]any{"attempts": attempts, "next_attempt_at": next}).Error; updErr != nil {
 		ErrorLogger.Printf("[%s] cleanup job: scheduling the next delete of file %s: %v", b.config.ID, c.FileID, updErr)
