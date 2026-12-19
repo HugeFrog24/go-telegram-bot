@@ -89,14 +89,17 @@ func (e *linkFreeError) Error() string { return e.msg }
 func (e *linkFreeError) Unwrap() error { return e.cause }
 
 // withoutLink is err with link and secret cut out of its message: a
-// *url.Error gives way to its cause (the link is its URL field), and any copy
-// left in the cause's text is replaced too. errors.Is still sees the cause,
-// so a cancelled download still reads as context.Canceled.
+// *url.Error gives way to its cause (the link is its URL field), net/http's
+// for a redirect whose Location does not parse to errLocationUnparsed
+// (locationCut: the Location, which it quotes, may hold the link in a form
+// no mask knows), and any copy left in the cause's text is replaced too.
+// errors.Is still sees the cause, so a cancelled download still reads as
+// context.Canceled.
 func withoutLink(err error, link, secret string) error {
 	cause := err
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
-		cause = urlErr.Err
+		cause = locationCut(urlErr.Err)
 	}
 	msg := cause.Error()
 	for _, s := range []string{link, secret} {

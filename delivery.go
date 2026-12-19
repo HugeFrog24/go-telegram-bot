@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -199,7 +200,8 @@ func countWrites(base http.RoundTripper) http.RoundTripper {
 // asks (answerStatusKey) the HTTP status of its answer, which go-telegram
 // does not report when the answer is not Telegram's JSON (a proxy's or a
 // gateway's page). The *url.Error a failed request returns names only the
-// request's scheme and host (Do).
+// request's scheme and host, and no part of a redirect's Location but the
+// host refuseRedirect names, whether the Location parses or not (Do).
 type telegramHTTP struct {
 	client *http.Client
 	// answered, when set, is told of every answer (the bot notes its Date:
@@ -212,9 +214,15 @@ type telegramHTTP struct {
 // which holds the bot's token, no query and no fragment. net/http quotes
 // the request's URL there, or, for a redirect refused, the redirect's
 // target, whose query a captive portal may fill with the request's URL,
-// the token in it written in a form no mask knows (base64). The *url.Error
-// itself, its Op and its chain are left as they are: errors.Is and
-// errors.As see what they saw (mayHaveReached, initRetryWait).
+// the token in it written in a form no mask knows (base64). A redirect
+// whose Location does not parse, which net/http fails before its
+// CheckRedirect (refuseRedirect) sees it, quoting the Location in the
+// error's cause, is refused all the same: that cause gives way to
+// errLocationUnparsed (locationCut), which names no part of it. The
+// *url.Error itself, its Op and the rest of its chain are left as they
+// are: errors.Is and errors.As see what they saw (mayHaveReached,
+// initRetryWait), and a refused redirect, its Location parsing or not, as
+// errRedirectRefused.
 func (c telegramHTTP) Do(req *http.Request) (*http.Response, error) {
 	resp, err := c.client.Do(req) // #nosec G704 -- go-telegram's own request, to the Bot API server it was built for
 	if status, ok := req.Context().Value(answerStatusKey{}).(*atomic.Int64); ok && resp != nil {
@@ -226,8 +234,35 @@ func (c telegramHTTP) Do(req *http.Request) (*http.Response, error) {
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
 		urlErr.URL = (&url.URL{Scheme: req.URL.Scheme, Host: req.URL.Host}).String()
+		urlErr.Err = locationCut(urlErr.Err)
 	}
 	return resp, err
+}
+
+// locationUnparsed is how net/http's client begins the cause of the
+// *url.Error it returns for a redirect whose Location does not parse
+// ("failed to parse Location header %q: %v", the Location quoted: its
+// client.go), so that locationCut can tell it. A Go whose text differs
+// fails TestDelivery_NetHTTPsTextForALocationThatDoesNotParse.
+const locationUnparsed = "failed to parse Location header"
+
+// errLocationUnparsed is the cause of the *url.Error of a redirect whose
+// Location does not parse, in place of net/http's (locationCut): refused,
+// as refuseRedirect refuses one that parses, and naming no part of it.
+var errLocationUnparsed = fmt.Errorf("%w: to a Location that does not parse", errRedirectRefused)
+
+// locationCut is cause, the cause of a request's *url.Error, or
+// errLocationUnparsed in its place when it is net/http's for a redirect
+// whose Location does not parse (locationUnparsed), which quotes the
+// Location: a captive portal's may hold the request's URL, the token in
+// it, in a form no mask knows (base64). A Location that parses is refused
+// by refuseRedirect, which names its host alone; with none, a 3xx answer
+// is no redirect to net/http, which returns it as the request's answer.
+func locationCut(cause error) error {
+	if cause != nil && strings.HasPrefix(cause.Error(), locationUnparsed) {
+		return errLocationUnparsed
+	}
+	return cause
 }
 
 // mayHaveReached reports whether a send that failed with err, its request's
@@ -242,7 +277,8 @@ func (c telegramHTTP) Do(req *http.Request) (*http.Response, error) {
 //     telegram" with any other 4xx code;
 //   - an answer not in Telegram's JSON, or in JSON with no error code (a
 //     gateway's own), with a 4xx status: a proxy or a gateway refused it;
-//   - an answer that redirects it (refuseRedirect);
+//   - an answer that redirects it, its Location parsing or not
+//     (refuseRedirect, locationCut: errRedirectRefused);
 //   - a failure on the write side of the socket (a write-side *net.OpError
 //     in its chain, as a socket's failed write and TLS keep it): the
 //     request's bytes did not all leave the bot, also on a fresh connection,
@@ -254,9 +290,10 @@ func (c telegramHTTP) Do(req *http.Request) (*http.Response, error) {
 //     followed.
 //
 // Possibly delivered: Telegram's ok=false with a 5xx code, an answer not in
-// its JSON, or with no error code, with a 5xx (or a 2xx) status, and any
-// other failure once the request was out: a timeout, or a connection
-// dropped while waiting for the answer.
+// its JSON, or with no error code, with a 5xx (or a 2xx, or a 3xx with no
+// Location, which redirects nowhere) status, and any other failure once the
+// request was out: a timeout, or a connection dropped while waiting for the
+// answer.
 func mayHaveReached(err error, seen sendTrace) bool {
 	if telegramRefused(err) || errors.Is(err, errRedirectRefused) {
 		return false

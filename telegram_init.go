@@ -171,10 +171,16 @@ func waitUnlessStopped(ctx context.Context, d time.Duration) bool {
 // a failed request's URL, and there only the token as written: its
 // rawRequest): one that quotes an answer's body (a proxy's page may echo
 // the request's URL, percent-encoded or not), or a request that could not
-// be made, whose URL net/url quotes. A request sent that failed holds no
-// path in its *url.Error (telegramHTTP.Do). errors.Is and errors.As see
-// err. token is never blank: go-telegram makes no client for a blank one
-// (its New).
+// be made, whose URL net/url quotes. The bot's Telegram client wraps each
+// of its calls' errors in one (maskedTelegram), as the init wraps each of
+// its own (telegramInitCall). A request sent that failed holds no path in
+// the URL field of its *url.Error, and no part of a redirect's Location
+// but its host, there or in the cause (telegramHTTP.Do); the cause may
+// still quote what the answer held: net/http's "malformed HTTP status code
+// %q" quotes the answer's status line, which a peer that echoes the
+// request line fills with the request's path, the token in it, which this
+// mask masks. errors.Is and errors.As see err. token is never blank:
+// go-telegram makes no client for a blank one (its New).
 type tokenMasked struct {
 	err   error
 	token string
