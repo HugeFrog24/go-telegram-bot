@@ -61,6 +61,29 @@ func TestOwnMessages_AStatusLineIsTheBotsOwnShownOrDeleted(t *testing.T) { //NOS
 	})
 }
 
+// F-C3 (G2 round 3, I-13.1): noteOwnTaken notes what the bot's own rows went
+// out as, and never a customer's row's messages or the owner's: a
+// customer's row and an owner's row, each standing for two messages, passed
+// with a nil gone, leave notOwn as it was; a reply of the bot's passed so
+// after them is noted.
+func TestOwnMessages_TheCustomersAndTheOwnersRowsTakenAreNotNoted(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := setupBotForTest(t, 123)
+	row := func(id uint, isUser bool, role string, tg ...int) Message {
+		m := Message{ID: id, IsUser: isUser, UserRole: role, TelegramMessageID: tg[0], TelegramMessageIDs: tg}
+		m.inConv(shopChat)
+		return m
+	}
+	ids := []int{4100, 4101, 4200, 4201}
+	require.Equal(t, ids, b.notOwn(shopChat, ids), "none is the bot's own yet")
+
+	b.noteOwnTaken([]Message{row(1, true, "user", 4100, 4101), row(2, false, roleBusinessOwner, 4200, 4201)}, nil)
+	assert.Equal(t, ids, b.notOwn(shopChat, ids), "the customer's messages and the owner's are not the bot's own")
+
+	b.noteOwnTaken([]Message{row(3, false, "assistant", 4300, 4301)}, nil)
+	assert.Empty(t, b.notOwn(shopChat, []int{4300, 4301}), "the bot's reply is noted")
+	assert.Equal(t, ids, b.notOwn(shopChat, ids), "and the others still are not")
+}
+
 // Blind H-B1 r2 #5 inverted: the ids of the messages the bot refused are
 // kept in a table of their own, bounded alike (ownMessagesPerChat a chat,
 // ownMessageChats chats, tombstoneTTL): refusals in more chats than that
