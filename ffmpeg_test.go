@@ -2084,9 +2084,15 @@ func manyVideoStreams(n int) []string {
 
 // The task cap is a pool shared by the user's tasks (Ruling 19 item 2):
 // toolThreadHeadroom leaves room for toolConcurrency legitimate runs at
-// once, each at its worst. Four goroutines at a time probe and render the
-// heaviest files, twice over, on the production arguments; every run gets
-// through.
+// once, each at its worst. The heaviest files are probed and rendered, each
+// by four goroutines, twice over, on the production arguments,
+// cap(toolSlots) goroutines at a time (toolConcurrency's runs at once);
+// every run gets through. Each run's deadline is its own (I-12): a
+// goroutine probes only once fewer than cap(toolSlots) others are running,
+// so no probe spends its timeout (probeTimeout, which counts the wait for a
+// slot) queued behind the other goroutines' renders. The cap itself is
+// Linux's alone (RLIMIT_NPROC, sandbox_linux.go); on another host the runs
+// get through toolSlots all the same.
 func TestRenderSheet_ConcurrentRunsFitTheTaskCap(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	requireFFmpeg(t)
 	in := func(size string) []string {
@@ -2105,12 +2111,15 @@ func TestRenderSheet_ConcurrentRunsFitTheTaskCap(t *testing.T) { //NOSONAR go:S1
 	t.Logf("%d runs at once", cap(toolSlots))
 	var wg sync.WaitGroup
 	errs := make(chan error, 2*4*len(paths))
+	running := make(chan struct{}, cap(toolSlots)) // a goroutine's turn: one slot's worth of runs, one at a time
 	for range 2 {
 		for _, path := range paths {
 			for range 4 {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
+					running <- struct{}{}
+					defer func() { <-running }()
 					probe, err := probeMedia(context.Background(), path, "video")
 					if err == nil {
 						_, _, err = renderSheet(context.Background(), path, probe,

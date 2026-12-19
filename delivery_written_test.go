@@ -125,7 +125,7 @@ func TestDelivery_ARetryThatFailsToDialIsNotDelivered(t *testing.T) { //NOSONAR 
 			b, _ := setupBotForTest(t, 123)
 			b.tgBot = realTelegram(t, srv.URL, 2*time.Second, d.dial)
 			if !counted {
-				b.tgBot = uncountedTelegram(t, srv.URL, d.dial)
+				b.tgBot = uncountedTelegram(t, srv.URL, 2*time.Second, d.dial)
 			}
 			_, err := b.deliverText(context.Background(), replyTarget{chatID: customer.ID}, "First.", newFloodBudget())
 			require.NoError(t, err)
@@ -145,9 +145,9 @@ func TestDelivery_ARetryThatFailsToDialIsNotDelivered(t *testing.T) { //NOSONAR 
 
 // uncountedTelegram is realTelegram on a transport whose connections count
 // nothing written to them: only the trace and the error tell what left.
-func uncountedTelegram(t *testing.T, url string, dial func(ctx context.Context, network, addr string) (net.Conn, error)) TelegramClient {
+func uncountedTelegram(t *testing.T, url string, timeout time.Duration, dial func(ctx context.Context, network, addr string) (net.Conn, error)) TelegramClient {
 	t.Helper()
-	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{DialContext: dial}}
+	client := &http.Client{Timeout: timeout, Transport: &http.Transport{DialContext: dial}}
 	tg, err := bot.New("123:test", bot.WithServerURL(url), bot.WithSkipGetMe(), bot.WithHTTPClient(time.Minute, telegramHTTP{client: client}))
 	require.NoError(t, err)
 	return tg
@@ -159,8 +159,12 @@ func uncountedTelegram(t *testing.T, url string, dial func(ctx context.Context, 
 // connection is never retried), and whether the write's error is the
 // socket's or one that does not tell (bare, as the probe's is): nothing left
 // the connection. On a transport that counts nothing, the socket's error
-// tells it.
+// tells it. Every failure here is the dialer's, by script, at once: the
+// client's timeout is one no load reaches (I-12), as no send of it waits
+// for an answer that does not come; under load, a 2 s one could cut the
+// warm-up's send short.
 func TestDelivery_NothingWrittenIsNotPossiblyDelivered(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const timeout = 30 * time.Second
 	cases := []struct{ reused, bare, uncounted bool }{
 		{true, false, false}, {false, false, false}, {true, true, false}, {false, true, false},
 		{true, false, true}, {false, false, true}, // the socket's error alone tells it
@@ -172,9 +176,9 @@ func TestDelivery_NothingWrittenIsNotPossiblyDelivered(t *testing.T) { //NOSONAR
 			d := &resettingDialer{}
 			d.bare.Store(c.bare)
 			b, _ := setupBotForTest(t, 123)
-			b.tgBot = realTelegram(t, srv.URL, 2*time.Second, d.dial)
+			b.tgBot = realTelegram(t, srv.URL, timeout, d.dial)
 			if c.uncounted {
-				b.tgBot = uncountedTelegram(t, srv.URL, d.dial)
+				b.tgBot = uncountedTelegram(t, srv.URL, timeout, d.dial)
 			}
 			to := replyTarget{chatID: customer.ID}
 			want := int64(0)

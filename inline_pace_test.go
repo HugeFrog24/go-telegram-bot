@@ -52,9 +52,19 @@ func TestInlinePace_ABurstOfDeletesKeepsThePaceAndQueuesTheRest(t *testing.T) { 
 	assert.Less(t, took, wait+time.Second, "the batch waited its bound, not the pace of 200")
 	assert.LessOrEqual(t, inline, burst+int(wait/every)+1, "no more inline than the pace allows in the wait")
 	assert.GreaterOrEqual(t, inline, burst, "the burst went at once")
-	for i := range at { // in any span, at most the burst and one more for every 20 ms of it
+	// The pace holds at the pacer, whose turns the stub's times bound (I-12):
+	// the batch's deletes go one after another, so delete j's turn came no
+	// earlier than delete j-1 reached the stub (the batch's start, for the
+	// first) and no later than delete j itself did. From delete j to delete
+	// i, at most the burst and one more for every 20 ms from that earliest
+	// turn of j to i's arrival (1 ms for the pacer's rounding).
+	for i := range at {
 		for j := 0; j < i; j++ {
-			allowed := burst + int((at[i].Sub(at[j])+5*time.Millisecond)/every)
+			from := start
+			if j > 0 {
+				from = at[j-1]
+			}
+			allowed := burst + int((at[i].Sub(from)+time.Millisecond)/every)
 			assert.LessOrEqual(t, i-j+1, allowed, "deletes %d to %d keep the pace", j, i)
 		}
 	}

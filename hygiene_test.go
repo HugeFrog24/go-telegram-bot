@@ -50,11 +50,13 @@ func TestAlbum_AFirstRowStoreThatPanicsBlocksNoFlush(t *testing.T) { //NOSONAR g
 }
 
 // A stop whose wait for a running deferred rerun gives up leaves no
-// goroutine waiting behind it, however many times it gives up.
+// goroutine waiting behind it, however many times it gives up: no stack of
+// the process's goroutines holds waitWithin once twenty waits gave up (I-12:
+// the process's whole goroutine count, which other tests' goroutines move,
+// is not counted).
 func TestRestart_AWaitThatGivesUpLeavesNoGoroutine(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _ := historyTestBot(t, nil)
 	b.deferredRuns.Add(1) // a rerun running, past the stop's deadline
-	before := runtime.NumGoroutine()
 	for range 20 {
 		assert.False(t, waitWithin(&b.deferredRuns, time.Millisecond))
 	}
@@ -62,7 +64,6 @@ func TestRestart_AWaitThatGivesUpLeavesNoGoroutine(t *testing.T) { //NOSONAR go:
 	buf := make([]byte, 1<<20)
 	buf = buf[:runtime.Stack(buf, true)]
 	assert.Equal(t, 0, strings.Count(string(buf), "waitWithin"), "no goroutine of a wait is left")
-	assert.Less(t, runtime.NumGoroutine()-before, 10, "twenty waits that gave up left none")
 	b.deferredRuns.Done()
 	assert.True(t, waitWithin(&b.deferredRuns, time.Second), "done: the wait returns at once")
 }
