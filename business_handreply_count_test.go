@@ -51,3 +51,26 @@ func TestHandReply_ItsDeletionsLineCountsOnlyWhatComesBack(t *testing.T) { //NOS
 	assert.NotContains(t, memoryIn(b, shopChat), "CUSTOMER Q1: price?", "outside the window")
 	assert.Zero(t, storedRow(t, b, customer.ID, "CUSTOMER Q2: delivery?").StoodDownBy)
 }
+
+// The scoped I2 review's Q8 (R2-3): the owner's hand reply (81) to Q1 is
+// deleted after the bot answered Q2 (82). Q1 comes back by joining again,
+// after the bot's reply (rejoin), restored to no memory: the line counts it
+// all the same, 1 message, not none.
+func TestHandReply_ItsDeletionsLineCountsAQuestionThatJoinsAgain(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	stub := newAnthropicStub(t, candleFarmStream())
+	b, _ := historyTestBot(t, stub)
+	b.config.DebounceMs = int(bufferOnly / time.Millisecond)
+	logged := captureInfoLocked(t)
+	b.handleUpdate(context.Background(), nil, businessText("bc1", 80, customer, "CUSTOMER Q1: price?"))
+	b.handleUpdate(context.Background(), nil, ownerText(81, "OWNER: it's $5"))
+	b.handleUpdate(context.Background(), nil, businessText("bc1", 82, customer, "CUSTOMER Q2: and delivery?"))
+	settle(t, b)
+	require.Len(t, stub.requestBetas(), 1, "the bot answers Q2")
+	require.Equal(t, 81, storedRow(t, b, customer.ID, "CUSTOMER Q1: price?").StoodDownBy, "Q1 answered by hand")
+
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 81))
+	settle(t, b)
+	require.Len(t, stub.requestBetas(), 2, "Q1 is answered")
+	line := func(n int) string { return fmt.Sprintf("] %d message(s) in chat %v are unanswered again", n, shopChat) }
+	assert.Contains(t, logged.String(), line(1), "Q1, which joins again, is counted")
+}

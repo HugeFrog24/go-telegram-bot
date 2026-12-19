@@ -251,3 +251,109 @@ func TestBusiness_ANoticeCutShortWithoutAPanicLeavesWhatItWentOutAsToItsRow(t *t
 	assert.True(t, storedAnywhere(t, b, uncertainReply), "the deletion is of the notice's 4400: the uncertain reply stays")
 	assert.Zero(t, noticeRowsLeft(t, b), "the notice goes by its recorded 4400")
 }
+
+// The scoped I2 review's Q4 (R2-3): a Business notice that goes out in two
+// parts, as 4600 and 4601, whose row cannot record them (its write fails).
+// Both stay the bot's own, every message it went out as, not its first
+// alone: a later deletion of 4601 takes no uncertain reply.
+func TestBusiness_ATwoPartNoticeWhoseIDsCannotBeRecordedLeavesBothTheBotsOwn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := setupBotForTest(t, 123)
+	_ = captureInfo(t)
+	errs := captureErrorsLocked(t)
+	name := "test:two_part_recordSentIDs_fails"
+	require.NoError(t, b.db.Callback().Update().Before("gorm:update").Register(name, func(tx *gorm.DB) {
+		if tx.Statement.Table == "messages" && slices.Contains(tx.Statement.Selects, "TelegramMessageIDs") {
+			_ = tx.AddError(errors.New("disk I/O error"))
+		}
+	}))
+	t.Cleanup(func() { _ = b.db.Callback().Update().Remove(name) })
+	mock := b.tgBot.(*MockTelegramClient)
+	installSends(mock, nil)
+	var calls atomic.Int32
+	mock.SendMessageFunc = func(context.Context, *bot.SendMessageParams) (*models.Message, error) {
+		return &models.Message{ID: 4599 + int(calls.Add(1))}, nil
+	}
+	require.NoError(t, sendLongNotice(b))
+	require.Equal(t, int32(2), calls.Load(), "it went out in two parts")
+	require.Contains(t, errs.String(), "recording the messages row", "its row's write failed")
+	waitAllIdle(t, b)
+	assert.Empty(t, b.notOwn(shopChat, []int{4600, 4601}), "both are noted as the bot's own")
+
+	maybeRow(t, b, shopChat, uncertainReply, 1)
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 4601))
+	waitAllIdle(t, b)
+	assert.True(t, storedAnywhere(t, b, uncertainReply), "the deletion of the notice's 4601 takes no uncertain reply")
+}
+
+// The scoped I2 review's Q5 (R2-3): a Business notice that goes out in
+// three parts, the first two as 4400 and 4401, the third timing out once
+// its request is out. A deletion of 4402 handled just before recordSentIDs
+// takes its row on a guess: each message its registration holds, 4400 and
+// 4401, not its first alone, is noted as the bot's own then, and a later
+// deletion of 4401 takes no uncertain reply.
+func TestBusiness_ANoticeTakenOnAGuessLeavesEachMessageItsRegistrationHoldsTheBotsOwn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := setupBotForTest(t, 123)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	var fired atomic.Bool
+	name := "test:three_part_deletion_before_recordSentIDs"
+	require.NoError(t, b.db.Callback().Update().Before("gorm:begin_transaction").Register(name, func(tx *gorm.DB) {
+		if tx.Statement.Table == "messages" && slices.Contains(tx.Statement.Selects, "TelegramMessageIDs") &&
+			slices.Contains(tx.Statement.Selects, "TelegramMessageID") && fired.CompareAndSwap(false, true) {
+			b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 4402))
+		}
+	}))
+	t.Cleanup(func() { _ = b.db.Callback().Update().Remove(name) })
+	mock := b.tgBot.(*MockTelegramClient)
+	installSends(mock, nil)
+	var calls atomic.Int32
+	mock.SendMessageFunc = func(ctx context.Context, _ *bot.SendMessageParams) (*models.Message, error) {
+		if n := calls.Add(1); n <= 2 {
+			return &models.Message{ID: 4399 + int(n)}, nil
+		}
+		return nil, wroteThenFailed(ctx, context.DeadlineExceeded)
+	}
+	require.Error(t, b.sendResponse(context.Background(), replyTarget{chatID: customer.ID, businessConnectionID: "bc1", shared: true}, threePartNotice))
+	require.Equal(t, int32(3), calls.Load(), "it went out in three parts")
+	waitAllIdle(t, b)
+	require.True(t, fired.Load(), "the deletion was handled just before recordSentIDs")
+	require.Zero(t, noticeRowsLeft(t, b), "the guess took the notice")
+	assert.Empty(t, b.notOwn(shopChat, []int{4400, 4401}), "both are noted as the bot's own")
+
+	maybeRow(t, b, shopChat, uncertainReply, 1)
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 4401))
+	waitAllIdle(t, b)
+	assert.True(t, storedAnywhere(t, b, uncertainReply), "the deletion of the notice's 4401 takes no uncertain reply")
+}
+
+// The scoped I2 review's Q6 (R2-3): a notice whose row is soft-deleted
+// while its send is out (as a /clear's delete would), and whose send then
+// panics. Its mark is written Unscoped (markPossiblyDelivered), so it
+// reaches the soft-deleted row too, and a later deletion of a message no
+// row stands for finds it (possiblyDeliveredRows reads Unscoped): it goes.
+func TestBusiness_APanickedSendsMarkReachesANoticeRowSoftDeletedMeanwhile(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _ := setupBotForTest(t, 123)
+	_ = captureInfo(t)
+	_ = captureErrors(t)
+	var softErr error
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_ = sendShopNotice(b, func(context.Context) (*models.Message, error) {
+			softErr = b.db.Where("text = ?", shopNotice).Delete(&Message{}).Error
+			panic("send panicked")
+		})
+	}()
+	require.Equal(t, "send panicked", recovered, "the panic goes on")
+	require.NoError(t, softErr, "the row was soft-deleted during the send")
+	var row Message
+	require.NoError(t, b.db.Unscoped().Where("text = ?", shopNotice).First(&row).Error)
+	require.True(t, row.DeletedAt.Valid, "soft-deleted")
+	assert.True(t, row.PossiblyDelivered, "the mark reaches the soft-deleted row")
+
+	b.handleUpdate(context.Background(), nil, deletion("bc1", customer.ID, 4700))
+	waitAllIdle(t, b)
+	var left int64
+	require.NoError(t, b.db.Unscoped().Model(&Message{}).Where("text = ?", shopNotice).Count(&left).Error)
+	assert.Zero(t, left, "the deletion may be of it: it goes")
+}
