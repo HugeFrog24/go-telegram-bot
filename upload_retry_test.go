@@ -451,9 +451,12 @@ func TestUploadRetry_TheAnswersXShouldRetryDecides(t *testing.T) { //NOSONAR go:
 }
 
 // An upload the SDK fails before sending it (here, a base URL it cannot
-// parse) got no answer, as a dropped connection gets none, but is not sent
-// again: the SDK never resent a request it never sent. Its one entry stays,
-// as every failed attempt's but a refused one's does.
+// parse, which fails before the SDK's send loop) got no answer, as a
+// dropped connection gets none, but is not sent again: the SDK never resent
+// a request it failed before that loop. One it fails inside the loop before
+// sending it, as one whose bearer credentials cannot be fetched, the SDK
+// would resend, and the bot does not (upload_retry.go's header). Its one
+// entry stays, as every failed attempt's but a refused one's does.
 func TestUploadRetry_AnUploadNeverSentIsNotSentAgain(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	files := &filesListing{}
 	b, posts := frontedUploadBot(t, files)

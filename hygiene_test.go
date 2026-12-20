@@ -52,18 +52,28 @@ func TestAlbum_AFirstRowStoreThatPanicsBlocksNoFlush(t *testing.T) { //NOSONAR g
 
 // A stop whose wait for a running deferred rerun gives up leaves no
 // goroutine waiting behind it, however many times it gives up. Every
-// goroutine's stack is dumped before twenty waits give up and again after:
-// no goroutine is new in the second (by its id) that either the test's own
-// goroutine started (a wait's go statement, waitWithin's own or a helper's
-// in any file) or that has a frame in restarts.go (a timer's func a wait
-// armed: time.AfterFunc starts its goroutine, not the test). Other tests'
-// goroutines do not count. None of them was started by this test's
-// goroutine, and the only goroutine of restarts.go that may start meanwhile
-// is a deferred rerun's (deferRestart's func), which this test's bot never
-// arms. So, unlike the process's whole goroutine count, which other tests'
-// goroutines move (I-12), only a wait's leak trips the check, and a leak
-// through a helper or a timer's func, whose stack names no waitWithin,
-// still does (R2-2: the scoped I3 review's F-1, the blind review's #2).
+// goroutine's stack is dumped before twenty waits give up and again after,
+// 50 ms on: no goroutine is new in the second (by its id) that either the
+// test's own goroutine started (a wait's go statement, waitWithin's own or
+// a helper's in any file) or that has a frame in restarts.go. A timer's
+// func a wait armed is started by time.AfterFunc, not by the test, so the
+// check sees it only when the func is written in restarts.go and has
+// started by the second dump: one written in another file (its goroutine
+// created by time.goFunc, with no frame in restarts.go) escapes it, and so
+// does one whose timer fires after the 50 ms. The rule stays as it is:
+// counting every new goroutine of time.goFunc would trip on the bot's own
+// timers. Other tests' goroutines do not count: none of them was started by
+// this test's goroutine, and none new in the window has a frame in
+// restarts.go. The only goroutine restarts.go starts is a deferred rerun's
+// (deferRestart's func), which this test's bot never arms; and a goroutine
+// new in the window that is in takeRestart, sweepRestartBudgets or
+// stopDeferredRestarts at the dump would be another bot's turn, tidy loop
+// or stop, while no test runs in parallel with this one, and this test's
+// bot runs no turn. So, unlike the process's whole goroutine count, which
+// other tests' goroutines move (I-12), only a wait's leak trips the check,
+// and a leak through a helper, whose stack names no waitWithin, still does,
+// as does one through a timer's func of restarts.go's that has started
+// (R2-2: the scoped I3 review's F-1, the blind review's #2).
 func TestRestart_AWaitThatGivesUpLeavesNoGoroutine(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _ := historyTestBot(t, nil)
 	b.deferredRuns.Add(1) // a rerun running, past the stop's deadline

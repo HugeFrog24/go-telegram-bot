@@ -666,8 +666,9 @@ func TestProbeMedia_Caps(t *testing.T) { //NOSONAR go:S100 -- underscore separat
 	// The flags themselves: the same file through probeMedia's own arguments,
 	// with and without the flag, must come out differently. How each cap
 	// shows depends on the version (a failed run, a 0×0 stream, a shorter
-	// stream list), so the test skips only when this ffprobe shows the file
-	// the same way with and without the flag.
+	// stream list), so each subtest skips when this ffprobe, run without the
+	// flag, does not show the file whole (a 4100x4100 frame, 33 streams), and
+	// fails when the run with the flag shows it the same way.
 	t.Run("-max_pixels", func(t *testing.T) {
 		without, err := ffprobeRun(t, big, "-max_pixels")
 		require.NoError(t, err)

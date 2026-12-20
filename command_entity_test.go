@@ -19,8 +19,9 @@ func commandMessage(text string, entities ...models.MessageEntity) *models.Messa
 }
 
 // Telegram counts entity offsets in UTF-16 code units. Out-of-range values,
-// however large, never panic (a panic in a handler would take down every bot
-// in the process) and never match.
+// however large, never panic (a handler's panic is recovered, recoverPanic,
+// and the process and its other bots go on, but that update goes unhandled)
+// and never match.
 func TestHandledCommand_OutOfRangeEntities(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	for name, entity := range map[string]models.MessageEntity{
 		"huge offset and length":         {Offset: 1 << 62, Length: 1 << 62},
