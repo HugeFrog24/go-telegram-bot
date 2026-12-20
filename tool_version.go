@@ -86,8 +86,9 @@ var versionTimeout = 5 * time.Second
 // branch that the gate lets video run on. Every release from
 // openBranchMajor.openBranchMinor on passes; a branch this table does not
 // name, and older than that (8.0, 7.x and older), never passes: the gate
-// judges it below. REVIEW THIS TABLE, openBranch and floorText WHENEVER THE
-// FLOOR CHANGES (the controller's ruling for Task 8 round 3).
+// judges it below. REVIEW THIS TABLE AND openBranch WHENEVER THE FLOOR
+// CHANGES (the controller's ruling for Task 8 round 3); floorText, the
+// floor in words, is made from them.
 //
 // The table is about the memory-safety fixes the bot's inputs can reach,
 // and only those. As known on 2026-12-02 (cve-ffmpeg-8.1.3-r0.md, checked
@@ -137,13 +138,24 @@ var branchFloors = []struct{ major, minor, patch int }{
 // which passes (branchFloors).
 const openBranchMajor, openBranchMinor = 9, 1
 
-// floorText is branchFloors in words, and floorFixes what the floor's
-// releases carry that the bot relies on, the reachable memory-safety fixes,
-// for the log.
-const (
-	floorText  = "8.1.3 or later of 8.1, 9.0.2 or later of 9.0, or 9.1 or later"
-	floorFixes = "CVE-2026-40962, CVE-2026-52297, CVE-2026-96611 and others"
-)
+// floorFixes is what the floor's releases carry that the bot relies on, the
+// reachable memory-safety fixes, for the log.
+const floorFixes = "CVE-2026-40962, CVE-2026-52297, CVE-2026-96611 and others"
+
+// floorText is the floor in words, for the log, made from branchFloors and
+// openBranchMajor.openBranchMinor as they stand: "8.1.3 or later of 8.1,
+// 9.0.2 or later of 9.0, or 9.1 or later".
+func floorText() string {
+	var b strings.Builder
+	for _, f := range branchFloors {
+		fmt.Fprintf(&b, "%d.%d.%d or later of %d.%d, ", f.major, f.minor, f.patch, f.major, f.minor)
+	}
+	if b.Len() > 0 {
+		b.WriteString("or ")
+	}
+	fmt.Fprintf(&b, "%d.%d or later", openBranchMajor, openBranchMinor)
+	return b.String()
+}
 
 // lcevcEnable is the configure option that builds the LCEVC decoder in
 // (liblcevc_dec), as a -version configuration line may print it.
@@ -255,16 +267,19 @@ const debianName = "a Debian"
 // matched against what follows the upstream number (its separator
 // included), and the distribution it names in the log, with its article. A
 // package's suffix in another form is judged by its number, as a builder's
-// is.
+// is. Debian's forms count only where Debian puts them: at the suffix's
+// start, and a stable update's "+debNuM" after a revision too
+// ("-0+deb12u1"), so that a suffix holding one after anything else
+// ("8.1.2x+deb12u1", "8.1.2.4+dfsg") is judged by its number.
 var distroSuffixes = []struct {
 	name string
 	re   *regexp.Regexp
 }{
 	{"an Ubuntu", regexp.MustCompile(`^-[0-9]+ubuntu`)},                       // -3ubuntu5, -0ubuntu0.22.04.1, -3ubuntu5+esm10
-	{debianName, regexp.MustCompile(`[-+~]deb[0-9]+u[0-9]+`)},                 // -0+deb12u1, +deb13u1, ~deb12u1
+	{debianName, regexp.MustCompile(`^(-[0-9.]+)?[-+~]deb[0-9]+u[0-9]+`)},     // +deb13u1, ~deb12u1, after a revision -0+deb12u1
 	{debianName, regexp.MustCompile(`^-[0-9]+\+b[0-9]+$`)},                    // -1+b2, a binary rebuild
-	{debianName, regexp.MustCompile(`\+dfsg`)},                                // +dfsg, a repacked source
-	{debianName, regexp.MustCompile(`\+really`)},                              // +really8.0.2-1, a version that is really an older one
+	{debianName, regexp.MustCompile(`^\+dfsg`)},                               // +dfsg, a repacked source
+	{debianName, regexp.MustCompile(`^\+really`)},                             // +really8.0.2-1, a version that is really an older one
 	{debianName, regexp.MustCompile(`^-[0-9]+$`)},                             // -1, a package revision
 	{"a Fedora or RHEL", regexp.MustCompile(`(^|[-.])(el|fc)[0-9]+([._]|$)`)}, // .el9, .fc41, -1.el9_4
 	{"an Alpine", regexp.MustCompile(`^-r[0-9]+$`)},                           // -r0
@@ -482,6 +497,7 @@ func belowFFmpegFloor(r toolRelease) bool {
 // build the gate cannot judge: its whole token, and, when its libraries are
 // not those it was built with, each of them as it runs, after an "@":
 // "8.1.3@libavformat=62.3.100", or "…@libavformat=62.3.100,libavcodec=62.11.100".
+// It is a key only when r is keyable.
 func (r toolRelease) acceptKey() string {
 	if len(r.libs) == 0 {
 		return r.token
@@ -491,6 +507,18 @@ func (r toolRelease) acceptKey() string {
 		parts[i] = l.name + "=" + l.running
 	}
 	return r.token + "@" + strings.Join(parts, ",")
+}
+
+// keyable reports whether r has a key an entry can name (acceptKey): it has
+// a token, and its token holds no "@". The "@" is the key's, before the
+// libraries: a token holding one would share its key with another build's
+// (the token "8.1.3@libavformat=62.3.100" on the libraries it was built
+// with, and 8.1.3 running on libavformat 62.3.100), so no entry accepts
+// such a token, and its off line says why (acceptHint). It is refused, not
+// escaped: a build the gate cannot key stays off, and a key keeps one
+// spelling, the one the log gives.
+func (r toolRelease) keyable() bool {
+	return r.token != "" && !strings.Contains(r.token, "@")
 }
 
 // toolVersion runs `<tool> -hide_banner -version` once through runTool,
@@ -533,7 +561,8 @@ const acceptedVersionsKey = "video.accept_tool_version"
 // and logs nothing for that read, for a tool after it, or for the key.
 func checkToolVersions(ctx context.Context, botID string, accepted []string) (bool, error) {
 	on := true
-	seen := map[string]bool{} // the entries that name a tool's build
+	seen := map[string]bool{}     // the entries that accepted a tool's build, or that name one no key accepts (neverNote)
+	passed := map[string]string{} // the version of each build that passed, and its tool
 	for _, tool := range []string{"ffmpeg", "ffprobe"} {
 		out, err := gateVersion(ctx, tool)
 		if ctx.Err() != nil {
@@ -548,9 +577,10 @@ func checkToolVersions(ctx context.Context, botID string, accepted []string) (bo
 		switch r.verdict {
 		case versionPasses:
 			InfoLogger.Printf("[%s] video: %q", botID, r.line)
+			passed[r.token] = tool
 		case versionBelow:
 			InfoLogger.Printf("[%s] video: %s %s is below the floor (%s), whose releases carry the fixes for %s; video watching is off%s",
-				botID, tool, logToken(r.token), floorText, floorFixes, neverNote(r, accepted, seen, "a release below its branch's floor"))
+				botID, tool, logToken(r.token), floorText(), floorFixes, neverNote(r, accepted, seen, "a release below its branch's floor"))
 			on = false
 		case versionLCEVC:
 			InfoLogger.Printf("[%s] video: %s %s is built with the LCEVC decoder (%s): CVE-2026-125262, a heap overflow in it, is "+
@@ -559,7 +589,7 @@ func checkToolVersions(ctx context.Context, botID string, accepted []string) (bo
 			on = false
 		default:
 			// Matched whole, never as a prefix or a pattern.
-			if key := r.acceptKey(); r.token != "" && slices.Contains(accepted, key) {
+			if key := r.acceptKey(); r.keyable() && slices.Contains(accepted, key) {
 				InfoLogger.Printf("[%s] video: %q", botID, r.line)
 				ErrorLogger.Printf("[%s] Warning: video: %s %s, %s, is accepted by %s: the bot cannot judge it, so you vouch that it carries "+
 					"the fixes the floor's releases carry (%s)", botID, tool, logToken(key), unjudged(r), acceptedVersionsKey, floorFixes)
@@ -567,18 +597,19 @@ func checkToolVersions(ctx context.Context, botID string, accepted []string) (bo
 				continue
 			}
 			InfoLogger.Printf("[%s] video: %s, %s, cannot be judged against the floor (%s); video watching is off%s",
-				botID, named(r), unjudged(r), floorText, acceptHint(r))
+				botID, named(r), unjudged(r), floorText(), acceptHint(r))
 			on = false
 		}
 	}
-	warnUnaccepting(botID, accepted, seen, on)
+	warnUnaccepting(botID, accepted, seen, passed, on)
 	return on, nil
 }
 
 // neverNote is what the off line of r, a build no key accepts (a release
 // below its branch's floor, or one with the LCEVC decoder: what), adds when
-// accepted names it (its version, alone or with libraries): that the key
-// never vouches for such a build. It marks those entries seen.
+// accepted names it (its version, alone or with libraries after an "@", as
+// acceptKey names them: no key is a token holding one, keyable): that the
+// key never vouches for such a build. It marks those entries seen.
 func neverNote(r toolRelease, accepted []string, seen map[string]bool, what string) string {
 	note := ""
 	for _, entry := range accepted {
@@ -591,11 +622,14 @@ func neverNote(r toolRelease, accepted []string, seen map[string]bool, what stri
 }
 
 // warnUnaccepting warns of what in accepted accepts nothing, given the
-// entries that named a tool's build (accepted it, or named a release below
-// its floor, which its off line explains) and whether video came on: the
-// whole key, when both tools pass without it; else each entry that named
-// neither tool's build, beside one that did.
-func warnUnaccepting(botID string, accepted []string, seen map[string]bool, on bool) {
+// entries seen (each named a tool's build and accepted it, or named a
+// build no key accepts, which that tool's off line explains: neverNote),
+// the versions of the builds that passed the floor (passed, each with its
+// tool) and whether video came on: the whole key, when both tools pass
+// without it; else, beside an entry seen, each entry not seen: as naming a
+// build that passes without it when it is the version of one that passed,
+// else as naming neither tool's build.
+func warnUnaccepting(botID string, accepted []string, seen map[string]bool, passed map[string]string, on bool) {
 	if len(seen) == 0 {
 		if on && len(accepted) > 0 {
 			ErrorLogger.Printf("[%s] Warning: video: %s is set, but ffmpeg and ffprobe pass the floor without it; it accepts nothing", botID, acceptedVersionsKey)
@@ -603,10 +637,16 @@ func warnUnaccepting(botID string, accepted []string, seen map[string]bool, on b
 		return
 	}
 	for _, entry := range accepted {
-		if !seen[entry] {
-			ErrorLogger.Printf("[%s] Warning: video: %s's entry %q is neither ffmpeg's nor ffprobe's build as the log names it: it accepts nothing",
-				botID, acceptedVersionsKey, logToken(entry))
+		if seen[entry] {
+			continue
 		}
+		if tool, ok := passed[entry]; ok {
+			ErrorLogger.Printf("[%s] Warning: video: %s's entry %q is %s's build, which passes the floor without it: it accepts nothing",
+				botID, acceptedVersionsKey, logToken(entry), tool)
+			continue
+		}
+		ErrorLogger.Printf("[%s] Warning: video: %s's entry %q is neither ffmpeg's nor ffprobe's build as the log names it: it accepts nothing",
+			botID, acceptedVersionsKey, logToken(entry))
 	}
 }
 
@@ -642,7 +682,7 @@ func unjudged(r toolRelease) string {
 // acceptHint is what the off line of r, a tool the gate cannot judge, adds:
 // what vouching for it means, and the key that would accept it, when it has
 // one an entry of the key can be (validate's rule: its length, and
-// keyCharsOK), else why it has none.
+// keyCharsOK; and a token without an "@", keyable), else why it has none.
 func acceptHint(r toolRelease) string {
 	key := r.acceptKey()
 	switch {
@@ -657,6 +697,8 @@ func acceptHint(r toolRelease) string {
 			what, len(key), maxAcceptedVersionLen, acceptedVersionsKey)
 	case !keyCharsOK(key):
 		return fmt.Sprintf(" (its version holds characters other than the printable ASCII %s takes, so it cannot be vouched for)", acceptedVersionsKey)
+	case !r.keyable():
+		return fmt.Sprintf(" (its version holds an \"@\", which %s's keys keep for the libraries, so it cannot be vouched for)", acceptedVersionsKey)
 	}
 	return fmt.Sprintf(" (only if this exact build carries the fixes the floor's releases carry, %s, may you vouch for it: set %s to %q)",
 		floorFixes, acceptedVersionsKey, key)

@@ -58,8 +58,8 @@ func noLandlock() (int, error) { return 0, errors.New("simulated: no Landlock") 
 // (the stand-in run is under way), and checks that the creation ends
 // within two seconds of the stop, with errStartStopped, the bot not made
 // nor marked as one whose start failed, the gate's grant given back, and
-// no line that says failure: neither "video watching on" nor a failure the
-// stop caused.
+// no line of a verdict: no "video watching" line, on or off, nor the
+// failure line (failure) the stop would have caused.
 func assertAStopEndsTheGate(t *testing.T, logged *lockedBuffer, started <-chan struct{}, failure string) {
 	t.Helper()
 	if videoTempRoot == "" {

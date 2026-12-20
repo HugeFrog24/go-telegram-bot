@@ -181,9 +181,11 @@ func TestJudgeToolVersion(t *testing.T) {
 		{"5.1.9-0+deb12u1", distro, debianName},
 		{"7.1.2-0+deb13u1", distro, debianName},
 		{"7.1.2+deb13u1", distro, debianName},
+		{"5.1.6-0.1+deb12u1", distro, debianName},
 		{"5.1.6~deb12u1", distro, debianName},
 		{"7.1.1-1+b2", distro, debianName},
 		{"7.1.1+dfsg", distro, debianName},
+		{"7.1.1+dfsg-1+deb13u1", distro, debianName},
 		{"8.1.3+really8.0.2-1", distro, debianName},
 		{"8.1.3-1", distro, debianName},
 		{"7.1.1.el9", distro, "a Fedora or RHEL"},
@@ -237,6 +239,11 @@ func TestJudgeToolVersion(t *testing.T) {
 		{"8.1.02", below, ""}, // read as 8.1.0, then "2"
 		{"8.1.2.4", below, ""},
 		{"8.1.2x", below, ""},
+		// Debian's forms after anything but the number or a revision: a
+		// suffix the gate cannot read, judged by the number.
+		{"8.1.2x+deb12u1", below, ""},
+		{"8.1.2.4+dfsg", below, ""},
+		{"8.1.2x+really8.0.2-1", below, ""},
 		{"7.0.2a", below, ""},
 		{"9.0.1.1", below, ""},
 		{"6.1.1.1", below, ""},
@@ -304,6 +311,8 @@ func TestJudgeToolVersion(t *testing.T) {
 		{"8.1.3.4", unread, "an unreadable version"},
 		{"8.1.3.0", unread, "an unreadable version"},
 		{"8.1.3x", unread, "an unreadable version"},
+		{"8.1.3x+deb12u1", unread, "an unreadable version"},
+		{"8.1.3.4+dfsg", unread, "an unreadable version"},
 		{"9.1a", unread, "an unreadable version"},
 	} {
 		r := judgeToolVersion("ffmpeg", versionOutput("ffmpeg", tc.token))
@@ -535,7 +544,7 @@ func TestVideoConfig_AcceptToolVersion(t *testing.T) { //NOSONAR go:S100 -- unde
 	assert.ErrorContains(t, err, "must be a string or a list of strings")
 	_, err = parse(t, `{"accept_tool_version": ["a", "b", "c"]}`)
 	assert.ErrorContains(t, err, "names 3 versions: at most 2")
-	for _, bad := range []string{``, `6.1.1 3ubuntu5`, strings.Repeat("x", maxAcceptedVersionLen+1), "6.1.1é", "6.1.1\t", "6.1.1\x00"} {
+	for _, bad := range []string{``, `6.1.1 3ubuntu5`, strings.Repeat("x", maxAcceptedVersionLen+1), "6.1.1é", "6.1.1\t", "6.1.1\x00", "6.1.1\x7f"} {
 		raw, _ := json.Marshal(map[string]string{"accept_tool_version": bad})
 		_, err := parse(t, string(raw))
 		assert.ErrorContains(t, err, "is not a version as -version prints it", "%q", bad)
@@ -587,6 +596,13 @@ func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- unders
 		return func(tool string) (string, error) { return versionOutput(tool, token, lines...), nil }
 	}
 	const otherLib = "libavformat    62.  3.100 / 61.  7.100"
+	atLine := func(tool, token string) string {
+		return "[video_gate_bot] video: " + tool + " \"" + token + "\", an unreadable version, cannot be judged against the floor (" + floor + "); " +
+			"video watching is off (its version holds an \"@\", which video.accept_tool_version's keys keep for the libraries, so it cannot be vouched for)"
+	}
+	passing := func(entry, tool string) string {
+		return "[video_gate_bot] Warning: video: video.accept_tool_version's entry \"" + entry + "\" is " + tool + "'s build, which passes the floor without it: it accepts nothing"
+	}
 	long := "6.1.1-3ubuntu5+custom-" + strings.Repeat("x", 60) // 82 bytes: within the key's 256
 	tooLong := "N-119000-g" + strings.Repeat("a", 250)         // 260 bytes: over them
 	atLimit := "N-" + strings.Repeat("a", 254)                 // 256 bytes: the longest key
@@ -729,6 +745,20 @@ func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- unders
 		{"a version holding a control character: off, no key to set", tokens("8.1.3", "N-1-g0\x01x"), nil, false, []string{
 			"[video_gate_bot] video: ffprobe \"N-1-g0\\x01x\", no upstream version number, cannot be judged against the floor (" + floor + "); " +
 				"video watching is off (its version holds characters other than the printable ASCII video.accept_tool_version takes, so it cannot be vouched for)"}, nil},
+		{"a version holding DEL: off, no key to set", tokens("8.1.3", "N-1-g0\x7fx"), nil, false, []string{
+			"[video_gate_bot] video: ffprobe \"N-1-g0\\x7fx\", no upstream version number, cannot be judged against the floor (" + floor + "); " +
+				"video watching is off (its version holds characters other than the printable ASCII video.accept_tool_version takes, so it cannot be vouched for)"}, nil},
+		// A token holding "@" has no key: its key would be another build's.
+		{"a version holding an @, the key of a build on other libraries: off, that build accepted", func(tool string) (string, error) {
+			if tool == "ffmpeg" {
+				return versionOutput(tool, "8.1.3", otherLib), nil
+			}
+			return versionOutput(tool, "8.1.3@libavformat=61.7.100"), nil
+		}, acceptedVersions{"8.1.3@libavformat=61.7.100"}, false, []string{atLine("ffprobe", "8.1.3@libavformat=61.7.100")},
+			[]string{vouched("ffmpeg", "8.1.3@libavformat=61.7.100", mismatch)}},
+		{"a version holding an @: off, no key to set", tokens("N-1-g0@x", "8.1.3"), nil, false, []string{
+			"[video_gate_bot] video: ffmpeg \"N-1-g0@x\", no upstream version number, cannot be judged against the floor (" + floor + "); " +
+				"video watching is off (its version holds an \"@\", which video.accept_tool_version's keys keep for the libraries, so it cannot be vouched for)"}, nil},
 		// A build with the LCEVC decoder (blind r3 #2): off whatever its
 		// version, and no key accepts it.
 		{"ffmpeg with the LCEVC decoder: off", built("ffmpeg", "8.1.3", "8.1.3"), nil, false, []string{lcevcLine("ffmpeg", "8.1.3")}, nil},
@@ -816,6 +846,13 @@ func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- unders
 			[]string{unjudgedOff("ffprobe", "8.1.3", mismatch, "8.1.3@libavformat=61.7.100")},
 			[]string{vouched("ffmpeg", "6.1.1-3ubuntu5", ubuntu), stale("8.1.3")}},
 		{"the key set, both at the floor: on, warned", tokens("8.1.3", "8.1.3"), acceptedVersions{"6.1.1-3ubuntu5"}, true, nil, []string{needless}},
+		{"a passing build named beside a release below the floor: off, warned it passes", tokens("8.1.3", "8.1.2"), acceptedVersions{"8.1.3", "8.1.2"}, false,
+			[]string{below("ffprobe", "8.1.2") + " (video.accept_tool_version vouches only for a build the bot cannot judge, never for a release below its branch's floor)"},
+			[]string{passing("8.1.3", "ffmpeg")}},
+		{"a passing build named beside an accepted one: on, warned it passes", tokens("6.1.1-3ubuntu5", "9.1"), acceptedVersions{"9.1", "6.1.1-3ubuntu5"}, true, nil,
+			[]string{vouched("ffmpeg", "6.1.1-3ubuntu5", ubuntu), passing("9.1", "ffprobe")}},
+		{"a passing build's version named, the other tool's LCEVC build of it noted: off, no warning", built("ffprobe", "9.1", "9.1"),
+			acceptedVersions{"9.1"}, false, []string{lcevcLine("ffprobe", "9.1") + neverLCEVC}, nil},
 		// A below number behind any prefix without a digit (blind t9 #2): off,
 		// and no key accepts it; one behind a prefix that holds a digit is
 		// not judged, and a key accepts it, as any unread token.
@@ -863,6 +900,38 @@ func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- unders
 			}
 		})
 	}
+
+	// The floor the log names is the table's (branchFloors), whatever it
+	// holds: a floor changed there is the floor the off lines give.
+	t.Run("a floor changed in the table: the lines name it", func(t *testing.T) {
+		onPath(t)
+		stubGate(t, func() (int, error) { return 7, nil }, reporting(sandboxReport{ABI: 7, Seccomp: true, TaskCap: true}))
+		stubVersions(t, tokens("8.1.3", "9.0.2"))
+		prevFloors := branchFloors
+		t.Cleanup(func() { branchFloors = prevFloors })
+		type floors = []struct{ major, minor, patch int }
+		for _, f := range []struct {
+			table floors
+			text  string
+			off   []string
+		}{
+			{floors{{8, 1, 4}, {9, 0, 3}}, "8.1.4 or later of 8.1, 9.0.3 or later of 9.0, or 9.1 or later", []string{"ffmpeg 8.1.3", "ffprobe 9.0.2"}},
+			{floors{{9, 0, 2}}, "9.0.2 or later of 9.0, or 9.1 or later", []string{"ffmpeg 8.1.3"}},
+			{nil, "9.1 or later", []string{"ffmpeg 8.1.3", "ffprobe 9.0.2"}},
+		} {
+			branchFloors = f.table
+			logged.Reset()
+			warned.Reset()
+			b := videoGateBotExact(t, setupTestDB(t), &VideoConfig{})
+			assert.False(t, b.videoOn(), "%v", f.table)
+			var want []string
+			for _, release := range f.off {
+				want = append(want, "[video_gate_bot] video: "+release+" is below the floor ("+f.text+"), whose releases carry the fixes for "+fixes+"; video watching is off")
+			}
+			assert.Equal(t, want, linesWith(logged.String(), "video watching is off"), "%v", f.table)
+			assert.Empty(t, warned.String())
+		}
+	})
 
 	// Under the opt-out, a gate the floor turns off takes back its grant, and
 	// never warns that ffmpeg runs without a sandbox.
