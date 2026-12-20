@@ -199,10 +199,12 @@ services:
     # mounts count too (up to 64 MiB for /tmp, 64 MiB for /var/tmp). A limit
     # that never cuts a run short is the runs at once x 1.5 GiB + 512 MiB,
     # plus up to about 72 MiB for each bot of the process past the first:
-    # for one bot, 5 GiB up to 3 CPUs, 6.5 GiB from 4 (the README's video
-    # "Memory"). Below it a crafted file can take the container to the
-    # limit, where the OOM killer takes an ffmpeg run first, and that
-    # video, sticker or lookup fails:
+    # for one bot, 5 GiB up to 3 CPUs, 6.5 GiB from 4. A sheet waiting for
+    # one of its bot's 4 uploads holds its picture meanwhile too, up to
+    # 8 MiB, one for each conversation with a video job in flight, outside
+    # those figures (the README's video "Memory"). Below it a crafted file
+    # can take the container to the limit, where the OOM killer takes an
+    # ffmpeg run first, and that video, sticker or lookup fails:
     # mem_limit: 5g
 
     # Health check
