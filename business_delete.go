@@ -248,14 +248,16 @@ func (b *Bot) noticeSent(k convKey, n *noticeOut) int {
 	return n.deletedUnplaced
 }
 
-// noticeIDs is what a Business notice, its row row, has gone out as so
-// far, each message from the moment its send returned (noteSending),
-// until its row records them (recordSentIDs), is gone, or, its send having
-// panicked, leaves them noted as the bot's own (deliverNotice, R2-1); it
-// ends as sendResponse returns or unwinds (noticeIDsDone): a deletion of
-// one meanwhile is of the bot's own message, not of a reply no row stands
-// for (notOwn), and one that takes the row whole meanwhile notes them as
-// the bot's own, all of them (noteOwnTaken; I-7). Guarded by turnsMu.
+// noticeIDs is what a Business notice, its row row, has gone out as so far,
+// each message from the moment its send returned (noteSending), until its
+// row records them (recordSentIDs), is gone, or, its send having panicked,
+// leaves them noted as the bot's own (deliverNotice, R2-1); it ends as
+// sendResponse returns or unwinds (noticeIDsDone): a deletion of one
+// meanwhile is of the bot's own message, not of a reply no row stands for
+// (notOwn), and one that takes the row whole meanwhile notes them as the
+// bot's own, all of them (noteOwnTaken; I-7). A panic inside recordSentIDs'
+// own write ends it with them neither recorded nor noted (noticeIDsDone).
+// Guarded by turnsMu.
 type noticeIDs struct {
 	row uint
 	ids []int
@@ -282,10 +284,15 @@ func (b *Bot) noticeIDsSending(to replyTarget, row uint) *noticeIDs {
 	return n
 }
 
-// noticeIDsDone ends notice n's registration in conversation k: by now its
-// row records what it went out as, or is gone, or that is noted as the
-// bot's own (its record failing, I-7, or its send having panicked, R2-1)
-// (nil n: none).
+// noticeIDsDone ends notice n's registration in conversation k (nil n:
+// none). By now its row records what it went out as, or is gone, or that is
+// noted as the bot's own (its record failing, I-7, or its send having
+// panicked, R2-1), but for a panic inside that record's own write
+// (recordSentIDs), which unwinds sendResponse past the record and the note
+// alike: then none of those holds, and a deletion of one of those messages
+// is taken as one of a message no row stands for, which takes the
+// conversation's possibly delivered replies it may be
+// (possiblyDeliveredRows).
 func (b *Bot) noticeIDsDone(k convKey, n *noticeIDs) {
 	if n == nil {
 		return
@@ -812,15 +819,16 @@ func jsonColumn[T any](s []T) any {
 
 // storedJSON is a message row's four JSON columns as read, each as the
 // driver gave it: nil for NULL, its text (or bytes) otherwise. The
-// compare-and-sets (stripRow, trimAlbumRow, blankDeletedArrival,
-// writeRecord) compare them byte for byte (col IS ?), never through json(),
-// so a value no writer here makes (the JSON text null, the empty text, keys
-// in another order, a field more) matches as it is on the first try that
-// read it (HC2-31, HC2-32), and is written over only where that writer
-// writes the column: a strip and a trim write all four, a blanking no
-// image_labels or image_file_ids, an album's record no media_notes, and a
-// column a write leaves out keeps its value. The write is as ever: gorm's
-// json serializer, NULL for none.
+// compare-and-sets compare them byte for byte (col IS ?), never through
+// json(): stripRow, trimAlbumRow and writeRecord all four,
+// blankDeletedArrival three, all but image_file_ids. So a value no writer
+// here makes (the JSON text null, the empty text, keys in another order, a
+// field more) matches as it is on the first try that read it (HC2-31,
+// HC2-32), and is written over only where that writer writes the column: a
+// strip and a trim write all four, a blanking no image_labels or
+// image_file_ids, an album's record no media_notes, and a column a write
+// leaves out keeps its value. The write is as ever: gorm's json serializer,
+// NULL for none.
 type storedJSON struct {
 	imageFileIDs, telegramMessageIDs, imageLabels, mediaNotes any
 }

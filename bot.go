@@ -4042,11 +4042,12 @@ func initTelegramBot(ctx context.Context, token string, b *Bot) (TelegramClient,
 // returns until its row records it, or the row is gone (noticeIDsSending;
 // a deletion of it meanwhile takes no possibly delivered reply), and stays
 // so, in the bot's bounded memory of them (noteOwnMessages), when that
-// record cannot be written (I-7), or will not be, its send having
-// panicked. A send that panics ends its registration as it unwinds, what
-// went out noted as the bot's own and its row marked PossiblyDelivered
-// first (deliverNotice, N4, R2-1): a deletion of a message no row stands
-// for then takes the row (ruling R-f).
+// record cannot be written (I-7), or will not be, its send having panicked,
+// though not when that record's own write panics (noticeIDsDone). A send
+// that panics ends its registration as it unwinds, what went out noted as
+// the bot's own and its row marked PossiblyDelivered first (deliverNotice,
+// N4, R2-1): a deletion of a message no row stands for then takes the row
+// (ruling R-f).
 func (b *Bot) sendResponse(ctx context.Context, to replyTarget, text string) error {
 	notice := b.createMessage(to.conv(), 0, "", "assistant", text, false)
 	notice.Aside = true
@@ -4055,7 +4056,7 @@ func (b *Bot) sendResponse(ctx context.Context, to replyTarget, text string) err
 		return err
 	}
 	sending := b.noticeIDsSending(to, notice.ID)
-	defer b.noticeIDsDone(to.conv(), sending) // by then its row records them, or is gone, or they are noted the bot's own
+	defer b.noticeIDsDone(to.conv(), sending) // by then its row records them, or is gone, or they are noted the bot's own, but for a panic in recordSentIDs' own write
 	got, deleted, err := b.deliverNotice(ctx, to, notice, sending)
 	if got.text == "" {
 		b.dropNotice(notice) // it never went out
