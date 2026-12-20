@@ -268,21 +268,28 @@ const debianName = "a Debian"
 // included), and the distribution it names in the log, with its article. A
 // package's suffix in another form is judged by its number, as a builder's
 // is. Debian's "+debNuM", "+dfsg" and "+really" count only at the
-// suffix's start, and a stable update's "+debNuM" after a revision too
-// ("-0+deb12u1"), so that a suffix holding one after anything else
-// ("8.1.2x+deb12u1", "8.1.2.4+dfsg") is judged by its number.
+// suffix's start, and a stable update's "+debNuM" after a revision too:
+// a "-" and one or more of Debian's revision characters (letters, digits,
+// "+", "." and "~"), as in "-0+deb12u1", Raspberry Pi OS's
+// "-0+rpt3+deb12u1" and deb-multimedia's "-dmo1+deb12u1". Fedora's and
+// RHEL's ".elN" and ".fcN" count only at the suffix's start (".el9"), or
+// after an RPM release: a "-" and one or more of RPM's release characters
+// (letters, digits, ".", "_", "+", "~" and "^"; never a "-"), as in
+// "-1.el9_4". So a suffix holding one of them after anything else
+// ("8.1.2x+deb12u1", "8.1.2.4+dfsg", "8.1.2x.el9", "8.1.2x-1.fc41") is
+// judged by its number.
 var distroSuffixes = []struct {
 	name string
 	re   *regexp.Regexp
 }{
-	{"an Ubuntu", regexp.MustCompile(`^-[0-9]+ubuntu`)},                       // -3ubuntu5, -0ubuntu0.22.04.1, -3ubuntu5+esm10
-	{debianName, regexp.MustCompile(`^(-[0-9.]+)?[-+~]deb[0-9]+u[0-9]+`)},     // +deb13u1, ~deb12u1, after a revision -0+deb12u1
-	{debianName, regexp.MustCompile(`^-[0-9]+\+b[0-9]+$`)},                    // -1+b2, a binary rebuild
-	{debianName, regexp.MustCompile(`^\+dfsg`)},                               // +dfsg, a repacked source
-	{debianName, regexp.MustCompile(`^\+really`)},                             // +really8.0.2-1, a version that is really an older one
-	{debianName, regexp.MustCompile(`^-[0-9]+$`)},                             // -1, a package revision
-	{"a Fedora or RHEL", regexp.MustCompile(`(^|[-.])(el|fc)[0-9]+([._]|$)`)}, // .el9, .fc41, -1.el9_4
-	{"an Alpine", regexp.MustCompile(`^-r[0-9]+$`)},                           // -r0
+	{"an Ubuntu", regexp.MustCompile(`^-[0-9]+ubuntu`)},                                       // -3ubuntu5, -0ubuntu0.22.04.1, -3ubuntu5+esm10
+	{debianName, regexp.MustCompile(`^(-[0-9A-Za-z+.~]+)?[-+~]deb[0-9]+u[0-9]+`)},             // +deb13u1, ~deb12u1, after a revision -0+deb12u1, -0+rpt3+deb12u1, -dmo1+deb12u1
+	{debianName, regexp.MustCompile(`^-[0-9]+\+b[0-9]+$`)},                                    // -1+b2, a binary rebuild
+	{debianName, regexp.MustCompile(`^\+dfsg`)},                                               // +dfsg, a repacked source
+	{debianName, regexp.MustCompile(`^\+really`)},                                             // +really8.0.2-1, a version that is really an older one
+	{debianName, regexp.MustCompile(`^-[0-9]+$`)},                                             // -1, a package revision
+	{"a Fedora or RHEL", regexp.MustCompile(`^(-[0-9A-Za-z._+~^]+)?\.(el|fc)[0-9]+([._]|$)`)}, // .el9, .fc41, after a release -1.el9_4, -1.fc41
+	{"an Alpine", regexp.MustCompile(`^-r[0-9]+$`)},                                           // -r0
 }
 
 // preRelease is a suffix that marks a pre-release or a snapshot, whose

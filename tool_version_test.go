@@ -182,6 +182,19 @@ func TestJudgeToolVersion(t *testing.T) {
 		{"7.1.2-0+deb13u1", distro, debianName},
 		{"7.1.2+deb13u1", distro, debianName},
 		{"5.1.6-0.1+deb12u1", distro, debianName},
+		// A revision of Debian's own characters before +debNuM (letters,
+		// digits, "+", "." and "~"; no digit needed first): Raspberry Pi
+		// OS's +rpt rebuilds and deb-multimedia's -dmo, below and at the
+		// floor, a revision of a letter alone, and one with "~" and one in
+		// capitals.
+		{"5.1.4-0+rpt3+deb12u1", distro, debianName},
+		{"5.1.6-0+rpt1+deb12u1", distro, debianName},
+		{"7.1.1-dmo1+deb12u1", distro, debianName},
+		{"8.1.3-0+rpt1+deb13u1", distro, debianName},
+		{"8.1.3-dmo1+deb12u1", distro, debianName},
+		{"8.1.2-x+deb12u1", distro, debianName},
+		{"7.1.1-1~exp1+deb13u1", distro, debianName},
+		{"7.1.1-0RPT1+deb12u1", distro, debianName},
 		{"5.1.6~deb12u1", distro, debianName},
 		{"7.1.1-1+b2", distro, debianName},
 		{"7.1.1+dfsg", distro, debianName},
@@ -192,6 +205,10 @@ func TestJudgeToolVersion(t *testing.T) {
 		{"7.1.1-1.el9_4", distro, "a Fedora or RHEL"},
 		{"7.1.1.fc41", distro, "a Fedora or RHEL"},
 		{"8.1.3-1.fc43", distro, "a Fedora or RHEL"},
+		{"9.0.3-1.fc46", distro, "a Fedora or RHEL"},
+		{"8.1.4-1.fc44", distro, "a Fedora or RHEL"},
+		{"7.1.5-3.el9", distro, "a Fedora or RHEL"},
+		{"7.1.5-2.el10_3", distro, "a Fedora or RHEL"},
 		{"8.1.3-r0", distro, "an Alpine"},
 		{"8.1.3-r1", distro, "an Alpine"},
 		// Pre-releases and snapshots of a number that would pass: their
@@ -240,10 +257,17 @@ func TestJudgeToolVersion(t *testing.T) {
 		{"8.1.2.4", below, ""},
 		{"8.1.2x", below, ""},
 		// Debian's forms after anything but the number (or, for +debNuM,
-		// a revision): a suffix the gate cannot read, judged by the number.
+		// a revision), and Fedora's and RHEL's after anything but the
+		// number or an RPM release (which holds no "-"), or with no "."
+		// before them: a suffix the gate cannot read, judged by the number.
 		{"8.1.2x+deb12u1", below, ""},
 		{"8.1.2.4+dfsg", below, ""},
 		{"8.1.2x+really8.0.2-1", below, ""},
+		{"8.1.2x.el9", below, ""},
+		{"8.1.2.4.el9", below, ""},
+		{"8.1.2x-1.fc41", below, ""},
+		{"8.1.2-x-1.fc41", below, ""},
+		{"7.1.1-el9", below, ""},
 		{"7.0.2a", below, ""},
 		{"9.0.1.1", below, ""},
 		{"6.1.1.1", below, ""},
@@ -313,6 +337,7 @@ func TestJudgeToolVersion(t *testing.T) {
 		{"8.1.3x", unread, "an unreadable version"},
 		{"8.1.3x+deb12u1", unread, "an unreadable version"},
 		{"8.1.3.4+dfsg", unread, "an unreadable version"},
+		{"8.1.3x.el9", unread, "an unreadable version"},
 		{"9.1a", unread, "an unreadable version"},
 	} {
 		r := judgeToolVersion("ffmpeg", versionOutput("ffmpeg", tc.token))
