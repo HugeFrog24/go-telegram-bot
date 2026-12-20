@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,8 +50,9 @@ func keptToolPaths() map[string]string {
 // result under GODEBUG=execerrdot=0) is not kept, and the gate finds no
 // tools; nor is one tool kept without the other. Once both are kept, they
 // are kept: a later PATH, another directory's tools or none, changes
-// neither the paths runs take (toolPath) nor what the next gate finds. A
-// tool no gate judges is looked up on each run, as before.
+// neither the paths runs take (toolPath) nor what the next gate finds; and a
+// kept file gone fails its runs, which never take another file PATH holds.
+// A tool no gate judges is looked up on each run, as before.
 func TestToolPaths_KeptOnceWithTheLookupsRefusals(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	unpinTools(t)
 	dir, paths := toolsIn(t, "ffmpeg", "ffprobe")
@@ -114,5 +117,35 @@ func TestToolPaths_KeptOnceWithTheLookupsRefusals(t *testing.T) { //NOSONAR go:S
 		t.Setenv("PATH", "")
 		_, err = toolPath("sh-tool")
 		assert.True(t, errors.Is(err, exec.ErrNotFound), "%v", err)
+	})
+
+	t.Run("a kept file gone: its run fails, and another on PATH never runs", func(t *testing.T) {
+		unpinTools(t)
+		allowUnsandboxedWhereNeeded(t)
+		standIns, kept := toolsIn(t, "ffmpeg", "ffprobe")
+		t.Setenv("PATH", standIns)
+		require.NoError(t, videoRunnable())
+		require.Equal(t, kept, keptToolPaths())
+		require.NoError(t, os.Remove(kept["ffmpeg"])) // this test's own stand-in, in its t.TempDir
+		other := t.TempDir()
+		ran := filepath.Join(other, "ran")
+		name, body := "ffmpeg", "#!/bin/sh\necho ran > '"+ran+"'\necho 'ffmpeg version 0.0.0-other'\n"
+		if runtime.GOOS == "windows" {
+			name, body = "ffmpeg.exe", "not a program\n"
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(other, name), []byte(body), 0o700)) // #nosec G306 -- executable bit for LookPath
+		t.Setenv("PATH", other)
+
+		got, err := toolPath("ffmpeg")
+		require.NoError(t, err)
+		assert.Equal(t, kept["ffmpeg"], got, "a run takes the kept path, its file gone, not the file PATH holds now")
+		out, err := toolVersion(context.Background(), "ffmpeg")
+		require.Error(t, err, "the run fails: %q", out)
+		if runtime.GOOS == "windows" {
+			// The other file is no program here: its run would fail too,
+			// but as no executable, not as a file that is not there.
+			assert.ErrorIs(t, err, fs.ErrNotExist, "the kept file's absence, not the other file's run")
+		}
+		assert.NoFileExists(t, ran, "the other file never ran")
 	})
 }

@@ -27,14 +27,15 @@ func otherTools(t *testing.T) string {
 	return dir
 }
 
-// I-19 (T8 r3 blind #5, T9 blind #3, T9 r2 blind #3): ffmpeg's and
-// ffprobe's paths are found once, by the first gate, and run from then on.
-// After a bot's gate passed on the host's tools, a PATH that holds neither,
-// or that holds other files named so, changes nothing: the tools' next runs
-// (the version reads, and the self-test's probe and render, which a video
-// job's are) run the files the gate judged, and the next bot's gate finds
-// and judges those files too. At the parent each run looked PATH up again:
-// "not found", or the other file ran.
+// I-19 (T8 r3 blind #5, T9 blind #3, T9 r2 blind #3): the gates find
+// ffmpeg's and ffprobe's paths until one finds both and keeps them, and
+// those paths run from then on. After a bot's gate passed on the host's
+// tools, a PATH that holds neither, or that holds other files named so,
+// changes nothing: the tools' next runs (the version reads, and the
+// self-test's probe and render, which a video job's are) run the files the
+// gate judged, and the next bot's gate finds and judges those files too. At
+// the parent each run looked PATH up again: "not found", or the other file
+// ran.
 func TestToolPaths_TheFilesTheGateJudgedAreTheFilesThatRun(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	onPath(t)
 	unpinTools(t)
