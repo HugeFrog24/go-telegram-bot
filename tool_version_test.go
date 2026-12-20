@@ -538,6 +538,31 @@ func TestBelowFFmpegFloor(t *testing.T) {
 	}
 }
 
+// The floor table's bound: each entry of branchFloors is a branch below
+// the open one (openBranchMajor.openBranchMinor), which belowFFmpegFloor
+// passes before it reads the table, and no branch has two, as it reads a
+// branch's first entry alone: an entry at or above the open branch, or a
+// second for a branch, would be named by floorText and never read. So
+// each entry's own release passes, and the release before it is below.
+func TestBranchFloors_BelowTheOpenBranchOnePerBranch(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	branches := map[[2]int]bool{}
+	for _, f := range branchFloors {
+		release := strconv.Itoa(f.major) + "." + strconv.Itoa(f.minor) + "." + strconv.Itoa(f.patch)
+		assert.True(t, f.major < openBranchMajor || f.major == openBranchMajor && f.minor < openBranchMinor,
+			"%s: a branch below the open one, %d.%d", release, openBranchMajor, openBranchMinor)
+		branch := [2]int{f.major, f.minor}
+		assert.False(t, branches[branch], "%s: a second entry for %d.%d", release, f.major, f.minor)
+		branches[branch] = true
+		at := toolRelease{major: f.major, minor: f.minor, patch: f.patch}
+		assert.False(t, belowFFmpegFloor(at), "%s: its own release passes", release)
+		if f.patch > 0 {
+			before := at
+			before.patch--
+			assert.True(t, belowFFmpegFloor(before), "%s: the release before it is below", release)
+		}
+	}
+}
+
 // video.accept_tool_version: a string or a list, each a version token as
 // -version prints it, at most one for each tool.
 func TestVideoConfig_AcceptToolVersion(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names

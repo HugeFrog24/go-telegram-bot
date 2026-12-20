@@ -88,7 +88,12 @@ var versionTimeout = 5 * time.Second
 // name, and older than that (8.0, 7.x and older), never passes: the gate
 // judges it below. REVIEW THIS TABLE AND openBranch WHENEVER THE FLOOR
 // CHANGES (the controller's ruling for Task 8 round 3); floorText, the
-// floor in words, is made from them.
+// floor in words, is made from them. Each entry is a branch below
+// openBranchMajor.openBranchMinor, and no branch has two:
+// belowFFmpegFloor passes the open branch before it reads the table, and
+// reads a branch's first entry alone, so an entry at or above it, or a
+// second for a branch, would be named by floorText and never read. A test
+// holds the table to both.
 //
 // The table is about the memory-safety fixes the bot's inputs can reach,
 // and only those. As known on 2026-12-02 (cve-ffmpeg-8.1.3-r0.md, checked
