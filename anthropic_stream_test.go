@@ -163,9 +163,11 @@ type anthropicStub struct {
 	streams [][]string
 
 	// With gate set, each stream stops after its first split events until
-	// gate is closed.
+	// gate is closed; held, when set, is told each time a stream has sent
+	// those events and stops (awaitHeld).
 	gate  chan struct{}
 	split int
+	held  chan struct{}
 
 	mu      sync.Mutex
 	betas   []string // the anthropic-beta header of each request, in order
@@ -270,9 +272,16 @@ func newGatedAnthropicStub(t *testing.T, events []string, split int) (stub *anth
 	gate := make(chan struct{})
 	var once sync.Once
 	open = func() { once.Do(func() { close(gate) }) }
-	stub = serveAnthropicStub(t, &anthropicStub{streams: [][]string{events}, gate: gate, split: split})
+	stub = serveAnthropicStub(t, &anthropicStub{streams: [][]string{events}, gate: gate, split: split, held: make(chan struct{}, 1)})
 	t.Cleanup(open) // runs before the server's Close, which waits for the handler
 	return stub, open
+}
+
+// awaitHeld waits, 10 s at most, until the gated stub has sent a stream's
+// first split events and holds it. The bot may still be reading them.
+func (s *anthropicStub) awaitHeld(t *testing.T) {
+	t.Helper()
+	await(t, s.held, "the stream held at its split")
 }
 
 // serveAnthropicStub serves stub for t: a *testing.T, or, in the stub's own
@@ -358,6 +367,12 @@ func serveAnthropicStub(t testing.TB, stub *anthropicStub) *anthropicStub {
 			_, _ = io.WriteString(w, sseFrames(events[:stub.split]))
 			if f, ok := w.(http.Flusher); ok {
 				f.Flush()
+			}
+			if stub.held != nil {
+				select {
+				case stub.held <- struct{}{}:
+				default:
+				}
 			}
 			select {
 			case <-stub.gate:
