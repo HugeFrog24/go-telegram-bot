@@ -38,8 +38,12 @@ func newHoldingStub(t *testing.T, stream []string, split int, hold ...int) *hold
 }
 
 // newHoldingStubOf is newHoldingStub answering request i with streams[i],
-// the last one for the rest.
-func newHoldingStubOf(t *testing.T, streams [][]string, split int, hold ...int) *holdingStub {
+// the last one for the rest. t is a *testing.T, or, in the stub's own test,
+// a testing.TB that records what the stub reports: a request (but the
+// Files API's) to a stub with no stream fails t, the request and the test
+// named, and is answered 500 (R2-5), where it indexed streams[-1] and
+// panicked, a panic net/http recovers.
+func newHoldingStubOf(t testing.TB, streams [][]string, split int, hold ...int) *holdingStub {
 	t.Helper()
 	s := &holdingStub{anthropicStub: &anthropicStub{streams: streams}, gates: map[int]chan struct{}{}, splits: map[int]int{}}
 	for _, i := range hold {
@@ -56,6 +60,11 @@ func newHoldingStubOf(t *testing.T, streams [][]string, split int, hold ...int) 
 		s.betas = append(s.betas, r.Header.Get("anthropic-beta"))
 		s.bodies = append(s.bodies, body)
 		s.anthropicStub.mu.Unlock()
+		if len(streams) == 0 {
+			t.Errorf("request %d to the holding stub of %s, which scripted no stream", n, t.Name())
+			http.Error(w, `{"type":"error","error":{"type":"api_error","message":"no stream scripted"}}`, http.StatusInternalServerError)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		s.mu.Lock()
 		gate, at := s.gates[n], split

@@ -1013,7 +1013,12 @@ type srRefusal struct {
 var systemRoleRefused = srRefusal{status: http.StatusBadRequest,
 	body: `{"type":"error","error":{"type":"invalid_request_error","message":"role 'system' is not supported on this model"}}`}
 
-func (s *srStub) serve(t *testing.T) string {
+// serve serves s for t: a *testing.T, or, in the stub's own test, a
+// testing.TB that records what the stub reports. A messages request it
+// neither refuses nor has a stream for (it scripted none) fails t, the
+// request and the test named, and is answered 500 (R2-5), where it
+// indexed streams[-1] and panicked, a panic net/http recovers.
+func (s *srStub) serve(t testing.TB) string {
 	t.Helper()
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1054,6 +1059,11 @@ func (s *srStub) serve(t *testing.T) string {
 			_, _ = io.WriteString(w, refusal.body)
 			return
 		}
+		if len(s.streams) == 0 {
+			t.Errorf("request %d to the srStub of %s, which scripted no stream", n, t.Name())
+			http.Error(w, `{"type":"error","error":{"type":"api_error","message":"no stream scripted"}}`, http.StatusInternalServerError)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		events := s.streams[min(n, len(s.streams)-1)]
 		if n == s.hold {
@@ -1076,7 +1086,7 @@ func (s *srStub) serve(t *testing.T) string {
 }
 
 // serveCanary answers a canary (srStub).
-func (s *srStub) serveCanary(t *testing.T, w http.ResponseWriter, r *http.Request, body []byte) {
+func (s *srStub) serveCanary(t testing.TB, w http.ResponseWriter, r *http.Request, body []byte) {
 	s.mu.Lock()
 	s.canaries = append(s.canaries, body)
 	refusal, hold, empty := s.canary, s.canaryHold, s.canaryEmpty

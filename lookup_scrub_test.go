@@ -41,7 +41,11 @@ const thinkingCheckRefusal = `{"type":"error","error":{"type":"invalid_request_e
 // API's 404 for that file; or busy gives it a wait: then a 529 (overloaded)
 // whose Retry-After-Ms names that wait. Each attempt of a request the SDK
 // resends counts as a request of its own. hooks[i] runs as request i comes,
-// before its answer. A file's delete is answered as done.
+// before its answer. A file's delete is answered as done. A request that
+// would be answered with a stream, by an API given none, fails the test
+// that made the client (the request and the test named) and is answered
+// 500 (R2-5); the API indexed streams[-1] there and panicked, holding mu.
+// The test is failed once mu is let go.
 type thinkingAPI struct {
 	streams [][]string
 	dead    map[int]string
@@ -55,8 +59,9 @@ type thinkingAPI struct {
 }
 
 // client is an Anthropic client of api, with no retries of its own unless
-// opts, which come after its own, give some.
-func (api *thinkingAPI) client(t *testing.T, opts ...option.RequestOption) anthropic.Client {
+// opts, which come after its own, give some. t is a *testing.T, or, in the
+// API's own test, a testing.TB that records what it reports.
+func (api *thinkingAPI) client(t testing.TB, opts ...option.RequestOption) anthropic.Client {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -72,8 +77,13 @@ func (api *thinkingAPI) client(t *testing.T, opts ...option.RequestOption) anthr
 		if !bound {
 			api.refused = append(api.refused, n)
 		}
-		hook, dead, busy, stream := api.hooks[n], api.dead[n], api.busy[n], api.streams[min(n, len(api.streams)-1)]
-		if bound && dead == "" && busy == 0 {
+		hook, dead, busy := api.hooks[n], api.dead[n], api.busy[n]
+		scripted := len(api.streams) > 0
+		var stream []string
+		if scripted {
+			stream = api.streams[min(n, len(api.streams)-1)]
+		}
+		if bound && dead == "" && busy == 0 && scripted {
 			api.produce(t, body, stream)
 		}
 		api.mu.Unlock()
@@ -94,6 +104,9 @@ func (api *thinkingAPI) client(t *testing.T, opts ...option.RequestOption) anthr
 			w.Header().Set("Retry-After-Ms", strconv.FormatInt(busy.Milliseconds(), 10))
 			w.WriteHeader(529)
 			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`)
+		case !scripted:
+			t.Errorf("request %d to the thinkingAPI of %s, which scripted no stream", n, t.Name())
+			http.Error(w, `{"type":"error","error":{"type":"api_error","message":"no stream scripted"}}`, http.StatusInternalServerError)
 		default:
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = io.WriteString(w, sseFrames(stream))
@@ -106,7 +119,7 @@ func (api *thinkingAPI) client(t *testing.T, opts ...option.RequestOption) anthr
 // carriedMessages is the messages of request body, each its role and its
 // blocks, cache_control taken out (uncached); ok is false for a body that
 // is not JSON.
-func carriedMessages(t *testing.T, body []byte) (messages []map[string]any, ok bool) {
+func carriedMessages(t testing.TB, body []byte) (messages []map[string]any, ok bool) {
 	var req struct {
 		Messages []struct {
 			Role    string            `json:"role"`
@@ -138,7 +151,7 @@ func isThinkingBlock(block any) bool {
 // bound reports whether every thinking block body replays has before the
 // message that holds it the messages of a request whose response produced
 // it, cache_control aside. The caller holds api.mu.
-func (api *thinkingAPI) bound(t *testing.T, body []byte) bool {
+func (api *thinkingAPI) bound(t testing.TB, body []byte) bool {
 	messages, ok := carriedMessages(t, body)
 	if !ok {
 		return false
@@ -158,7 +171,7 @@ func (api *thinkingAPI) bound(t *testing.T, body []byte) bool {
 // block as a later request replays it (its type, its thinking and
 // signature, or its data, as the stream gave them). The caller holds
 // api.mu.
-func (api *thinkingAPI) produce(t *testing.T, body []byte, stream []string) {
+func (api *thinkingAPI) produce(t testing.TB, body []byte, stream []string) {
 	messages, ok := carriedMessages(t, body)
 	if !ok {
 		return
@@ -201,7 +214,7 @@ func (api *thinkingAPI) produce(t *testing.T, body []byte, stream []string) {
 }
 
 // uncached is raw decoded, every cache_control in it taken out.
-func uncached(t *testing.T, raw json.RawMessage) any {
+func uncached(t testing.TB, raw json.RawMessage) any {
 	var v any
 	if err := json.Unmarshal(raw, &v); err != nil {
 		t.Errorf("a block that is not JSON: %v", err)
@@ -225,7 +238,7 @@ func uncached(t *testing.T, raw json.RawMessage) any {
 }
 
 // canonical is v's JSON, its keys sorted.
-func canonical(t *testing.T, v any) string {
+func canonical(t testing.TB, v any) string {
 	raw, err := json.Marshal(v)
 	if err != nil {
 		t.Errorf("marshal: %v", err)
