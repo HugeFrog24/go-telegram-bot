@@ -267,8 +267,8 @@ const debianName = "a Debian"
 // matched against what follows the upstream number (its separator
 // included), and the distribution it names in the log, with its article. A
 // package's suffix in another form is judged by its number, as a builder's
-// is. Debian's forms count only where Debian puts them: at the suffix's
-// start, and a stable update's "+debNuM" after a revision too
+// is. Debian's "+debNuM", "+dfsg" and "+really" count only at the
+// suffix's start, and a stable update's "+debNuM" after a revision too
 // ("-0+deb12u1"), so that a suffix holding one after anything else
 // ("8.1.2x+deb12u1", "8.1.2.4+dfsg") is judged by its number.
 var distroSuffixes = []struct {
@@ -557,8 +557,9 @@ const acceptedVersionsKey = "video.accept_tool_version"
 // for it would help, what that vouches for and the key to set; an accepted
 // one logs that the operator vouches for it; and an entry that accepts
 // nothing logs a warning. Its version reads run under ctx, the process's
-// run (resolveVideo): once a stop has ended one, it returns ctx's error,
-// and logs nothing for that read, for a tool after it, or for the key.
+// run (resolveVideo): once the process has stopped by a read's end, it
+// returns ctx's error, and logs nothing for that read, for a tool after
+// it, or for the key.
 func checkToolVersions(ctx context.Context, botID string, accepted []string) (bool, error) {
 	on := true
 	seen := map[string]bool{}     // the entries that accepted a tool's build, or that name one no key accepts (neverNote)

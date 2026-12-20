@@ -1134,9 +1134,9 @@ func usableFontFile(p string) bool {
 
 // lookupTool resolves an ffmpeg tool to an absolute path on PATH, refusing
 // one found relative to the working directory (exec.ErrDot, or a relative
-// result under GODEBUG=execerrdot=0): ffmpeg and ffprobe once in the
-// process, as the first gate keeps them (pinTools); a tool no gate judges
-// (a test's own) on each of its runs (toolPath).
+// result under GODEBUG=execerrdot=0): ffmpeg and ffprobe for the gates,
+// until one finds both and keeps them (pinTools); a tool no gate keeps (a
+// test's own) on each of its runs (toolPath).
 func lookupTool(name string) (string, error) {
 	p, err := exec.LookPath(name)
 	if err != nil {
@@ -1149,7 +1149,8 @@ func lookupTool(name string) (string, error) {
 }
 
 // toolPaths are ffmpeg's and ffprobe's absolute paths as the first gate
-// found them (pinTools), the process's from then on: nil until then.
+// that found both found them (pinTools), the process's from then on: nil
+// until then.
 // toolPathsMu guards it.
 var (
 	toolPathsMu sync.Mutex
@@ -1157,9 +1158,9 @@ var (
 )
 
 // pinTools finds ffmpeg and ffprobe on PATH (lookupTool, its refusals
-// included) once in the process, for the first bot whose gate asks
-// (videoRunnable), before any of the gate's runs, and keeps their paths:
-// from then on every run of either, every bot's gate's (its self-test and
+// included) for a bot's gate (videoRunnable), before any of the gate's
+// runs, and keeps their paths for the process once it finds both: from
+// then on every run of either, every bot's gate's (its self-test and
 // version reads) and every video job's, sticker's and lookup's, runs those
 // files (toolPath), whatever PATH holds by then, so the files the gates
 // judged are the files that run. Unless both are found, neither is kept,

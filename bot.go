@@ -469,11 +469,11 @@ var errGateStopped = fmt.Errorf("%w (the video gate)", errStartStopped)
 
 // resolveVideo returns the defaulted video block when the feature can run:
 // the block is configured, both ffmpeg and ffprobe resolve to absolute paths
-// on PATH, kept for the process from the first gate on (pinTools), the
-// tools' limits can be set, no sandbox rule reaches the bot's own
-// directories, the video jobs of install (the database's install marker)
-// can make their directories where the sandbox lets the tools read them
-// (videoJobsReady), the Landlock sandbox is there (or
+// on PATH, kept for the process from the first gate that finds both
+// (pinTools), the tools' limits can be set, no sandbox rule reaches the
+// bot's own directories, the video jobs of install (the database's
+// install marker) can make their directories where the sandbox lets the
+// tools read them (videoJobsReady), the Landlock sandbox is there (or
 // video.allow_unsandboxed accepts its absence, with a loud warning), the
 // self-test passes through the production runner, and neither ffmpeg nor
 // ffprobe is a release below the floor, a build the gate cannot judge that
@@ -488,7 +488,8 @@ var errGateStopped = fmt.Errorf("%w (the video gate)", errStartStopped)
 // back when the bot's creation fails after the gate (U-3). Every run of the
 // gate, its self-test's and its version reads', runs under ctx, the
 // process's run (NewBot's): the process's stop ends the run in progress
-// at once, and the gate then logs no failure, gives its grant back, and
+// at once. Once the process has stopped by a run's end, the gate logs
+// nothing of that run or after it, gives back any grant it took, and
 // returns errGateStopped, which ends the bot's creation.
 func resolveVideo(ctx context.Context, config *BotConfig, install string) (*VideoConfig, bool, error) {
 	if config.Video == nil {
@@ -542,7 +543,7 @@ func resolveVideo(ctx context.Context, config *BotConfig, install string) (*Vide
 		return nil, false, stopped
 	}
 	if ctx.Err() != nil {
-		return off(errGateStopped) // the stop ended the self-test: no failure to log
+		return off(errGateStopped) // the process stopped by the self-test's end: nothing to log
 	}
 	if err != nil {
 		InfoLogger.Printf("[%s] video: the ffmpeg self-test failed: %v, stderr %q; video watching is off", config.ID, err, toolStderr(err))
@@ -550,7 +551,7 @@ func resolveVideo(ctx context.Context, config *BotConfig, install string) (*Vide
 	}
 	on, err := checkToolVersions(ctx, config.ID, config.Video.AcceptToolVersion)
 	if err != nil {
-		return off(errGateStopped) // the stop ended a version read: checkToolVersions logged no failure
+		return off(errGateStopped) // the process stopped by a version read's end: checkToolVersions logged nothing of it
 	}
 	if !on {
 		return off(nil)
@@ -569,7 +570,8 @@ func resolveVideo(ctx context.Context, config *BotConfig, install string) (*Vide
 
 // videoRunnable says why no tool can run for video at all, or returns nil.
 // It finds ffmpeg and ffprobe first, keeping their paths for every run of
-// the process (pinTools), or finds the paths the first gate kept.
+// the process once it finds both, or takes the paths an earlier gate kept
+// (pinTools).
 func videoRunnable() error {
 	if err := pinTools(); err != nil {
 		return errors.New("ffmpeg/ffprobe not found on PATH")

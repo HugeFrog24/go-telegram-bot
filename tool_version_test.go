@@ -239,8 +239,8 @@ func TestJudgeToolVersion(t *testing.T) {
 		{"8.1.02", below, ""}, // read as 8.1.0, then "2"
 		{"8.1.2.4", below, ""},
 		{"8.1.2x", below, ""},
-		// Debian's forms after anything but the number or a revision: a
-		// suffix the gate cannot read, judged by the number.
+		// Debian's forms after anything but the number (or, for +debNuM,
+		// a revision): a suffix the gate cannot read, judged by the number.
 		{"8.1.2x+deb12u1", below, ""},
 		{"8.1.2.4+dfsg", below, ""},
 		{"8.1.2x+really8.0.2-1", below, ""},
