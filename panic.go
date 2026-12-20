@@ -58,9 +58,11 @@ func (b *Bot) logPanic(where string, r any) {
 	ErrorLogger.Printf("[%s] PANIC recovered in %s: %s\n%s", b.config.ID, where, detail, panicStack())
 }
 
-// panicStack is the panicking goroutine's stack, innermost first, as function
-// names with file and line, leaving out the runtime's frames and the
-// recovery's own, at most panicStackFrames of them.
+// panicStack is the panicking goroutine's stack, innermost first, as
+// function names with file and line, leaving out the runtime's frames and
+// those of panicStack, logPanic and recoverPanic, at most panicStackFrames
+// of them: a recovery that calls logPanic from a deferred closure of its
+// own shows that closure as its first frame.
 func panicStack() string {
 	pcs := make([]uintptr, 64)
 	frames := runtime.CallersFrames(pcs[:runtime.Callers(0, pcs)])

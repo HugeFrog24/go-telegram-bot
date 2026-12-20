@@ -143,9 +143,10 @@ func (b *Bot) memoryLimits() (idle time.Duration, capacity, lowWater int) {
 	return idle, capacity, lowWater
 }
 
-// evictableLocked reports whether mem, conversation k's, not in flight,
-// may be unloaded: not one whose clear's delete failed (clearFailed), nor
-// one that owes a write (its debt, M2). The caller holds chatMemoriesMu.
+// evictableLocked reports whether mem, conversation k's, not in flight, may
+// be unloaded: not one whose clear's delete failed (clearFailed), nor one
+// that owes a write that keeps it loaded (its debt, M2: any but a delete
+// for good alone, owesLocked). The caller holds chatMemoriesMu.
 func (b *Bot) evictableLocked(k convKey, mem *ChatMemory) bool {
 	return !mem.clearFailed && !b.owesLocked(k)
 }

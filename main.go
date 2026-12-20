@@ -100,9 +100,9 @@ func logStartFailure(id string, err error) {
 // businesses (L6), and what is known per model of its taking a
 // role:"system" message (systemProofs), so that a model is proven or
 // switched once for the process, whichever bot's call it was. Each bot
-// sends its own canaries, and one it refused or failed backs off only the
-// bot whose call sent it: a 400 can be that bot's key's own, a spend limit
-// reached (canaryBackOff).
+// sends its own canaries, and one the API refused (a 400) or that failed
+// backs off only the bot whose call sent it: a 400 can be that bot's key's
+// own, a spend limit reached (canaryBackOff).
 type processBots struct {
 	orphans *orphanSweep
 	peers   *peerRegistry

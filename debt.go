@@ -14,18 +14,19 @@ import (
 // failed: a row to delete (soft: it leaves the history), to delete for good
 // (its content), an album row to trim. Memory had it out at once; the debt
 // keeps it out of every load of the conversation (owedView), keeps its
-// memory from being unloaded (evictableLocked) and is written again each
-// tidy tick (payDebts) until the write goes through. It is kept in memory
-// only: a database failure followed by a restart leaves the row as it was,
-// as before eviction; and so do the narrow windows where a write goes
-// through just as a deletion of its row is owed (P7): a settle's retry
-// writing a reply live (written aside again by the same tick, P2, or first
-// by the next when the cap falls between), a join's second step making a
-// row live (put back aside at once, unless that write fails too, P4), a
-// reply's first settle writing it live after its decision (settleNow) as
-// its deletion is owed: nothing puts that row back aside; the deletion's
-// payment removes it. A restart within one of them, before the debt is
-// paid, loads the row.
+// memory from being unloaded (evictableLocked), but for a debt made only of
+// deletes for good, of rows soft-deleted or aside, which no load reads
+// (owesLocked), and is written again each tidy tick (payDebts) until the
+// write goes through. It is kept in memory only: a database failure
+// followed by a restart leaves the row as it was, as before eviction; and
+// so do the narrow windows where a write goes through just as a deletion of
+// its row is owed (P7): a settle's retry writing a reply live (written
+// aside again by the same tick, P2, or first by the next when the cap falls
+// between), a join's second step making a row live (put back aside at once,
+// unless that write fails too, P4), a reply's first settle writing it live
+// after its decision (settleNow) as its deletion is owed: nothing puts that
+// row back aside; the deletion's payment removes it. A restart within one
+// of them, before the debt is paid, loads the row.
 
 // owedOp is a write a conversation owes onto one of its rows.
 type owedOp int

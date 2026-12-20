@@ -235,13 +235,19 @@ type speechCheck struct {
 // An attempt turned away before any of its body is read (HTTP/2: a
 // connection that had a GOAWAY before the request's stream started on it)
 // is not counted: it sends none of the audio, and asks no check. net/http's
-// Transport then dials again, at once, with a body no attempt read: the same
-// one (its rewindBody calls no GetBody for a body neither read nor closed),
-// or a fresh one from GetBody, as HTTP/2 closes the body of a stream it never
-// started (its own retry may call GetBody first, for a body it drops). A
-// service that turned every connection away so would have the request
-// dialed again until the call's deadline (media.sttTimeoutFor), with no
-// audio sent and no check asked: this bound does not end that.
+// Transport then dials again, at once, with a body no attempt read: the
+// same one (its rewindBody calls no GetBody for a body neither read nor
+// closed), or a fresh one from GetBody, as HTTP/2 closes the body of a
+// stream it never started (its own retry may call GetBody first, for a body
+// it drops). Nor are two more counted: a connection whose SETTINGS allow no
+// stream (MAX_CONCURRENT_STREAMS 0), which takes the same path as one with
+// a GOAWAY and stays open, and a stream that started but was turned away
+// before its body's first Read. A service that turned every connection away
+// so can have the request dialed again until the call's deadline
+// (media.sttTimeoutFor), at most, with no audio sent and no check asked: a
+// pass of the Transport may end it sooner, with HTTP/2's error for a
+// connection not established (errClientConnNotEstablished), but this bound
+// does not end it.
 const speechAttempts = 3
 
 // errSpeechResentTooOften refuses a speech request's attempt past

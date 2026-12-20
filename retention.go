@@ -145,9 +145,10 @@ func (p *pruneSchedule) due(now time.Duration) bool {
 // made or changed (a promotion) within pruneInterval, by the bot's clock:
 // its user's first message may be on its way to its row. The delete checks
 // all of that (prunable) again, and the bans as they are then, so nothing
-// that lands between its read and its delete (a /promote, a message, a ban)
-// is lost (scoped H-B1 r2 F2). A user deleted so is made again, as a plain
-// user, by their next message (getOrCreateUser).
+// that lands between its read and its delete (a role change, as
+// promoteUserToAdmin makes, which only tests call today; a message; a ban)
+// is lost. A user deleted so is made again, as a plain user, by their next
+// message (getOrCreateUser).
 func (b *Bot) pruneUsers() {
 	if b.prunes != nil && !b.prunes.due(b.monotonic()) {
 		return

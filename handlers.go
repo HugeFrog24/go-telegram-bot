@@ -1304,35 +1304,34 @@ func (b *Bot) servedOrDirect(ctx context.Context, msg *models.Message) (business
 //   - already answered, or shown: only the record is corrected.
 //
 // An edit that leaves its message with no text and no caption, one that
-// removes a caption altogether, is not applied anywhere (blind C2 review,
-// finding 1; routed to batch I): the stored caption stays, in memory and on
-// the row, and the model still reads it. It restarts no turn, re-arms no
-// quiet window and costs no rate limit, and its sender is not told. An edit
-// to other text that is not empty replaces the caption. A caption is taken
-// away with its message: by deleting it (in a Business chat, where the bot
-// is told of deletions); by a /clear that covers it (clearChatHistory: its
-// sender's own, or an admin's or an owner's; an anonymous admin's own
-// clear is refused, and a business owner's commands in a Business chat are
-// never run), out of memory and out of what the model reads, its row
-// soft-deleted, so the text stays in the database until a /clear_hard or
-// retention deletes it for good; by a /clear_hard, for good; or by
-// retention. The bot's replies that quoted it stay, in the chat, and in
-// memory unless a clear of the whole conversation takes them with what
-// they answered.
+// removes a caption altogether, is not applied anywhere: the stored caption
+// stays, in memory and on the row, and the model still reads it. It
+// restarts no turn, re-arms no quiet window and costs no rate limit, and
+// its sender is not told. An edit to other text that is not empty replaces
+// the caption. A caption is taken away with its message: by deleting it (in
+// a Business chat, where the bot is told of deletions); by a /clear that
+// covers it (clearChatHistory: its sender's own, or an admin's or an
+// owner's; an anonymous admin's own clear is refused, and a business
+// owner's commands in a Business chat are never run), out of memory and out
+// of what the model reads, its row soft-deleted, so the text stays in the
+// database until a /clear_hard or retention deletes it for good; by a
+// /clear_hard, for good; or by retention. The bot's replies that quoted it
+// stay, in the chat, and in memory unless a clear of the whole conversation
+// takes them with what they answered.
 //
 // An edit of the caption of an item of an album whose record is not written
 // yet is kept for that write (keepAlbumEdit, HC2-19), which applies it when
 // it makes that item the row's own message, and logs it not applied when
 // the row as written lists the item otherwise: the row holds what it would
-// had the edit come just after the write, whichever of the album's items was
-// handled first. That holds once the edited item itself has been handled
-// (albumEditsOf looks for it in its album's sent items). An edit handled
-// before its own message is lost, as for any message: memory, the albums in
-// flight and the rows have nothing of it yet, so it finds nothing to edit
-// (blind C2 round 2 review's Minor; routed to batch I). Telegram sends the
-// edit after the message, but each update is handled on its own goroutine
-// (telegramOptions sets no WithNotAsyncHandlers), so the two can be handled
-// in either order when they come in one batch of updates.
+// had the edit come just after the write, whichever of the album's items
+// was handled first. That holds once the edited item itself has been
+// handled (albumEditsOf looks for it in its album's sent items). An edit
+// handled before its own message is lost, as for any message: memory, the
+// albums in flight and the rows have nothing of it yet, so it finds nothing
+// to edit. Telegram sends the edit after the message, but each update is
+// handled on its own goroutine (telegramOptions sets no
+// WithNotAsyncHandlers), so the two can be handled in either order when
+// they come in one batch of updates.
 //
 // An edit never puts back what a deletion of its message took (R1, D4). A
 // deletion can land after the edit's first look at the tombstones, while

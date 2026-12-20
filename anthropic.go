@@ -576,9 +576,11 @@ func selfHealBound(history []anthropic.BetaMessageParam) int {
 // no longer has, one of the request's own (extractMissingFileID), is healed
 // in the request itself: that file's image blocks in history become a note
 // (replaceDeadImage), the file is stripped from memory and its rows, for
-// later turns, and its delete is handed to the cleanup job; bound times at most in a turn (selfHealBound),
-// attempt being this one. nil asks for a retry of the same history. Any
-// other failure, or one a retry cannot heal, is returned.
+// later turns, and its delete is handed to the cleanup job; at most bound
+// times in a turn (selfHealBound): attempt is this heal's number in the
+// turn, counted from 1, and one past bound is returned as a failure. nil
+// asks for a retry of the same history. Any other failure, or one a retry
+// cannot heal, is returned.
 func (b *Bot) selfHeal(ctx context.Context, k convKey, history []anthropic.BetaMessageParam, streamErr error, attempt, bound int) error {
 	var apiErr *anthropic.Error
 	if !errors.As(streamErr, &apiErr) || apiErr.StatusCode != http.StatusNotFound {

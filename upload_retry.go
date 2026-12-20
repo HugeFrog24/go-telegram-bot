@@ -22,14 +22,16 @@ import (
 // stored is named by an entry of its own; it resends what the SDK would have
 // resent, as often (uploadAttempts), after the wait the SDK would have
 // waited (but a 2xx that names its file, a success whatever its
-// x-should-retry says, and a wait past what is left of the upload's time,
-// which the SDK began and the deadline cut short, and the bot does not
-// begin: waitToResend). Nothing else sends an upload again once the Files
-// API may have taken it (blind hc2h F4): the SDK's bearer auth resends one
-// after a 401, for credentials it renews (OAuth, federation, a profile), and
-// Go's HTTP transport one it wrote none of, or, over HTTP/2, one whose
-// stream the server refused or never processed (recheckOnResend's doc says
-// how often), none of which the Files API took.
+// x-should-retry says; a wait past what is left of the upload's time, which
+// the SDK began and the deadline cut short, and the bot does not begin:
+// waitToResend; and a request whose bearer credentials could not be
+// fetched, which never reaches record, so the bot sends it no more, where
+// the SDK would have sent it again). Nothing else sends an upload again
+// once the Files API may have taken it (blind hc2h F4): the SDK's bearer
+// auth resends one after a 401, for credentials it renews (OAuth,
+// federation, a profile), and Go's HTTP transport one it wrote none of, or,
+// over HTTP/2, one whose stream the server refused or never processed
+// (recheckOnResend's doc says how often), none of which the Files API took.
 
 // uploadAttempts is how many times uploadItemImage sends an upload at most:
 // once, and twice again, as the SDK's own resends did (its MaxRetries 2).
