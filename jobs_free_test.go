@@ -8,10 +8,12 @@ import (
 )
 
 // I-13.5 (D2's F10): requireJobsFree checks the sheet upload pool of every
-// bot of the process the tests made (testSheetPools), not only the one
-// bot's it is given. A test with two bots, one of which leaves one of its
-// sheet upload tokens held: requireJobsFree on the other bot sees it, by
-// the test that made the bot; once the token goes back, it sees none.
+// bot that setupBotForTest made in the process (testSheetPools), not only
+// the one bot's it is given; a bot made otherwise (by NewBot, or as a Bot
+// literal) is not in it (R2-6). A test with two bots, one of which leaves
+// one of its sheet upload tokens held: requireJobsFree on the other bot
+// sees it, by the test that made the bot; once the token goes back, it
+// sees none.
 func TestRequireJobsFree_ATokenAnotherBotLeftHeldIsSeen(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	bA, _, _, _ := videoTurnBot(t)
 	bB, _, _, _ := videoTurnBot(t)

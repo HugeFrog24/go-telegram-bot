@@ -529,8 +529,10 @@ func requireJobsFree(t testing.TB, b *Bot) {
 // F10). A bot's pool is its own, made on its first use (sheetUploadPool),
 // and the process keeps no list of its bots, nor a count of their tokens,
 // so the tests keep this one, for the process's life: a token that a bot
-// of an earlier test left held is seen by a later test's requireJobsFree,
-// as the process's one pool's was before D2.
+// setupBotForTest made for an earlier test left held is seen by a later
+// test's requireJobsFree, as the process's one pool's was before D2. A bot
+// made otherwise is not in it (R2-6): one made by NewBot, or as a Bot
+// literal, or from another's config (twoBotsOfAProcess's two).
 var testSheetPools struct {
 	sync.Mutex
 	pools []testSheetPool

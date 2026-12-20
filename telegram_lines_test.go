@@ -23,10 +23,12 @@ import (
 // shows no token, writes the newline escaped, so no forged line follows it,
 // and at most 1 KiB of the error, the note after it. One case a line (I-44
 // added those no test held). A line that a turn's delivery, a voice note's
-// answer, a sticker's, a photo's upload or a video's watch logs is reached
-// on a bot of the case's own, on Telegram's mock (onPage), whose calls
-// return the error the bot's own client returned for the page; a video's
-// line is the note its download's failure leaves (notWatched).
+// answer, a sticker's answer or a photo's upload logs is reached on a bot
+// of the case's own, on Telegram's mock (onPage), whose calls return the
+// error the bot's own client returned for the page. A video's watch line
+// is reached on a video bot of the case's own (videoTurnBot), whose
+// download of the video fails with that error (files.fail): the line is
+// the note its download's failure leaves (notWatched).
 func TestTelegramClient_EachLineThatLogsACallsErrorWritesItAsLoggedErrorDoes(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	const id = "i41_lines"
 	page := echoPage(http.StatusForbidden, func(r *http.Request) string {
