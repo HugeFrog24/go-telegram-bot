@@ -65,11 +65,13 @@ func TestBusiness_AForgetDoesNotUnstopAConnection(t *testing.T) { //NOSONAR go:S
 	b, tg := historyTestBot(t, nil)
 	b.handleUpdate(context.Background(), nil, connectionUpdate("bc1", testShopID, false))
 	to := replyTarget{chatID: customer.ID, businessConnectionID: "bc1", shared: true}
-	require.Error(t, b.sendOneSegment(context.Background(), to, "refused"))
+	_, err := b.sendSegment(context.Background(), to, "refused")
+	require.Error(t, err)
 
 	b.forgetBusinessRights("bc1")
 
-	assert.Error(t, b.sendOneSegment(context.Background(), to, "late reply through a disabled connection"))
+	_, err = b.sendSegment(context.Background(), to, "late reply through a disabled connection")
+	assert.Error(t, err)
 	assert.Empty(t, tg.sent(), "nothing reaches Telegram")
 }
 

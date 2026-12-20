@@ -4225,12 +4225,6 @@ func (b *Bot) sendHeldReply(ctx context.Context, turn *chatTurn, to replyTarget,
 	return err
 }
 
-// sendOneSegment is sendSegment for a caller that needs no message id.
-func (b *Bot) sendOneSegment(ctx context.Context, to replyTarget, text string) error {
-	_, err := b.sendSegment(ctx, to, text)
-	return err
-}
-
 // noteSent records on turn what of its reply went out (got): its text, and
 // the Telegram messages it went out as, which the reply's row records once
 // it is filed (recordDelivered), after its last send (R2). A send that

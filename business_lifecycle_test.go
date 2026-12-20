@@ -56,11 +56,12 @@ func TestBusiness_NoSendThroughAConnectionThatMayNotReply(t *testing.T) { //NOSO
 	revoked.BusinessConnection.Rights = &models.BusinessBotRights{CanReply: false}
 	b.handleUpdate(context.Background(), nil, revoked)
 
-	err := b.sendOneSegment(context.Background(), replyTarget{chatID: customer.ID, businessConnectionID: "bc1", shared: true}, "late reply")
+	_, err := b.sendSegment(context.Background(), replyTarget{chatID: customer.ID, businessConnectionID: "bc1", shared: true}, "late reply")
 
 	assert.Error(t, err)
 	assert.Empty(t, sent(), "nothing reaches Telegram")
-	require.NoError(t, b.sendOneSegment(context.Background(), replyTarget{chatID: customer.ID}, "direct chat"))
+	_, err = b.sendSegment(context.Background(), replyTarget{chatID: customer.ID}, "direct chat")
+	require.NoError(t, err)
 	assert.Len(t, sent(), 1, "the direct chat is unaffected")
 }
 

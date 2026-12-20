@@ -1022,8 +1022,8 @@ func (b *Bot) connectionStopped(id string) bool {
 // (bufferIntake), no text turn registers (beginTextTurnLocked), no media
 // turn takes the chat (mediaStep), and no reply is filed (fileReply). Voice
 // notes and photos check before their download, transcription, upload and
-// model call, and nothing is sent through the connection (sendOneSegment,
-// the audio send).
+// model call, and nothing is sent through the connection (sendSegment's
+// check, connectionStopped, and the audio send's, sendAudio).
 func (b *Bot) stopConnection(id string) {
 	defer b.takeConnectionWork(id)() // taken now, as the disable is applied; cancelled last
 	b.markTombstonesStale(id)
