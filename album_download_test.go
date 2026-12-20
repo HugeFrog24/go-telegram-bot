@@ -100,7 +100,8 @@ func TestAlbum_AClearCancelsTheAlbumsHungDownloads(t *testing.T) { //NOSONAR go:
 
 // H2 carry (prefill scoped r7 #1, probe S4): photo 2 of an album passes its
 // clear check, then photo 1's download fails, which fails the album. Photo 2
-// does not start its upload after that: its download's context ended.
+// does not start its upload after that: its download's context ended. Each
+// wait is bounded, so a hold that never fires fails the test, never hangs it.
 func TestAlbum_AnItemPastItsCheckDoesNotUploadForAFailedAlbum(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	files := &recordingFiles{}
 	p1Fail, albumFailed := make(chan struct{}), make(chan struct{})
@@ -108,22 +109,33 @@ func TestAlbum_AnItemPastItsCheckDoesNotUploadForAFailedAlbum(t *testing.T) { //
 	var failedOnce sync.Once
 	b, sent := photoFilesBot(t, files, func(ctx context.Context, fileID string) error {
 		switch fileID {
-		case "p1":
-			<-p1Fail
+		case "p1": // fails once photo 2 has passed its check; bounded: a hold that never fires fails the test
+			select {
+			case <-p1Fail:
+			case <-time.After(10 * time.Second):
+			}
 			return errors.New("telegram: the file is gone")
 		case "p2":
 			armed.Store(true) // its clear check is the next query on the messages
-		case "p3": // waits for the album to fail, and tells
-			<-ctx.Done()
-			failedOnce.Do(func() { close(albumFailed) })
-			return ctx.Err()
+		case "p3": // waits for the album to fail, and tells; bounded too, past photo 1's bound
+			select {
+			case <-ctx.Done():
+				failedOnce.Do(func() { close(albumFailed) })
+				return ctx.Err()
+			case <-time.After(20 * time.Second):
+				return errors.New("the album did not fail")
+			}
 		}
 		return nil
 	})
 	require.NoError(t, b.db.Callback().Query().Before("gorm:query").Register("test:fail_after_check", func(db *gorm.DB) {
 		if db.Statement.Table == "messages" && armed.Load() && fired.CompareAndSwap(false, true) {
 			close(p1Fail) // photo 1's download fails now, failing the album
-			<-albumFailed
+			select {
+			case <-albumFailed:
+			case <-time.After(10 * time.Second): // bounded: the test fails on what it finds, never hangs
+				t.Error("the album did not fail while photo 2 was checked")
+			}
 		}
 	}))
 	t.Cleanup(func() { _ = b.db.Callback().Query().Remove("test:fail_after_check") })
