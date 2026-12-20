@@ -266,7 +266,7 @@ With `stream_drafts` on, a reply in a private chat is streamed into one Telegram
 
 The draft carries Telegram's native **Stop** button (Bot API 10.3). Tapping it cancels the Anthropic stream; whatever the user had watched being written is sent as a normal message and stored in memory, so the next turn continues from the reply the user actually saw. A message the user sent before tapping Stop still gets its own turn afterwards. The draft text is capped at one message (4096 UTF-16 code units); the final message is split instead.
 
-What falls back to the previous one-message-per-text-block delivery:
+What falls back to the previous delivery, one message per stretch of answer text (the text the model writes between its other steps, such as tool calls; an answer citing its sources, which the API splits at each citation, is one stretch):
 
 - **Business connections and group chats.** Telegram documents drafts for private chats only, and `sendMessageDraft` has no `business_connection_id` parameter.
 - **A rejected draft call.** After the first error the bot stops touching the draft and just sends the final message.
