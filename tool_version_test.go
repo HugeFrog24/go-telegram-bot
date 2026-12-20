@@ -209,6 +209,18 @@ func TestJudgeToolVersion(t *testing.T) {
 		{"8.1.4-1.fc44", distro, "a Fedora or RHEL"},
 		{"7.1.5-3.el9", distro, "a Fedora or RHEL"},
 		{"7.1.5-2.el10_3", distro, "a Fedora or RHEL"},
+		// An RPM release of RPM's own characters before the tag: a
+		// snapshot's letters (at a passing number too), "_", "~", "+" and
+		// "^", and capitals.
+		{"8.1.3-0.1.20250101git.fc43", distro, "a Fedora or RHEL"},
+		{"7.1.1-3.20241010git.fc41", distro, "a Fedora or RHEL"},
+		{"8.1.3-1_1.el9", distro, "a Fedora or RHEL"},
+		{"7.1.1-1_x.fc41", distro, "a Fedora or RHEL"},
+		{"7.1.1-1~x.fc41", distro, "a Fedora or RHEL"},
+		{"7.1.1-1+x.fc41", distro, "a Fedora or RHEL"},
+		{"7.1.1-1^x.el9", distro, "a Fedora or RHEL"},
+		{"8.1.3-1X.fc41", distro, "a Fedora or RHEL"},
+		{"8.1.3-0.1.RC1.fc44", distro, "a Fedora or RHEL"},
 		{"8.1.3-r0", distro, "an Alpine"},
 		{"8.1.3-r1", distro, "an Alpine"},
 		// Pre-releases and snapshots of a number that would pass: their
@@ -268,6 +280,17 @@ func TestJudgeToolVersion(t *testing.T) {
 		{"8.1.2x-1.fc41", below, ""},
 		{"8.1.2-x-1.fc41", below, ""},
 		{"7.1.1-el9", below, ""},
+		// The edges: an empty revision or release, a revision holding "-"
+		// or "_", a "~" after the tag's digits, and another distribution's
+		// tag: judged by the number.
+		{"8.1.2-+deb12u1", below, ""},
+		{"8.1.2--deb12u1", below, ""},
+		{"8.1.2-~deb12u1", below, ""},
+		{"8.1.2-1-1+deb12u1", below, ""},
+		{"8.1.2-_x+deb12u1", below, ""},
+		{"8.1.2-.el9", below, ""},
+		{"8.1.2-1.el9~x", below, ""},
+		{"7.1.1-3.mga10", below, ""},
 		{"7.0.2a", below, ""},
 		{"9.0.1.1", below, ""},
 		{"6.1.1.1", below, ""},
@@ -705,6 +728,12 @@ func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- unders
 		}
 	}
 	failed := errors.New("simulated: exit status 1")
+	// An "@" build on none of the libraries it was built with, its key
+	// (the version and its libraries) over the 256 bytes.
+	longAt := "N-1-g0@" + strings.Repeat("b", 143)
+	atRead := judgeToolVersion("ffprobe", versionOutput("ffprobe", longAt, swapped...))
+	longAtKey, longAtCause := atRead.acceptKey(), unjudged(atRead)
+	require.Greater(t, len(longAtKey), maxAcceptedVersionLen, "its key is over the limit")
 	for _, tc := range []struct {
 		name   string
 		run    func(string) (string, error)
@@ -829,6 +858,30 @@ func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- unders
 		{"a version holding an @ named beside a stale entry: off, the stale one warned", tokens("8.1.3", "N-1-g0@x"),
 			acceptedVersions{"N-1-g0@x", "9.9.9-junk"}, false, []string{atLineOf("ffprobe", "N-1-g0@x", "no upstream version number")},
 			[]string{stale("9.9.9-junk")}},
+		// An entry names a build whole: one the version is a prefix of, with
+		// no "@" right after it, names another build and is warned of.
+		{"8.1.2 named, and an entry it is a prefix of: off, the note, that entry warned", tokens("8.1.2", "8.1.2"),
+			acceptedVersions{"8.1.2", "8.1.2-1"}, false, []string{below("ffmpeg", "8.1.2") + neverBelow, below("ffprobe", "8.1.2") + neverBelow},
+			[]string{stale("8.1.2-1")}},
+		{"an entry 8.1.2 is a prefix of, beside an accepted build: off, no note, that entry warned", tokens("6.1.1-3ubuntu5", "8.1.2"),
+			acceptedVersions{"6.1.1-3ubuntu5", "8.1.2-1"}, false, []string{below("ffprobe", "8.1.2")},
+			[]string{vouched("ffmpeg", "6.1.1-3ubuntu5", ubuntu), stale("8.1.2-1")}},
+		{"an entry a version holding an @ is a prefix of, beside an accepted build: off, that entry warned", tokens("6.1.1-3ubuntu5", "N-1-g0@x"),
+			acceptedVersions{"6.1.1-3ubuntu5", "N-1-g0@xz"}, false, []string{atLineOf("ffprobe", "N-1-g0@x", "no upstream version number")},
+			[]string{vouched("ffmpeg", "6.1.1-3ubuntu5", ubuntu), stale("N-1-g0@xz")}},
+		// The "@" build's marks: an entry naming its version is marked when
+		// it runs on other libraries than its build's, its key too long; and
+		// one no entry names marks nothing.
+		{"an @ build on other libraries, its long key's version named, beside an accepted build: off, no stale warning", func(tool string) (string, error) {
+			if tool == "ffmpeg" {
+				return versionOutput(tool, "6.1.1-3ubuntu5"), nil
+			}
+			return versionOutput(tool, longAt, swapped...), nil
+		}, acceptedVersions{"6.1.1-3ubuntu5", longAt}, false,
+			[]string{overLine("ffprobe", longAt, longAtCause, "the version and its libraries", len(longAtKey))},
+			[]string{vouched("ffmpeg", "6.1.1-3ubuntu5", ubuntu)}},
+		{"an @ build no entry names, beside an entry naming a passing build: off, no warning", tokens("8.1.3", "N-1-g0@x"),
+			acceptedVersions{"8.1.3"}, false, []string{atLineOf("ffprobe", "N-1-g0@x", "no upstream version number")}, nil},
 		// A build with the LCEVC decoder (blind r3 #2): off whatever its
 		// version, and no key accepts it.
 		{"ffmpeg with the LCEVC decoder: off", built("ffmpeg", "8.1.3", "8.1.3"), nil, false, []string{lcevcLine("ffmpeg", "8.1.3")}, nil},
