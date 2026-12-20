@@ -714,7 +714,7 @@ func TestRetention_AForwardJumpedClockSweepsNothing(t *testing.T) { //NOSONAR go
 	assert.False(t, more)
 	requireKept(t, b, old, recent)
 	assert.Contains(t, errs.String(), fmt.Sprintf("[%s] retention sweep skipped: the host clock is 8760h0m0s ahead of Telegram's (more than 5m0s); "+
-		"no row is deleted until it is set right, while videos, uploads and journal entries still go, by the earlier clock\n", b.config.ID)) // R2-4: what waits, and what does not
+		"it deletes no row until the clock is set right, while videos, uploads and journal entries still go by the earlier clock, the video jobs' leftover directories by the host's, and a row kept for its uploads once they are gone\n", b.config.ID)) // R2-4: what waits, and what does not
 
 	clock.Jump(-365*day + 6*time.Minute) // set back, but still too far ahead
 	swept, _ = b.sweepRetention(context.Background())

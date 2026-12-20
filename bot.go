@@ -3950,8 +3950,8 @@ func (b *Bot) telegramOptions() []bot.Option {
 // body it could not close. Each goes on ErrorLogger as "[<bot id>]
 // Telegram: <the error>", the token masked (tokenMasked) and the error
 // escaped and cut (loggedError): an answer's page, which go-telegram's
-// error quotes, can neither show the token, nor fill the log, nor forge a
-// line of it.
+// error quotes, can neither show the token as tokenMasker's five forms
+// write it, nor fill the log, nor forge a line of it.
 func (b *Bot) logTelegramError(err error) {
 	ErrorLogger.Printf("[%s] Telegram: %s", b.config.ID, loggedError(tokenMasked{err: err, token: b.config.TelegramToken}))
 }

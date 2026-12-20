@@ -207,8 +207,11 @@ const minMaskedSecret = 8
 // "123%3ASECRET"); and as a request's URL writes it in its path
 // (requestPathForm: a page that echoes the request's path as sent). It
 // cannot mask a token a page writes in any other form: base64, case-folded,
-// split by a line wrap or by markup. An empty form is never masked; a
-// longer form is masked before one it holds.
+// cut off (a prefix of the secret, as an echo cut short leaves it), split
+// by a line wrap or by markup, its characters written as JSON's \u00XX
+// escapes or as HTML entities, or percent-encoded whole (each byte, not
+// only those url.PathEscape and url.QueryEscape escape). An empty form is
+// never masked; a longer form is masked before one it holds.
 func tokenMasker(token string) *strings.Replacer {
 	parts := []string{token}
 	if _, secret, ok := strings.Cut(token, ":"); ok && utf8.RuneCountInString(secret) >= minMaskedSecret {
