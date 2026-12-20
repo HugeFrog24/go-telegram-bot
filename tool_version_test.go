@@ -621,10 +621,12 @@ func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- unders
 		return func(tool string) (string, error) { return versionOutput(tool, token, lines...), nil }
 	}
 	const otherLib = "libavformat    62.  3.100 / 61.  7.100"
-	atLine := func(tool, token string) string {
-		return "[video_gate_bot] video: " + tool + " \"" + token + "\", an unreadable version, cannot be judged against the floor (" + floor + "); " +
+	atLineOf := func(tool, token, cause string) string {
+		return "[video_gate_bot] video: " + tool + " \"" + token + "\", " + cause + ", cannot be judged against the floor (" + floor + "); " +
 			"video watching is off (its version holds an \"@\", which video.accept_tool_version's keys keep for the libraries, so it cannot be vouched for)"
 	}
+	atLine := func(tool, token string) string { return atLineOf(tool, token, "an unreadable version") }
+	const neverBelow = " (video.accept_tool_version vouches only for a build the bot cannot judge, never for a release below its branch's floor)"
 	passing := func(entry, tool string) string {
 		return "[video_gate_bot] Warning: video: video.accept_tool_version's entry \"" + entry + "\" is " + tool + "'s build, which passes the floor without it: it accepts nothing"
 	}
@@ -784,6 +786,21 @@ func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- unders
 		{"a version holding an @: off, no key to set", tokens("N-1-g0@x", "8.1.3"), nil, false, []string{
 			"[video_gate_bot] video: ffmpeg \"N-1-g0@x\", no upstream version number, cannot be judged against the floor (" + floor + "); " +
 				"video watching is off (its version holds an \"@\", which video.accept_tool_version's keys keep for the libraries, so it cannot be vouched for)"}, nil},
+		// An entry naming such a version is explained by its off line, as one
+		// naming a release below the floor is: no warning that it names
+		// neither tool's build, beside an entry another build marks seen or
+		// alone.
+		{"a version holding an @ named beside an accepted build: off, no stale warning", tokens("6.1.1-3ubuntu5", "N-1-g0@x"),
+			acceptedVersions{"6.1.1-3ubuntu5", "N-1-g0@x"}, false, []string{atLineOf("ffprobe", "N-1-g0@x", "no upstream version number")},
+			[]string{vouched("ffmpeg", "6.1.1-3ubuntu5", ubuntu)}},
+		{"a version holding an @ named beside a release below the floor, named: off, no stale warning", tokens("8.1.2", "N-1-g0@x"),
+			acceptedVersions{"8.1.2", "N-1-g0@x"}, false, []string{below("ffmpeg", "8.1.2") + neverBelow,
+				atLineOf("ffprobe", "N-1-g0@x", "no upstream version number")}, nil},
+		{"ffmpeg's version holding an @ named beside ffprobe's release below the floor, named: off, no stale warning",
+			tokens("8.1.3@libavformat=61.7.100", "8.1.2"), acceptedVersions{"8.1.3@libavformat=61.7.100", "8.1.2"}, false,
+			[]string{atLine("ffmpeg", "8.1.3@libavformat=61.7.100"), below("ffprobe", "8.1.2") + neverBelow}, nil},
+		{"a version holding an @ named alone: off, no warning", tokens("8.1.3", "N-1-g0@x"), acceptedVersions{"N-1-g0@x"}, false,
+			[]string{atLineOf("ffprobe", "N-1-g0@x", "no upstream version number")}, nil},
 		// A build with the LCEVC decoder (blind r3 #2): off whatever its
 		// version, and no key accepts it.
 		{"ffmpeg with the LCEVC decoder: off", built("ffmpeg", "8.1.3", "8.1.3"), nil, false, []string{lcevcLine("ffmpeg", "8.1.3")}, nil},
