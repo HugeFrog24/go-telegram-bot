@@ -202,9 +202,9 @@ services:
     # for one bot, 5 GiB up to 3 CPUs, 6.5 GiB from 4. A sheet waiting for
     # one of its bot's 4 uploads holds its picture meanwhile too, up to
     # 8 MiB, one for each conversation with a video job in flight, outside
-    # those figures (the README's video "Memory"). Below it a crafted file
-    # can take the container to the limit, where the OOM killer takes an
-    # ffmpeg run first, and that video, sticker or lookup fails:
+    # those figures (the README's video "Memory"). Below that limit a
+    # crafted file can take the container to its limit, where the OOM killer
+    # takes an ffmpeg run first, and that video, sticker or lookup fails:
     # mem_limit: 5g
 
     # Health check
