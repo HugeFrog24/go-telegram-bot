@@ -29,22 +29,22 @@ import (
 // stickerPlaces, lookupSlots, lookupShares). The Files API's limit is the
 // organization's (about 500 requests a minute, its uploads, lists and
 // deletes together), and the process cannot tell which of its bots' keys
-// are of one organization: so its deletes are paced for the whole process
-// (inlineFilesPace, backgroundFilesPace; ruling 9.2), and its uploads in
-// flight are bounded per bot, by these tokens (sheetUploadPool), as each
-// bot's uploads are its own: a process of N bots has up to 4 × N such
-// uploads in flight.
+// are of one organization: so its deletes, and the reconcile's lists, are
+// paced for the whole process (inlineFilesPace, backgroundFilesPace; ruling
+// 9.2), and its sheet uploads in flight are bounded per bot, by these
+// tokens (sheetUploadPool), as each bot's uploads are its own: a process of
+// N bots has up to 4 × N such uploads in flight.
 //
 // The residual: bots whose keys are of one organization, or that share a
 // key (a bot with no anthropic_api_key uses the environment's), share that
 // limit, so one bot's uploads can make another bot's slow, or fail (429s
-// past the bot's resends within an upload's 2 minutes, uploadItemImage): that
-// bot's sheets are then "could not be processed", and an album of its
-// whose not-watched picture's upload fails so fails whole. What no bot
-// does is wait for, or run out waiting for, another bot's tokens. Within a
-// bot the wait (sheetUploadWait) equals the hold (an
-// upload's photoUploadTimeout), 2 minutes each: while its Files API is slow
-// (429s, and the bot's resends within an upload's 2 minutes),
+// past the bot's resends within an upload's 2 minutes, uploadItemImage):
+// that bot's sheets are then "could not be processed", and when the
+// not-watched picture of one of its album videos fails to upload so, that
+// album fails whole. What no bot does is wait for, or run out waiting for,
+// another bot's tokens. Within a bot the wait (sheetUploadWait) equals the
+// hold (an upload's photoUploadTimeout), 2 minutes each: while its Files
+// API is slow (429s, and the bot's resends within an upload's 2 minutes),
 // its 4 uploads can each hold their token that long, so its uploads go out
 // at about 4 every 2 minutes, each to the same slow API, and nearly every
 // one of its sheets that comes to wait in that window fails: its wait runs

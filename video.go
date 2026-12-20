@@ -215,22 +215,22 @@ var errVideoBusy = errors.New("no job slot came free in time")
 // whichever bot asked (videoJobsFor: 1 on a host of up to 3 CPUs, 2 from
 // 4). A job of a video made to decode slowly holds its slot through its
 // download (a few seconds as a rule) and about 80 s more (probeTimeout,
-// keyframeTimeout and sheetTimeout: 10 s, 10 s and 60 s). By a simulation
-// of the line (scoped D2's, re-run in D2's round 2: first come, first
-// served, each waiter busy past videoSlotWait, 5 minutes; each account
-// sending its next such video as its last one ends or goes busy; a job of
-// its download and 80 s), about 5 accounts on a 1-slot host, or about 10
-// on a 2-slot one, keep the line about 5 minutes deep, their own videos
-// going busy at times too: nearly every other person's video, in every bot
-// of the process, waits most of its 5 minutes, and about half of them
-// (about two in five on 2 slots) are busy; about 8 accounts make about
-// three in four busy (about 16 on 2 slots, about two in three). Each
-// account sends about 11 an hour, within a sender's limits, and about 260
-// a day, its busy ones counted, past the template's 200 or so (the
-// README's figures), so round the clock each needs two bots' daily
-// budgets, or the 5 two more accounts. The plain case needs no one to mean
-// it: a busy public bot makes a quiet bot's videos in the same process
-// wait.
+// keyframeTimeout and sheetTimeout: 10 s, 10 s and 60 s). By two
+// simulations of the line (first come, first served, each waiter busy past
+// videoSlotWait, 5 minutes; each account sending its next such video as its
+// last one ends or goes busy; a job of its download and 80 s), about 5
+// accounts on a 1-slot host, or about 10 on a 2-slot one, keep the line
+// about 5 minutes deep, their own videos going busy at times too: nearly
+// every other person's video, in every bot of the process, waits most of
+// its 5 minutes, and about half of them (about two in five on 2 slots) are
+// busy; about 8 accounts make about two in three to three in four busy
+// (about 16 on 2 slots, about three in five to two in three), the two
+// simulations' range. Each account sends about 11 an hour, within a
+// sender's limits, and about 260 a day, its busy ones counted, past the
+// template's 200 or so (the README's figures), so round the clock each
+// needs two bots' daily budgets, or the 5 two more accounts. The plain case
+// needs no one to mean it: a busy public bot makes a quiet bot's videos in
+// the same process wait.
 //
 // A person's place is a try-take and adds no wait. The sender chats' wait
 // is on the line's own queue (videoLine.waiting): the line's lock is a
@@ -817,18 +817,17 @@ func newVideoJobDir(install string) (*videoJobDir, error) {
 // path the tools are given, once it checked that path names the file
 // written (os.Lstat, os.SameFile): one that does not, as when the job's
 // directory was swapped for another before the check, is an error, so the
-// job fails as a failed download does. The tools then open that path
-// themselves (passing them the open file is batch I's): what it names
-// could change after the check, but on Unix only by root or the bot's own
-// user, as the temp directory's path lets no one else change it
-// (videoTempRefused, D1 round 2's R2-2). On Windows os.SameFile reads the
-// path's file ID as it compares (an os.Lstat's is read lazily, by path):
-// it compares what is at the path then. There the job's directory, held by
-// Root.OpenRoot, can be renamed while it is held (it shares delete; the
-// jobs' directory, held by os.OpenRoot, cannot), and a directory put in
-// its place before the check is caught by it; that is safe, as the temp
-// directory (%TEMP%) is the user's own (D1 round 2's re-checks, their
-// Windows probes SW1 and ZZR2W).
+// job fails as a failed download does. The tools are given that path, not
+// the open file, and open it themselves: what it names could change after
+// the check, but on Unix only by root or the bot's own user, as the temp
+// directory's path lets no one else change it (videoTempRefused, D1 round
+// 2's R2-2). On Windows os.SameFile reads the path's file ID as it compares
+// (an os.Lstat's is read lazily, by path): it compares what is at the path
+// then. There the job's directory, held by Root.OpenRoot, can be renamed
+// while it is held (it shares delete; the jobs' directory, held by
+// os.OpenRoot, cannot), and a directory put in its place before the check
+// is caught by it; that is safe, as the temp directory (%TEMP%) is the
+// user's own (D1 round 2's re-checks, their Windows probes SW1 and ZZR2W).
 func (d *videoJobDir) write(data []byte) (string, error) {
 	if err := writeVideoFile(d.root, videoDownloadName, data); err != nil {
 		return "", err
@@ -890,13 +889,16 @@ func videoJobsReady(install string) error {
 
 // staleVideoJobAge is how long after it last changed a video job's
 // directory counts as stale (sweepStaleVideoJobs): far past the longest a
-// job keeps it, from just before its download through its render, each
-// step bounded by its timeout (the download's, the probe's and the
-// render's; the directory goes once the render returns), so the sweep
-// never takes the directory of a job still running, in this process or in
-// another of the install's that shares the temp directory. It is the
-// tolerance the other way too (videoJobYoung): a directory stamped more
-// than this ahead of the clock counts as stale.
+// job keeps it, from just before its download through its render, each step
+// bounded by its timeout (the download's, the probe's and the render's; the
+// directory goes once the render returns), so the sweep never takes the
+// directory of a job still running, in this process or in another of the
+// install's that shares the temp directory, unless the host's clock, which
+// the sweep goes by (videoJobsNow), steps more than this ahead, or back
+// (videoJobYoung), while the job runs: its video is then not watched
+// ("could not be processed"). It is the tolerance the other way too
+// (videoJobYoung): a directory stamped more than this ahead of the clock
+// counts as stale.
 const staleVideoJobAge = 30 * time.Minute
 
 // videoJobsNow is the time the sweep of stale video jobs' directories goes
@@ -2547,14 +2549,14 @@ const previewMaxScans = 3
 // previewQuality is the quality of a preview frame's re-encode (previewOf).
 const previewQuality = 85
 
-// notWatchedPicture uploads the picture of album item item, a video the
-// bot did not watch (decision 1), through the photo path's live checks
+// notWatchedPicture uploads the picture of album item item, a video the bot
+// did not watch (decision 1), through the photo path's live checks
 // (mediaItemLive before its download, beforeFetch, and before its upload,
 // beforeUpload, asked again as its upload's journal entry is written) and
 // its upload (uploadItemImage), asked its update's end (ctx) with that
-// check, and never within the limit on the bot's sheet
-// uploads (uploadLimited; batch D2's ruling 3, which took these pictures
-// out of it): Telegram's preview frame of it (its thumbnail), re-encoded
+// check, and never within the limit on the bot's sheet uploads
+// (uploadLimited; batch D2's ruling 3, which took these pictures out of
+// it): Telegram's preview frame of it (its thumbnail), re-encoded
 // (previewFrame), or, with none, or one whose download fails or that is no
 // baseline JPEG of at most previewEdge px a side, the bot's own
 // placeholder, which says nothing: the label says what it is.
@@ -2563,14 +2565,13 @@ const previewQuality = 85
 // album's downloads' context a photo's upload asks (uploadPhotoFromItem),
 // which the album's failure ends: so a picture whose item had begun when
 // its album failed is still uploaded, and deleted again with the album's
-// other uploads (uploadPhotoItems; blind D2's F5, left to batch I). A
-// preview frame is at most previewDownloadBytes (200 kB)
-// and the placeholder under 1 kB (553 bytes), and an album's video items
-// are prepared one at a time, so outside the limit the uploads in flight
-// grow by at most one for each album being prepared. So an item whose
-// sheet's wait for the limit ran out, or whose sheet's upload failed, gets
-// its picture with no second wait, and no sheet waits behind an album's
-// picture.
+// other uploads (uploadPhotoItems). A preview frame is at most
+// previewDownloadBytes (200 kB) and the placeholder under 1 kB (553 bytes),
+// and an album's video items are prepared one at a time, so outside the
+// limit the uploads in flight grow by at most one for each album being
+// prepared. So an item whose sheet's wait for the limit ran out, or whose
+// sheet's upload failed, gets its picture with no second wait, and no sheet
+// waits behind an album's picture.
 func (b *Bot) notWatchedPicture(ctx context.Context, row Message, item *models.Message) (string, error) {
 	if err := b.mediaItemLive(row, item.ID, beforeFetch); err != nil {
 		return "", err

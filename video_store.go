@@ -145,12 +145,14 @@ func (b *Bot) videoScope(k convKey) (string, []any) {
 // videoRootDir is the store's directory: b.videoRoot, or defaultVideoRoot.
 func (b *Bot) videoRootDir() string { return cmp.Or(b.videoRoot, defaultVideoRoot) }
 
-// openVideoStore opens the store's root, its links resolved (an operator may
-// make it a link to another disk: a symbolic link, which
+// openVideoStore opens the store's root, its links resolved (an operator
+// may make it a link to another disk: a symbolic link, which
 // filepath.EvalSymlinks resolves, or on Windows a junction too, which it
-// leaves as it is since Go 1.23), as an os.Root (openVideoStoreRoot), and
-// returns its resolved path too. create makes it first, mode 0700, when it
-// is missing; a missing root is fs.ErrNotExist otherwise.
+// leaves as it is since Go 1.23, though only as the root itself: one above
+// it fails the resolve, resolveVideoStoreRoot), as an os.Root
+// (openVideoStoreRoot), and returns its resolved path too. create makes it
+// first, mode 0700, when it is missing; a missing root is fs.ErrNotExist
+// otherwise.
 //
 // Once open, the root must be what videoStoreRootAt found at the resolved
 // path just before the open (os.SameFile), as openVideoJobsDir's must be
@@ -165,12 +167,14 @@ func (b *Bot) videoRootDir() string { return cmp.Or(b.videoRoot, defaultVideoRoo
 // is left to the next) and logs once, with the bot's prefix (HC2-42). A
 // root whose Stat fails once open (on Linux one its user may read but not
 // search) is refused with that Stat's own error, not as changed (scoped
-// L2, blind F2). What the check leaves open is the time between the
-// resolve and the check: a directory renamed into the root's place then,
-// or on Windows a junction put there, is taken as the root, as an
-// operator's would be; a symbolic link put there is refused, as the check's
-// os.Lstat sees the link itself. Only a writer of the root's parent (data/,
-// the operator's own) can do either (scoped I3, blind F3).
+// L2, blind F2). What the check leaves open is the time between the resolve
+// and the check: a directory renamed into the root's place then, or on
+// Windows a junction put there, is taken as the root, as an operator's
+// would be; a symbolic link put there is refused, as the check's os.Lstat
+// sees the link itself. Only a writer of the resolved root's parent, or of
+// a directory above it, can do either: data/ and the directories above it,
+// the operator's own, or, where the root is a link, those above the
+// directory it leads to.
 func (b *Bot) openVideoStore(create bool) (*os.Root, string, error) {
 	dir := b.videoRootDir()
 	if create {
@@ -241,7 +245,12 @@ var errVideoStoreChanged = errors.New("it changed as it was opened")
 // resolveVideoStoreRoot resolves the links of the video store's root's path
 // (filepath.EvalSymlinks): a variable, so a test can put something at the
 // resolved path just after, as a swap between the resolve and the check
-// would (openVideoStore).
+// would (openVideoStore). On Windows, since Go 1.23, it leaves a junction
+// as it is where the junction is the root itself, but fails where one is
+// above the root (data/, or a directory above it): the path is then not
+// found (ERROR_PATH_NOT_FOUND, an fs.ErrNotExist), so such a store never
+// opens: every save fails, and the sweeps and removals, which open it
+// without create, read it as missing.
 var resolveVideoStoreRoot = filepath.EvalSymlinks
 
 // openVideoStoreRoot opens the video store's root, once resolved and
@@ -318,7 +327,11 @@ func finiteVideo(p mediaProbe) bool {
 // expires the video block's retention_hours on, from the later of the
 // bot's clock and Telegram's (G1: a stamp that protects data). It is
 // linked to no row until linkVideoToMessage; a video left unlinked goes
-// with the sweep (A4). The file is written outside every lock.
+// with the sweep (A4). The file is written outside every lock. Its error
+// names the video's ref ("saving video v3 of chat ..."), but for a reserve
+// that failed before it gave one (the store would not open, its
+// conversation's highest ref could not be read, or every ref is used),
+// where the ref is empty.
 //
 // A video of a message deleted is refused (E2), with an error wrapping
 // errItemDeleted: one deleted already, before anything is reserved, so at
@@ -392,9 +405,11 @@ func (b *Bot) saveVideo(k convKey, tgMessageID int, kind string, data []byte, pr
 	return v, nil
 }
 
-// deletedAsSaved is the error of a save whose second look found its
-// message deleted (saveVideo): errItemDeleted, with failed, the failure
-// that came first, carried too where there was one (blind F5).
+// deletedAsSaved is the error of a save whose second look found its message
+// deleted (saveVideo): errItemDeleted, with failed, the failure that came
+// first, carried too where there was one, as "its save had failed too":
+// that failure may be the deletion's own doing (a write into the video's
+// directory the deletion had just removed) as well as the save's.
 func deletedAsSaved(failed error) error {
 	if failed == nil {
 		return errItemDeleted
@@ -476,19 +491,21 @@ const videoEvictChunk = 256
 // 114-141 ms; among 1,000 to 5,000, 1 eviction 2-5 ms, so most of the 8-18
 // ms is the SUM, which reads every live video. A save's evictions are
 // bounded by bytes, not by count: the store is within its cap before a
-// save, as each one evicts down to it or fails and drops its video (only a
-// drop that fails too leaves an excess, for the next save to evict besides
-// its own), so the excess is at most the save's own size, at most
-// maxVideoFileBytes (20 MiB), and the last victim may take the eviction
-// past it by less than its own size: a save evicts less than its size plus
-// one video, under 40 MiB. Their count
-// is what that holds: 20,000 evictions take a 20 MiB save after about
-// 20,000 videos of about 1 KiB each, the oldest (the blind review's probe
-// evicted 20,002 so, in 126 ms under videoRefMu), and 1,000 take videos of
-// about 21 KiB; 100,000 live videos within the cap means about 21 KiB each
-// on average. Only a flood of tiny clips reaches either, and then a save
-// of that size costs what is measured above (20,000 evictions, 114-141
-// ms). So the reads stay as they are: no index, no running total.
+// save, as each one evicts down to it or fails and drops its video, unless
+// a drop failed too or a save was cut short between its record and its
+// eviction (the process stopped or crashed then), either of which leaves an
+// excess for the next save to evict besides its own. Short of those, the
+// excess is at most the save's own size, at most maxVideoFileBytes
+// (20 MiB), and the last victim may take the eviction past it by less than
+// its own size: a save evicts less than its size plus one video, under
+// 40 MiB. Their count is what that holds: 20,000 evictions take a 20 MiB
+// save after about 20,000 videos of about 1 KiB each, the oldest (the blind
+// review's probe evicted 20,002 so, in 126 ms under videoRefMu), and 1,000
+// take videos of about 21 KiB; 100,000 live videos within the cap means
+// about 21 KiB each on average. Only a flood of tiny clips reaches either,
+// and then a save of that size costs what is measured above (20,000
+// evictions, 114-141 ms). So the reads stay as they are: no index, no
+// running total.
 func (b *Bot) evictForLocked(id uint) ([]Video, error) {
 	var total int64
 	if err := b.db.Model(&Video{}).Where("bot_id = ? AND path != ''", b.botID).
@@ -1053,7 +1070,14 @@ func (b *Bot) sweepVideoDirs() {
 
 // openSweptVideoStore is the store's root, opened for a step of the video
 // sweep (openVideoStore), or nil: a store with no root has nothing to
-// sweep, and one that will not open is logged, for the next sweep.
+// sweep, and one that will not open is logged, for the next sweep. Each
+// step that opens the store logs its own failure, so a store that will not
+// open can be logged several times a sweep: here, for sweepVideoDirs and
+// removeUnownedVideoDir; by the steps that remove videos' directories
+// (removeVideoDirs: the expired videos', those of deleted rows, the
+// unlinked), each time one has videos to remove; and again for each
+// stand-in bot the sweep of orphans runs those steps for
+// (sweepOrphanVideos).
 func (b *Bot) openSweptVideoStore() *os.Root {
 	root, _, err := b.openVideoStore(false)
 	if err != nil {
