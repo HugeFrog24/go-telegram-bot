@@ -568,14 +568,16 @@ const acceptedVersionsKey = "video.accept_tool_version"
 // names its tool. A tool that turns video off logs why, and, where vouching
 // for it would help, what that vouches for and the key to set; an accepted
 // one logs that the operator vouches for it; and an entry that accepts
-// nothing logs a warning where warnUnaccepting says (not one naming a build
-// no key accepts, which that build's off line explains). Its version reads
-// run under ctx, the process's run (resolveVideo): once the process has
-// stopped by a read's end, it returns ctx's error, and logs nothing for
-// that read, for a tool after it, or for the key.
+// nothing logs a warning where warnUnaccepting says (not one naming a
+// release below its branch's floor, a build with the LCEVC decoder, or a
+// build it cannot judge whose version holds an "@", which that build's
+// off line explains). Its version reads run under ctx, the process's run
+// (resolveVideo): once the process has stopped by a read's end, it
+// returns ctx's error, and logs nothing for that read, for a tool after
+// it, or for the key.
 func checkToolVersions(ctx context.Context, botID string, accepted []string) (bool, error) {
 	on := true
-	seen := map[string]bool{}     // the entries that accepted a tool's build, or that name one no key accepts (markNamed)
+	seen := map[string]bool{}     // the entries that accepted a tool's build, or that markNamed marked
 	passed := map[string]string{} // the version of each build that passed, and its tool
 	for _, tool := range []string{"ffmpeg", "ffprobe"} {
 		out, err := gateVersion(ctx, tool)
@@ -635,11 +637,14 @@ func neverNote(r toolRelease, accepted []string, seen map[string]bool, what stri
 	return " (" + acceptedVersionsKey + " vouches only for a build the bot cannot judge, never for " + what + ")"
 }
 
-// markNamed marks seen each entry of accepted that names r, a build no key
-// accepts (its version, alone or with libraries after an "@", as acceptKey
-// names them), and reports whether one did. Its off line says why such an
-// entry accepts nothing (neverNote's note, or acceptHint's for a version
-// holding an "@"), so warnUnaccepting does not warn of it.
+// markNamed marks seen each entry of accepted that names r (its version,
+// alone or with libraries after an "@", as acceptKey names them), and
+// reports whether one did. Its callers pass a release below its branch's
+// floor or a build with the LCEVC decoder (neverNote), and a build the
+// gate cannot judge whose version holds an "@" (checkToolVersions): no
+// entry accepts any of them, and the build's off line says why
+// (neverNote's note, or acceptHint's), so warnUnaccepting does not warn of
+// such an entry.
 func markNamed(r toolRelease, accepted []string, seen map[string]bool) bool {
 	found := false
 	for _, entry := range accepted {
@@ -652,8 +657,8 @@ func markNamed(r toolRelease, accepted []string, seen map[string]bool) bool {
 }
 
 // warnUnaccepting warns of what in accepted accepts nothing, given the
-// entries seen (each named a tool's build and accepted it, or named a
-// build no key accepts, which that tool's off line explains: markNamed),
+// entries seen (each named a tool's build and accepted it, or markNamed
+// marked it, as that tool's off line explains it),
 // the versions of the builds that passed the floor (passed, each with its
 // tool) and whether video came on: the whole key, when both tools pass
 // without it; else, beside an entry seen, each entry not seen: as naming a

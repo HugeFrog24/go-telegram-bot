@@ -826,6 +826,9 @@ func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- unders
 			[]string{atLine("ffmpeg", "8.1.3@libavformat=61.7.100"), below("ffprobe", "8.1.2") + neverBelow}, nil},
 		{"a version holding an @ named alone: off, no warning", tokens("8.1.3", "N-1-g0@x"), acceptedVersions{"N-1-g0@x"}, false,
 			[]string{atLineOf("ffprobe", "N-1-g0@x", "no upstream version number")}, nil},
+		{"a version holding an @ named beside a stale entry: off, the stale one warned", tokens("8.1.3", "N-1-g0@x"),
+			acceptedVersions{"N-1-g0@x", "9.9.9-junk"}, false, []string{atLineOf("ffprobe", "N-1-g0@x", "no upstream version number")},
+			[]string{stale("9.9.9-junk")}},
 		// A build with the LCEVC decoder (blind r3 #2): off whatever its
 		// version, and no key accepts it.
 		{"ffmpeg with the LCEVC decoder: off", built("ffmpeg", "8.1.3", "8.1.3"), nil, false, []string{lcevcLine("ffmpeg", "8.1.3")}, nil},
