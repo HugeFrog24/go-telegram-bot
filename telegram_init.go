@@ -33,8 +33,9 @@ const (
 )
 
 // errStartStopped is a bot's creation that the process's stop ended while
-// its Telegram init was being tried (initTelegramBot): the bot did not start,
-// and is not marked as one whose start failed (processBots.newBot).
+// its Telegram init was being tried (initTelegramBot), or before it, while
+// its video gate ran (errGateStopped, resolveVideo): the bot did not
+// start, and is not marked as one whose start failed (processBots.newBot).
 var errStartStopped = errors.New("the process stopped before the bot's Telegram init succeeded")
 
 // The Telegram init's server, its wait between attempts and its bound on

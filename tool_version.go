@@ -528,12 +528,17 @@ const acceptedVersionsKey = "video.accept_tool_version"
 // names its tool. A tool that turns video off logs why, and, where vouching
 // for it would help, what that vouches for and the key to set; an accepted
 // one logs that the operator vouches for it; and an entry that accepts
-// nothing logs a warning.
-func checkToolVersions(botID string, accepted []string) bool {
+// nothing logs a warning. Its version reads run under ctx, the process's
+// run (resolveVideo): once a stop has ended one, it returns ctx's error,
+// and logs nothing for that read, for a tool after it, or for the key.
+func checkToolVersions(ctx context.Context, botID string, accepted []string) (bool, error) {
 	on := true
 	seen := map[string]bool{} // the entries that name a tool's build
 	for _, tool := range []string{"ffmpeg", "ffprobe"} {
-		out, err := gateVersion(context.Background(), tool)
+		out, err := gateVersion(ctx, tool)
+		if ctx.Err() != nil {
+			return false, ctx.Err() // the process's stop, not the tool: no line
+		}
 		if err != nil {
 			InfoLogger.Printf("[%s] video: could not read the %s version (%v); video watching is off", botID, tool, err)
 			on = false
@@ -567,7 +572,7 @@ func checkToolVersions(botID string, accepted []string) bool {
 		}
 	}
 	warnUnaccepting(botID, accepted, seen, on)
-	return on
+	return on, nil
 }
 
 // neverNote is what the off line of r, a build no key accepts (a release

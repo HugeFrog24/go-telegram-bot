@@ -141,7 +141,15 @@ func videoGateBotExact(t *testing.T, db *gorm.DB, video *VideoConfig) *Bot {
 	}
 	prev := unsandboxedGrants.Load()
 	t.Cleanup(func() { unsandboxedGrants.Store(prev) })
-	b, err := NewBot(context.Background(), db, BotConfig{
+	b, err := NewBot(context.Background(), db, videoGateConfig(video), &MockClock{currentTime: time.Now()}, &MockTelegramClient{})
+	assert.NoError(t, err)
+	return b
+}
+
+// videoGateConfig is the config of the bot videoGateBotExact makes, its
+// video block video.
+func videoGateConfig(video *VideoConfig) BotConfig {
+	return BotConfig{
 		ID:              "video_gate_bot",
 		OwnerTelegramID: 1,
 		TelegramToken:   "test_token",
@@ -151,9 +159,7 @@ func videoGateBotExact(t *testing.T, db *gorm.DB, video *VideoConfig) *Bot {
 		Model:           "claude-haiku-4-5",
 		Active:          true,
 		Video:           video,
-	}, &MockClock{currentTime: time.Now()}, &MockTelegramClient{})
-	assert.NoError(t, err)
-	return b
+	}
 }
 
 // stubGate replaces the gate's Landlock probe and, when selfTest is not nil,

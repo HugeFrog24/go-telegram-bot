@@ -462,6 +462,11 @@ var (
 	gateVersion  = toolVersion
 )
 
+// errGateStopped is a bot's creation that the process's stop ended during
+// its video gate (resolveVideo): an errStartStopped, as the creation's
+// callers read it (processBots.newBot, logStartFailure).
+var errGateStopped = fmt.Errorf("%w (the video gate)", errStartStopped)
+
 // resolveVideo returns the defaulted video block when the feature can run:
 // the block is configured, both ffmpeg and ffprobe resolve to absolute paths
 // on PATH (lookupTool), the tools' limits can be set, no sandbox rule reaches
@@ -479,18 +484,22 @@ var (
 // the version check turned it off for. It also reports whether the gate let
 // the tools run without a whole sandbox for the process (unsandboxedGrants),
 // a grant that stays with the bot it turned video on for: NewBot gives it
-// back when the bot's creation fails after the gate (U-3).
-func resolveVideo(config *BotConfig, install string) (*VideoConfig, bool) {
+// back when the bot's creation fails after the gate (U-3). Every run of the
+// gate, its self-test's and its version reads', runs under ctx, the
+// process's run (NewBot's): the process's stop ends the run in progress
+// at once, and the gate then logs no failure, gives its grant back, and
+// returns errGateStopped, which ends the bot's creation.
+func resolveVideo(ctx context.Context, config *BotConfig, install string) (*VideoConfig, bool, error) {
 	if config.Video == nil {
-		return nil, false
+		return nil, false, nil
 	}
 	if err := videoRunnable(); err != nil {
 		InfoLogger.Printf("[%s] video: %v; video watching is off", config.ID, err)
-		return nil, false
+		return nil, false, nil
 	}
 	if err := videoJobsReady(install); err != nil {
 		InfoLogger.Printf("[%s] video: %v; video watching is off", config.ID, err)
-		return nil, false
+		return nil, false, nil
 	}
 	// Landlock before ABI 3 cannot deny truncation: no sandbox (Ruling 15).
 	abi, probeErr := gateSandbox()
@@ -510,31 +519,40 @@ func resolveVideo(config *BotConfig, install string) (*VideoConfig, bool) {
 		return true
 	}
 	if noSandbox != nil && !acceptUnsandboxed(noSandbox) {
-		return nil, false
+		return nil, false, nil
 	}
-	report, err := gateSelfTest(context.Background(), config.Video.FontFile, noSandbox == nil)
+	report, err := gateSelfTest(ctx, config.Video.FontFile, noSandbox == nil)
 	if noSandbox == nil && errors.Is(err, errTaskCapUnbound) {
 		// Only the check run can tell: the task cap is probed after the
 		// helper drops its capabilities (Ruling 19 item 4).
 		noSandbox = err
 		if !acceptUnsandboxed(err) {
-			return nil, false
+			return nil, false, nil
 		}
-		report, err = gateSelfTest(context.Background(), config.Video.FontFile, false)
+		report, err = gateSelfTest(ctx, config.Video.FontFile, false)
 	}
-	// A gate that turns video off after its grant takes the grant back.
-	off := func() (*VideoConfig, bool) {
+	// A gate that turns video off after its grant takes the grant back; so
+	// does one the process's stop ends (stopped), which ends the bot's
+	// creation too.
+	off := func(stopped error) (*VideoConfig, bool, error) {
 		if granted {
 			unsandboxedGrants.Add(-1) // this bot's video is off: its grant goes too
 		}
-		return nil, false
+		return nil, false, stopped
+	}
+	if ctx.Err() != nil {
+		return off(errGateStopped) // the stop ended the self-test: no failure to log
 	}
 	if err != nil {
 		InfoLogger.Printf("[%s] video: the ffmpeg self-test failed: %v, stderr %q; video watching is off", config.ID, err, toolStderr(err))
-		return off()
+		return off(nil)
 	}
-	if !checkToolVersions(config.ID, config.Video.AcceptToolVersion) {
-		return off()
+	on, err := checkToolVersions(ctx, config.ID, config.Video.AcceptToolVersion)
+	if err != nil {
+		return off(errGateStopped) // the stop ended a version read: checkToolVersions logged no failure
+	}
+	if !on {
+		return off(nil)
 	}
 	if noSandbox != nil {
 		// From the self-test's report, so every missing layer is named, not
@@ -545,7 +563,7 @@ func resolveVideo(config *BotConfig, install string) (*VideoConfig, bool) {
 	logSandbox(config.ID, noSandbox == nil, report)
 	logVideoJobs()
 	video := config.Video.withDefaults()
-	return &video, granted
+	return &video, granted, nil
 }
 
 // videoRunnable says why no tool can run for video at all, or returns nil.
@@ -642,7 +660,10 @@ func messageType(msg *models.Message) string {
 // the creation has succeeded, past its last step that can fail (the
 // Telegram init; with a client given, the database reads before it), a bot
 // whose gate turned video on logs "video watching on", once (F-9): a bot
-// whose init was refused, or ended by the process's stop, does not.
+// whose init was refused, or ended by the process's stop, does not. The
+// video gate runs under ctx too (resolveVideo): a stop during it ends the
+// creation at once, with errStartStopped (errGateStopped), the gate's grant
+// given back.
 func NewBot(ctx context.Context, db *gorm.DB, config BotConfig, clock Clock, tgClient TelegramClient) (_ *Bot, err error) {
 	var botEntry BotModel
 	err = db.Where("identifier = ?", config.ID).First(&botEntry).Error
@@ -689,7 +710,10 @@ func NewBot(ctx context.Context, db *gorm.DB, config BotConfig, clock Clock, tgC
 
 	anthropicClient := anthropic.NewClient(anthropicOptions(config)...)
 
-	video, granted := resolveVideo(&config, install)
+	video, granted, err := resolveVideo(ctx, &config, install)
+	if err != nil {
+		return nil, err // the process's stop ended the gate: the bot does not start
+	}
 	defer func() {
 		if err != nil && granted {
 			unsandboxedGrants.Add(-1) // the bot does not start: its gate's grant goes (U-3)
