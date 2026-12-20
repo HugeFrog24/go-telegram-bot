@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -50,20 +51,77 @@ func TestAlbum_AFirstRowStoreThatPanicsBlocksNoFlush(t *testing.T) { //NOSONAR g
 }
 
 // A stop whose wait for a running deferred rerun gives up leaves no
-// goroutine waiting behind it, however many times it gives up: no stack of
-// the process's goroutines holds waitWithin once twenty waits gave up (I-12:
-// the process's whole goroutine count, which other tests' goroutines move,
-// is not counted).
+// goroutine waiting behind it, however many times it gives up. Every
+// goroutine's stack is dumped before twenty waits give up and again after:
+// no goroutine is new in the second (by its id) that either the test's own
+// goroutine started (a wait's go statement, waitWithin's own or a helper's
+// in any file) or that has a frame in restarts.go (a timer's func a wait
+// armed: time.AfterFunc starts its goroutine, not the test). Other tests'
+// goroutines do not count. None of them was started by this test's
+// goroutine, and the only goroutine of restarts.go that may start meanwhile
+// is a deferred rerun's (deferRestart's func), which this test's bot never
+// arms. So, unlike the process's whole goroutine count, which other tests'
+// goroutines move (I-12), only a wait's leak trips the check, and a leak
+// through a helper or a timer's func, whose stack names no waitWithin,
+// still does (R2-2: the scoped I3 review's F-1, the blind review's #2).
 func TestRestart_AWaitThatGivesUpLeavesNoGoroutine(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	b, _ := historyTestBot(t, nil)
 	b.deferredRuns.Add(1) // a rerun running, past the stop's deadline
+	before, self := goroutineStacks()
 	for range 20 {
 		assert.False(t, waitWithin(&b.deferredRuns, time.Millisecond))
 	}
-	time.Sleep(50 * time.Millisecond)
-	buf := make([]byte, 1<<20)
-	buf = buf[:runtime.Stack(buf, true)]
-	assert.Equal(t, 0, strings.Count(string(buf), "waitWithin"), "no goroutine of a wait is left")
+	time.Sleep(50 * time.Millisecond) // a timer's func a wait armed has started by now
+	after, _ := goroutineStacks()
+	var left []string
+	for id, stack := range after {
+		if _, there := before[id]; there {
+			continue
+		}
+		if startedBy(stack, self) || (framesIn(stack, "restarts.go") && !strings.Contains(stack, ".deferRestart.func")) {
+			left = append(left, stack)
+		}
+	}
+	assert.Empty(t, left, "no goroutine of a wait is left")
 	b.deferredRuns.Done()
 	assert.True(t, waitWithin(&b.deferredRuns, time.Second), "done: the wait returns at once")
+}
+
+// goroutineStacks is the stack of every goroutine of the process, by the
+// goroutine's id, and the id of the calling goroutine, whose stack
+// runtime.Stack writes first.
+func goroutineStacks() (stacks map[string]string, self string) {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	stacks = map[string]string{}
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		f := strings.Fields(g)
+		if len(f) < 2 || f[0] != "goroutine" {
+			continue
+		}
+		if self == "" {
+			self = f[1]
+		}
+		stacks[f[1]] = g
+	}
+	return stacks, self
+}
+
+// startedBy reports whether stack is that of a goroutine that goroutine id
+// started (its "created by ... in goroutine id" line).
+func startedBy(stack, id string) bool {
+	return regexp.MustCompile(`(?m)^created by \S+ in goroutine ` + regexp.QuoteMeta(id) + `$`).MatchString(stack)
+}
+
+// framesIn reports whether a frame of stack, or the line that started it,
+// is in file.
+func framesIn(stack, file string) bool {
+	return regexp.MustCompile(`[/\\]` + regexp.QuoteMeta(file) + `:\d+`).MatchString(stack)
 }
