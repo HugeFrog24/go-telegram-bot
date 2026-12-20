@@ -413,7 +413,7 @@ func TestRunTurn_StoppedPartialIsFiledWhereTheContextEnded(t *testing.T) { //NOS
 	b.runTurn(turn, turnCtx, req, func(ctx context.Context, out replyOutput) (string, error) {
 		b.snapshotForTurn(turn, b.getOrCreateChatMemory(chatKey(chatID)))
 		out.onProgress("Partial answer")
-		waitDraftShown(t, b, turn)
+		waitDraftShown(t, b, turn, out, "Partial answer")
 		late = storeUserText(t, b, chatID, "arrived during the turn")
 		require.True(t, b.stopTurn(chatKey(chatID), int(turn.seq)))
 		<-ctx.Done()

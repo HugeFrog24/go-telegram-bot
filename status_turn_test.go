@@ -106,16 +106,21 @@ func (r *turnTelegram) waitSend(t *testing.T, text string) {
 	}, 5*time.Second, 2*time.Millisecond, "expected a send of %q", text)
 }
 
-// waitDraftShown waits until the turn's draft has reached Telegram. The draft
-// marks the turn committed only after it has recorded the text as shown, so
-// from here on the turn's partial is that text.
-func waitDraftShown(t *testing.T, b *Bot, turn *chatTurn) {
+// waitDraftShown waits until text is on screen as the turn's draft: until
+// out's partial (the text the draft stream records as shown once its
+// SendMessageDraft call has returned, markShown) is text, the turn
+// committed by then. The turn is marked committed (handDraft) before that
+// call goes out, so committed alone does not mean the text is shown (R2-1).
+// From here on the turn's partial is text, which a stop sends
+// (deliverStoppedTurn).
+func waitDraftShown(t *testing.T, b *Bot, turn *chatTurn, out replyOutput, text string) {
 	t.Helper()
 	require.Eventually(t, func() bool {
 		b.turnsMu.Lock()
-		defer b.turnsMu.Unlock()
-		return turn.committed
-	}, 5*time.Second, 2*time.Millisecond, "expected the draft to reach Telegram")
+		committed := turn.committed
+		b.turnsMu.Unlock()
+		return committed && out.partial() == text
+	}, 5*time.Second, 2*time.Millisecond, "expected the draft %q on screen", text)
 }
 
 // setupNotesTurn builds a bot with progress notes on or off, 20 ms status
@@ -422,7 +427,7 @@ func TestRunTurn_StopDeletesStatusBeforePartial(t *testing.T) { //NOSONAR go:S10
 		sinks.onNote("Checking the docs")
 		rec.waitSend(t, "Checking the docs")
 		sinks.onProgress("Partial answer")
-		waitDraftShown(t, b, turn)
+		waitDraftShown(t, b, turn, out, "Partial answer")
 
 		require.True(t, b.stopTurn(chatKey(123), int(turn.seq)))
 		<-ctx.Done()
@@ -447,7 +452,7 @@ func TestRunTurn_StopAfterTextNoteSendsNoPartial(t *testing.T) { //NOSONAR go:S1
 		// A short text block streams into the draft, then a tool call makes it
 		// a note: the assembler hands it over and redraws the draft without it.
 		sinks.onProgress("Let me check")
-		waitDraftShown(t, b, turn)
+		waitDraftShown(t, b, turn, out, "Let me check")
 		sinks.onNote("Let me check")
 		sinks.onProgress("")
 		rec.waitSend(t, "Let me check")

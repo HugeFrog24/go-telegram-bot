@@ -183,7 +183,7 @@ func TestTelegramClient_EachLineThatLogsACallsErrorWritesItAsLoggedErrorDoes(t *
 		{"deliverStoppedTurn", "", "sending stopped partial to chat 789: ", 0, captureErrorsLocked, func(t *testing.T, b *Bot, tg *telegramStub) {
 			pageTurn(t, b.config.ID, pageErr(t, b, tg), true, func(ctx context.Context, h *Bot, turn *chatTurn, out replyOutput) (string, error) {
 				out.onProgress("Partial answer")
-				waitDraftShown(t, h, turn)
+				waitDraftShown(t, h, turn, out, "Partial answer")
 				require.True(t, h.stopTurn(chatKey(789), int(turn.seq)))
 				<-ctx.Done()
 				return "", ctx.Err()
