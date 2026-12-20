@@ -69,7 +69,7 @@ func TestDeleted_AMixedTurnRestartsWithoutTheDeletedMessage(t *testing.T) { //NO
 // R9: the mixed turn has shown its answer already: it finishes, its reply
 // set aside, out of memory and every later request.
 func TestDeleted_AShownMixedTurnSetsItsReplyAside(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	stub, open := newGatedAnthropicStub(t, evStream(evTextBlock(0, "PART ONE about 4111"), evTextBlock(1, "PART TWO"), evMessageEnd("end_turn")), 4)
+	stub, open := newGatedAnthropicStub(t, answerStream("PART ONE about 4111", "PART TWO"), firstPartOut)
 	b, tg := historyTestBot(t, stub)
 	b.config.DebounceMs = int(bufferOnly / time.Millisecond)
 	b.handleUpdate(context.Background(), nil, businessText("bc1", 5, customer, "SECRET: my card is 4111"))
@@ -226,7 +226,7 @@ func TestDeleted_ADeletionElsewhereDoesNotSetAsideAShownReply(t *testing.T) { //
 	first.numberFiles = true
 	b, _ := historyTestBot(t, first)
 	photoThenTypo(t, b, first)
-	stub, open := newGatedAnthropicStub(t, evStream(evTextBlock(0, "PART ONE"), evTextBlock(1, "PART TWO"), evMessageEnd("end_turn")), 4)
+	stub, open := newGatedAnthropicStub(t, answerStream("PART ONE", "PART TWO"), firstPartOut)
 	useAnthropicStub(b, stub)
 	mock := b.tgBot.(*MockTelegramClient)
 	var sends atomic.Int32

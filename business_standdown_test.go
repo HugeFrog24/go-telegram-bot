@@ -101,7 +101,7 @@ func TestStandDown_AnOwnerReplyWhileATurnRunsUnshown(t *testing.T) { //NOSONAR g
 // R5: the owner answers after the bot's reply has started to appear: the
 // bot's turn finishes, as the customer has seen part of it.
 func TestStandDown_AnOwnerReplyAfterTheTurnShowedSomething(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	stub, open := newGatedAnthropicStub(t, evStream(evTextBlock(0, "PART ONE"), evTextBlock(1, "PART TWO"), evMessageEnd("end_turn")), 4)
+	stub, open := newGatedAnthropicStub(t, answerStream("PART ONE", "PART TWO"), firstPartOut)
 	b, tg := historyTestBot(t, stub)
 	done := make(chan struct{})
 	go func() {
@@ -213,7 +213,8 @@ func TestStandDown_TurnedOffTheBotAnswersToo(t *testing.T) { //NOSONAR go:S100 -
 // for its turn behind the running one, gives up: it is answered by the
 // owner's reply, and never reaches the model.
 func TestStandDown_MediaWaitingBeforeTheOwnersReplyGivesUp(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	stub, open := newGatedAnthropicStub(t, evStream(evTextBlock(0, "PART ONE"), evMessageEnd("end_turn")), 4)
+	// The break ends the reply's run: it is shown while the turn still runs.
+	stub, open := newGatedAnthropicStub(t, evStream(evTextBlock(0, "PART ONE"), evPartBreak(1), evMessageEnd("end_turn")), firstPartOut)
 	b, tg := historyTestBot(t, stub)
 	b.config.MessagePerHour, b.config.MessagePerDay = 1000, 10000
 	done := make(chan struct{}, 2)
@@ -273,7 +274,7 @@ func TestConfig_BusinessAnswerAfterOwnerReply(t *testing.T) { //NOSONAR go:S100 
 // from before the owner's reply, was answered by that reply: it does not
 // run once the turn is done.
 func TestStandDown_WorkCollectedBeforeTheOwnersReplyDoesNotRun(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	stub, open := newGatedAnthropicStub(t, evStream(evTextBlock(0, "PART ONE"), evTextBlock(1, "PART TWO"), evMessageEnd("end_turn")), 4)
+	stub, open := newGatedAnthropicStub(t, answerStream("PART ONE", "PART TWO"), firstPartOut)
 	b, tg := historyTestBot(t, stub)
 	b.config.MessagePerHour, b.config.MessagePerDay = 1000, 10000
 	logged := captureInfo(t)

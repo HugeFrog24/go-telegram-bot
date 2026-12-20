@@ -229,7 +229,7 @@ func TestBusiness_ADisableDropsABufferedAlbum(t *testing.T) { //NOSONAR go:S100 
 func TestBusiness_ADisableDropsACollectedRerun(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	// The first answer block goes out before the stream holds, so the turn
 	// is committed and later text is collected behind it.
-	stub, open := newGatedAnthropicStub(t, evStream(evTextBlock(0, "PART ONE"), evTextBlock(1, "PART TWO"), evMessageEnd("end_turn")), 4)
+	stub, open := newGatedAnthropicStub(t, answerStream("PART ONE", "PART TWO"), firstPartOut)
 	b, tg := historyTestBot(t, stub)
 	b.config.MessagePerHour, b.config.MessagePerDay = 1000, 10000
 	done := make(chan struct{})

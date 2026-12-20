@@ -141,12 +141,8 @@ func TestRespondToChat_LateFlushForAnsweredMessageCallsNoModel(t *testing.T) { /
 // message, so the request ends with it, not with the reply the first turn
 // stored after it arrived.
 func TestRespondToChat_CollectedMessageIsAnsweredAfterTheReply(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	events := evStream(
-		evTextBlock(0, "First part."),
-		evTextBlock(1, "Second part."),
-		evMessageEnd("end_turn"),
-	)
-	stub, open := newGatedAnthropicStub(t, events, 4) // message_start and the first text block
+	events := answerStream("First part.", "Second part.")
+	stub, open := newGatedAnthropicStub(t, events, firstPartOut) // message_start, the first text block and the break
 	b, _ := historyTestBot(t, stub)
 	const chatID = int64(778)
 	storeUserText(t, b, chatID, "tell me about the farm")

@@ -120,7 +120,7 @@ func TestHandleUpdate_MediaNeverTakesOverAnotherPersonsWaitingText(t *testing.T)
 // batch, ahead of the waiting sticker: the batch gets its own request, then
 // the sticker gets one holding no text it did not bring.
 func TestEndTurn_HandsTheChatToCollectedTextBeforeWaitingMedia(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	stub, open := newGatedAnthropicStub(t, splitAnswer(), 4) // message_start and the first text block
+	stub, open := newGatedAnthropicStub(t, splitAnswer(), firstPartOut) // message_start, the first text block and the break
 	b, tg := setupBotForTest(t, ownerChat)
 	useAnthropicStub(b, stub)
 	oneConnection(t, b)

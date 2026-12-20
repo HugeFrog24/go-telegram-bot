@@ -110,11 +110,16 @@ func replyRows(t *testing.T, b *Bot, chatID int64) []Message {
 	return rows
 }
 
-// answerStream is a model answer of one text block per text.
+// answerStream is a model answer in one part per text: a text block each,
+// the second and later each after a part break (evPartBreak), so each is a
+// run of its own, a segment of its own.
 func answerStream(texts ...string) []string {
 	var parts [][]string
 	for i, text := range texts {
-		parts = append(parts, evTextBlock(i, text))
+		if i > 0 {
+			parts = append(parts, evPartBreak(2*i-1))
+		}
+		parts = append(parts, evTextBlock(2*i, text))
 	}
 	return evStream(append(parts, evMessageEnd("end_turn"))...)
 }
@@ -528,7 +533,7 @@ func TestDelivery_AnErrorReplyGoesOutAfterALostPart(t *testing.T) { //NOSONAR go
 		t.Run(fmt.Sprintf("after %q", before), func(t *testing.T) {
 			blocks := [][]string{evTextBlock(0, "Step 2: tap Confirm.")}
 			if before != "" {
-				blocks = [][]string{evTextBlock(0, before), evTextBlock(1, "Step 2: tap Confirm.")}
+				blocks = [][]string{evTextBlock(0, before), evPartBreak(1), evTextBlock(2, "Step 2: tap Confirm.")}
 			}
 			b, _ := historyTestBot(t, newAnthropicStub(t, append(evStream(blocks...), overloaded)))
 			sends := installSends(b.tgBot.(*MockTelegramClient), func(_ int, text string) error {

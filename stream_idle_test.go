@@ -86,7 +86,7 @@ func TestTurn_AStalledStreamEndsTheTurn(t *testing.T) { //NOSONAR go:S100 -- und
 // the stream's own loop, and a slow send (here 700 ms, the idle timeout
 // 300 ms) is not the model going silent: the reply goes out whole.
 func TestTurn_ASlowSegmentSendIsNotASilentModel(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	stub, open := newGatedAnthropicStub(t, answerStream("Step 1: open the map.", "Step 2: tap Confirm."), 4)
+	stub, open := newGatedAnthropicStub(t, answerStream("Step 1: open the map.", "Step 2: tap Confirm."), firstPartOut)
 	b, _ := historyTestBot(t, stub)
 	b.streamIdle = 300 * time.Millisecond
 	var once sync.Once

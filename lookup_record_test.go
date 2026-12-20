@@ -2036,10 +2036,10 @@ func TestLookupRecord_SR2_ADisableMidAnswerAfterALookupKeepsTheRecord(t *testing
 	s := &srStub{
 		streams: [][]string{
 			callsOf("a", viewFramesToolName, frameAt("v1", 1, 1, 1)),
-			evStream(evTextBlock(0, "A cat sits."), evTextBlock(1, "never sent"), evMessageEnd("end_turn")),
+			answerStream("A cat sits.", "never sent"),
 		},
 		hold:  1,
-		split: 4, // message_start and the whole first text block
+		split: firstPartOut, // message_start, the whole first text block and the break
 	}
 	b, _ := srBot(t, shopChat, s)
 	_ = captureErrors(t)

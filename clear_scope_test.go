@@ -105,16 +105,17 @@ func startCommittedTurn(t *testing.T, b *Bot, chatID int64) (*chatTurn, chan str
 	return running, done
 }
 
-// splitAnswer is a reply in two segments, the second held by a gated stub.
+// splitAnswer is a reply in two segments, the second held by a gated stub
+// (split at firstPartOut): two runs of text, a part break between them.
 func splitAnswer() []string {
-	return evStream(evTextBlock(0, "First part."), evTextBlock(1, "Second part."), evMessageEnd("end_turn"))
+	return evStream(evTextBlock(0, "First part."), evPartBreak(1), evTextBlock(2, "Second part."), evMessageEnd("end_turn"))
 }
 
 // Blind finding 2 inverted: Mallory's bare /clear in a group takes only her own
 // messages. Alice's running answer goes on and is delivered, Alice's waiting
 // batch still runs, and Alice's rows and the bot's replies stay.
 func TestClear_GroupMemberClearsOnlyTheirOwnMessages(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	stub, open := newGatedAnthropicStub(t, splitAnswer(), 4)
+	stub, open := newGatedAnthropicStub(t, splitAnswer(), firstPartOut)
 	b, tg := setupBotForTest(t, 123)
 	useAnthropicStub(b, stub)
 	oneConnection(t, b)
@@ -221,7 +222,7 @@ func TestJoinConversation_SendersClearDuringTheJoinEndsIt(t *testing.T) { //NOSO
 // An admin's bare /clear in a group, with the :any scope, is the full clear:
 // every row goes, the running turn ends silently, the waiting batch is dropped.
 func TestClear_AnyScopeInAGroupClearsEveryone(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	stub, open := newGatedAnthropicStub(t, splitAnswer(), 4)
+	stub, open := newGatedAnthropicStub(t, splitAnswer(), firstPartOut)
 	b, tg := setupBotForTest(t, 123)
 	useAnthropicStub(b, stub)
 	oneConnection(t, b)
@@ -456,16 +457,16 @@ func TestJoinConversation_AFailedWriteIsNotAJoin(t *testing.T) { //NOSONAR go:S1
 }
 
 // pinStream is a reply in two segments, the second quoting what the user
-// asked the bot to keep.
+// asked the bot to keep: two runs of text, a part break between them.
 func pinStream() []string {
-	return evStream(evTextBlock(0, "Noted,"), evTextBlock(1, "your PIN is 9876."), evMessageEnd("end_turn"))
+	return evStream(evTextBlock(0, "Noted,"), evPartBreak(1), evTextBlock(2, "your PIN is 9876."), evMessageEnd("end_turn"))
 }
 
 // Scoped (b) inverted: Mallory's bare /clear lands while her own turn, which
 // answers only her message, is streaming: the turn is cancelled silently, its
 // reply is neither finished, nor stored, nor in the next request.
 func TestClear_OwnClearStopsTheTurnAnsweringOnlyThem(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	stub, open := newGatedAnthropicStub(t, pinStream(), 4)
+	stub, open := newGatedAnthropicStub(t, pinStream(), firstPartOut)
 	b, tg := setupBotForTest(t, 123)
 	useAnthropicStub(b, stub)
 	oneConnection(t, b)
@@ -493,7 +494,7 @@ func TestClear_OwnClearStopsTheTurnAnsweringOnlyThem(t *testing.T) { //NOSONAR g
 // her messages: Alice gets her answer, but the reply, which read Mallory's
 // message, is stored aside: never in memory or a later request.
 func TestClear_OwnClearKeepsAMixedCommittedReplyAside(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	stub, open := newGatedAnthropicStub(t, pinStream(), 4)
+	stub, open := newGatedAnthropicStub(t, pinStream(), firstPartOut)
 	b, tg := setupBotForTest(t, 123)
 	useAnthropicStub(b, stub)
 	oneConnection(t, b)
@@ -585,7 +586,7 @@ func TestClear_OwnClearDropsABatchOfOnlyTheirMessages(t *testing.T) { //NOSONAR 
 // Mallory's flush collected behind her own turn goes with her clear: the
 // cancelled turn hands the chat to nothing.
 func TestClear_OwnClearDropsTheirCollectedFlush(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	stub, open := newGatedAnthropicStub(t, pinStream(), 4)
+	stub, open := newGatedAnthropicStub(t, pinStream(), firstPartOut)
 	b, tg := setupBotForTest(t, 123)
 	useAnthropicStub(b, stub)
 	oneConnection(t, b)

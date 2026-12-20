@@ -110,7 +110,7 @@ func TestHandReply_ItsDeletionAfterABotReplyAnswersWhatThatReplyDidNot(t *testin
 // its reply when the hand reply is deleted. That turn finishes, and answers
 // Q2 alone: Q1 is answered by a request of its own.
 func TestHandReply_ItsDeletionWhileALaterQuestionsReplyIsShown(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	stub, open := newGatedAnthropicStub(t, evStream(evTextBlock(0, "PART ONE"), evTextBlock(1, "PART TWO"), evMessageEnd("end_turn")), 4)
+	stub, open := newGatedAnthropicStub(t, answerStream("PART ONE", "PART TWO"), firstPartOut)
 	b, tg := historyTestBot(t, stub)
 	b.config.DebounceMs = int(bufferOnly / time.Millisecond)
 	b.handleUpdate(context.Background(), nil, businessText("bc1", 80, customer, "CUSTOMER Q1: price?"))

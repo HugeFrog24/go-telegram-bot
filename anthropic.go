@@ -348,7 +348,7 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 				// restart committed stays in the reply, and the restarted
 				// call, which no longer sees it, may write it again. A
 				// response commits text ahead of a tool call with notes off
-				// (every text block is answer), and with notes on too when
+				// (every run of text is answer), and with notes on too when
 				// the text is longer than a note (maxTextNoteRunes); nothing
 				// takes it back, as it may be on the user's screen or sent
 				// already. The same holds for the text of the steps a
@@ -1237,8 +1237,9 @@ func thinkingParamFromConfig(mode, display string) (anthropic.BetaThinkingConfig
 
 // streamMessages runs one streaming request and reports what it finds to the
 // turn's reply assembler: each block start, each text delta of a text block,
-// and the finished text of text and thinking blocks. The assembler decides what
-// is answer and what is a progress note; this function logs every block either
+// the finished text of text and thinking blocks, and the end of a stream that
+// ended before its response did (streamCut). The assembler decides what is
+// answer and what is a progress note; this function logs every block either
 // way.
 //
 // A response that goes silent for longer than b.streamIdle ends with
@@ -1373,6 +1374,10 @@ func (b *Bot) streamMessages(ctx context.Context, params anthropic.BetaMessageNe
 	}
 
 	if err := stream.Err(); err != nil {
+		// The response ends here unfinished: so does its run of text, with
+		// the blocks that finished; a text block still streaming is no part
+		// of it.
+		a.streamCut()
 		switch cause := context.Cause(ctx); {
 		case errors.Is(cause, errStreamIdle):
 			return message, fmt.Errorf("%w for %v: %w", errStreamIdle, b.streamIdle, err)

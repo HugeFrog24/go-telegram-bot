@@ -110,7 +110,7 @@ func TestDeleted_ABotReplyAloneLeaves(t *testing.T) { //NOSONAR go:S100 -- under
 // R2: deleting one message of a reply sent as several (one per answer
 // block) takes the whole reply.
 func TestDeleted_ASecondSegmentTakesTheWholeReply(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	stub := newAnthropicStub(t, evStream(evTextBlock(0, "PART ONE"), evTextBlock(1, "PART TWO"), evMessageEnd("end_turn")))
+	stub := newAnthropicStub(t, answerStream("PART ONE", "PART TWO"))
 	b, _ := historyTestBot(t, stub)
 	numberSends(b.tgBot.(*MockTelegramClient))
 	b.handleUpdate(context.Background(), nil, businessText("bc1", 10, customer, "tell me twice"))

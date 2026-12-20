@@ -215,7 +215,7 @@ func TestStandDown_AnAlbumStandsDownByItsLowestItem(t *testing.T) { //NOSONAR go
 // behind a turn that shows its answer, still runs once that turn is done,
 // though the reply was handled after it.
 func TestStandDown_ALaterMessageCollectedBehindATurnStillRuns(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	stub, open := newGatedAnthropicStub(t, evStream(evTextBlock(0, "PART ONE"), evTextBlock(1, "PART TWO"), evMessageEnd("end_turn")), 4)
+	stub, open := newGatedAnthropicStub(t, answerStream("PART ONE", "PART TWO"), firstPartOut)
 	b, tg := historyTestBot(t, stub)
 	b.config.MessagePerHour, b.config.MessagePerDay = 1000, 10000
 	done := make(chan struct{})

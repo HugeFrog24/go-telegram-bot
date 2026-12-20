@@ -360,7 +360,7 @@ func jsonEscaped(t *testing.T, s string) string {
 // running turn does not starve it: when that turn ends, the voice turn goes
 // next, and the text collected meanwhile runs after it.
 func TestVoice_SteadyTextDoesNotStarveIt(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	stub, open := newGatedAnthropicStub(t, splitAnswer(), 4)
+	stub, open := newGatedAnthropicStub(t, splitAnswer(), firstPartOut)
 	b, tg := setupBotForTest(t, 123)
 	useAnthropicStub(b, stub)
 	oneConnection(t, b)
@@ -473,7 +473,7 @@ func TestSticker_SendersTextWhileItWaitsFoldsIntoItsTurn(t *testing.T) { //NOSON
 // with its ticket below what was answered meanwhile: its turn reads that
 // reply, and its own row is marked answered.
 func TestSticker_AnsweredAfterTextAnsweredWhileItWaited(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	stub, open := newGatedAnthropicStub(t, splitAnswer(), 4)
+	stub, open := newGatedAnthropicStub(t, splitAnswer(), firstPartOut)
 	b, tg := setupBotForTest(t, 123)
 	useAnthropicStub(b, stub)
 	oneConnection(t, b)
@@ -615,7 +615,7 @@ func TestSticker_DoesNotFoldOverAnotherSendersText(t *testing.T) { //NOSONAR go:
 	} {
 		thread, asker := tc.thread, tc.asker
 		t.Run(name, func(t *testing.T) {
-			stub, open := newGatedAnthropicStub(t, splitAnswer(), 4)
+			stub, open := newGatedAnthropicStub(t, splitAnswer(), firstPartOut)
 			b, tg := setupBotForTest(t, 123)
 			b.config.MessagePerHour, b.config.MessagePerDay = 1000, 10000
 			useAnthropicStub(b, stub)

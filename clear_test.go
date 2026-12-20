@@ -89,8 +89,8 @@ func TestClear_BetweenRegisterAndSnapshotCancelsTheTurnSilently(t *testing.T) { 
 // ends silently: nothing sent after the confirmation, nothing filed, and the
 // flush collected behind it does not rerun.
 func TestClear_DuringTheModelCallDropsTheTurn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	events := evStream(evTextBlock(0, "First part."), evTextBlock(1, "Second part."), evMessageEnd("end_turn"))
-	stub, open := newGatedAnthropicStub(t, events, 4) // message_start and the first text block
+	events := answerStream("First part.", "Second part.")
+	stub, open := newGatedAnthropicStub(t, events, firstPartOut) // message_start, the first text block and the break
 	b, tg := setupBotForTest(t, 123)
 	useAnthropicStub(b, stub)
 	oneConnection(t, b)

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anthropics/anthropic-sdk-go/v2"
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 	"github.com/stretchr/testify/assert"
@@ -116,6 +117,7 @@ func TestTelegramClient_EachLineThatLogsACallsErrorWritesItAsLoggedErrorDoes(t *
 			a.botID = b.config.ID
 			rec.segmentErr = pageErr(t, b, tg)
 			a.textDone("Hi")
+			a.responseEnd(anthropic.BetaStopReasonEndTurn)
 		}},
 		{"previewFrame", "getFile", "its preview frame is not used (", 0, captureInfoLocked, func(t *testing.T, b *Bot, _ *telegramStub) {
 			item := &models.Message{ID: 3, Video: &models.Video{FileID: "v_lines", Thumbnail: &models.PhotoSize{FileID: "thumb_lines"}}}

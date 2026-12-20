@@ -241,8 +241,9 @@ func (d *draftStream) close() {
 
 // replyOutput is the sink a turn writes into. Two implementations: a draft
 // that grows in place and becomes one final message, or the original
-// one-message-per-text-block segments. With progress notes on, either one
-// also drives the turn's status line; see withStatus.
+// segments, one message for each run of answer text (replyAssembler). With
+// progress notes on, either one also drives the turn's status line; see
+// withStatus.
 type replyOutput struct {
 	onSegment  func(string) error
 	onProgress func(string)

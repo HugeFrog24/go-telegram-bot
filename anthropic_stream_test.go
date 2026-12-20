@@ -97,6 +97,22 @@ func evToolUseBlock(index int, id, name, inputJSON string) []string {
 	}
 }
 
+// evPartBreak is a block that parts a reply's text in two: an empty redacted
+// thinking block, which shows nothing and is no note. Text blocks that follow
+// one another are one run, one segment (replyAssembler); a reply in several
+// parts has a block of another kind between them.
+func evPartBreak(index int) []string {
+	return []string{
+		evBlockStart(index, `{"type":"redacted_thinking","data":"cmVkYWN0ZWQ="}`),
+		evBlockStop(index),
+	}
+}
+
+// firstPartOut is a gated stream's split (newGatedAnthropicStub) at which
+// the first part of a reply in parts has gone out: message_start, the
+// first text block's three events and the break's start, which ends its run.
+const firstPartOut = 5
+
 func evStream(parts ...[]string) []string {
 	events := []string{evMessageStart()}
 	for _, p := range parts {

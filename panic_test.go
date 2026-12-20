@@ -123,7 +123,7 @@ func TestFlushIntake_PanicInTheTimerIsRecovered(t *testing.T) { //NOSONAR go:S10
 // The same for a collected flush that the ending turn hands the chat to, on
 // a goroutine of its own.
 func TestEndTurn_PanicInTheHandedOverTurnIsRecovered(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	stub, open := newGatedAnthropicStub(t, splitAnswer(), 4)
+	stub, open := newGatedAnthropicStub(t, splitAnswer(), firstPartOut)
 	b, tg := setupBotForTest(t, 123)
 	useAnthropicStub(b, stub)
 	oneConnection(t, b)

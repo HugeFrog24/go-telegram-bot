@@ -130,7 +130,7 @@ func TestTombstone_ADeletionBeforeAnOwnerMessage(t *testing.T) { //NOSONAR go:S1
 // segment mode the reply is filed once its last segment is out): the
 // reply's row finds the deletion, and goes.
 func TestTombstone_ADeletionOfAReplyBeforeItIsFiled(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	stub, open := newGatedAnthropicStub(t, evStream(evTextBlock(0, "PART ONE"), evTextBlock(1, "PART TWO"), evMessageEnd("end_turn")), 4)
+	stub, open := newGatedAnthropicStub(t, answerStream("PART ONE", "PART TWO"), firstPartOut)
 	b, _ := historyTestBot(t, stub)
 	next := numberSends(b.tgBot.(*MockTelegramClient))
 	done := make(chan struct{})

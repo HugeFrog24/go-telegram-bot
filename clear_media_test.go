@@ -252,7 +252,7 @@ func TestClear_OwnClearStopsTheirMediaTurnAndRerunsOthersText(t *testing.T) { //
 // A photo turn of Mallory's that has already shown part of its answer when
 // she clears her messages goes on, but its reply is stored aside (G9).
 func TestClear_OwnClearKeepsAShownMediaReplyAside(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	stub, open := newGatedAnthropicStub(t, pinStream(), 4) // the first segment shows
+	stub, open := newGatedAnthropicStub(t, pinStream(), firstPartOut) // the first segment shows
 	b, tg := setupBotForTest(t, 123)
 	useAnthropicStub(b, stub)
 	oneConnection(t, b)
@@ -425,7 +425,7 @@ func TestRunTurn_NoRestartOnceDeliveryBegan(t *testing.T) { //NOSONAR go:S100 --
 // question, so the sticker's request does not read it.
 func TestSticker_JoinsByItsTicketAfterAnAsideReply(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	stub := newHoldingStub(t, pinStream(), 1, 0, 1)
-	stub.splitAt(1, 4) // the rerun shows "Noted," then waits: committed
+	stub.splitAt(1, firstPartOut) // the rerun shows "Noted," then waits: committed
 	b, tg := setupBotForTest(t, 123)
 	b.config.MessagePerHour, b.config.MessagePerDay = 1000, 10000
 	useAnthropicStub(b, stub.anthropicStub)
@@ -810,7 +810,7 @@ func TestClear_PhotoDownloadingAcrossTheClearIsNotUploaded(t *testing.T) { //NOS
 // message it clears: the shown answer is cut short. Clearing in place would
 // treat the turn as a clear of one sender's messages does, and finish it.
 func TestClear_AWholeClearCutsShortAShownMediaReply(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	stub, open := newGatedAnthropicStub(t, pinStream(), 4) // the first segment shows
+	stub, open := newGatedAnthropicStub(t, pinStream(), firstPartOut) // the first segment shows
 	b, tg := setupBotForTest(t, 123)
 	useAnthropicStub(b, stub)
 	oneConnection(t, b)
