@@ -153,13 +153,20 @@ func TestAlbum_AnItemWhoseAlbumFailsAsItsEntryIsWrittenIsNotUploaded(t *testing.
 	var fired atomic.Bool
 	b, sent := photoFilesBot(t, files, func(ctx context.Context, fileID string) error {
 		switch fileID {
-		case "p1":
-			<-p1Fail
+		case "p1": // fails once photo 2's entry is written; bounded (R2-3): a hold that never fires fails the test
+			select {
+			case <-p1Fail:
+			case <-time.After(10 * time.Second):
+			}
 			return errors.New("telegram: the file is gone")
-		case "p3": // waits for the album to fail, and tells
-			<-ctx.Done()
-			failedOnce.Do(func() { close(albumFailed) })
-			return ctx.Err()
+		case "p3": // waits for the album to fail, and tells; bounded too, past photo 1's bound
+			select {
+			case <-ctx.Done():
+				failedOnce.Do(func() { close(albumFailed) })
+				return ctx.Err()
+			case <-time.After(20 * time.Second):
+				return errors.New("the album did not fail")
+			}
 		}
 		return nil
 	})
