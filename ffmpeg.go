@@ -1132,9 +1132,11 @@ func usableFontFile(p string) bool {
 	return err == nil && fi.Mode().IsRegular()
 }
 
-// lookupTool resolves an ffmpeg tool to an absolute path, refusing one found
-// relative to the working directory (exec.ErrDot, or a relative result under
-// GODEBUG=execerrdot=0). It runs on every use, with no caching.
+// lookupTool resolves an ffmpeg tool to an absolute path on PATH, refusing
+// one found relative to the working directory (exec.ErrDot, or a relative
+// result under GODEBUG=execerrdot=0): ffmpeg and ffprobe once in the
+// process, as the first gate keeps them (pinTools); a tool no gate judges
+// (a test's own) on each of its runs (toolPath).
 func lookupTool(name string) (string, error) {
 	p, err := exec.LookPath(name)
 	if err != nil {
@@ -1144,6 +1146,58 @@ func lookupTool(name string) (string, error) {
 		return "", fmt.Errorf("%s resolves to the relative path %q", name, p)
 	}
 	return p, nil
+}
+
+// toolPaths are ffmpeg's and ffprobe's absolute paths as the first gate
+// found them (pinTools), the process's from then on: nil until then.
+// toolPathsMu guards it.
+var (
+	toolPathsMu sync.Mutex
+	toolPaths   map[string]string
+)
+
+// pinTools finds ffmpeg and ffprobe on PATH (lookupTool, its refusals
+// included) once in the process, for the first bot whose gate asks
+// (videoRunnable), before any of the gate's runs, and keeps their paths:
+// from then on every run of either, every bot's gate's (its self-test and
+// version reads) and every video job's, sticker's and lookup's, runs those
+// files (toolPath), whatever PATH holds by then, so the files the gates
+// judged are the files that run. Unless both are found, neither is kept,
+// and the next gate looks again. The paths are the process's, not each
+// bot's: so are the runs (runTool takes no bot, and the tool slots are
+// every bot's) and PATH, and so every bot's gate judges the same two
+// files. A file replaced at a kept path (a package upgrade) runs, unjudged,
+// until the process restarts.
+func pinTools() error {
+	toolPathsMu.Lock()
+	defer toolPathsMu.Unlock()
+	if toolPaths != nil {
+		return nil
+	}
+	paths := make(map[string]string, 2)
+	for _, tool := range []string{"ffmpeg", "ffprobe"} {
+		p, err := lookupTool(tool)
+		if err != nil {
+			return err
+		}
+		paths[tool] = p
+	}
+	toolPaths = paths
+	return nil
+}
+
+// toolPath is the binary a run of the tool name runs: ffmpeg's or
+// ffprobe's kept path once the gate has kept them (pinTools), else the one
+// PATH holds now (lookupTool), as for a tool no gate judges, or for a
+// test's run of either before any gate.
+func toolPath(name string) (string, error) {
+	toolPathsMu.Lock()
+	p, ok := toolPaths[name]
+	toolPathsMu.Unlock()
+	if ok {
+		return p, nil
+	}
+	return lookupTool(name)
 }
 
 // toolSlots bounds concurrent ffprobe/ffmpeg processes across the whole bot
@@ -1253,7 +1307,7 @@ func runTool(ctx context.Context, name, dir, font string, args []string) ([]byte
 // runToolWithin is runTool with memory bytes of address space for the tool
 // (toolMemoryFor): its RLIMIT_AS, on Linux only.
 func runToolWithin(ctx context.Context, name, dir, font string, memory uint64, args []string) ([]byte, error) {
-	bin, err := lookupTool(name)
+	bin, err := toolPath(name)
 	if err != nil {
 		return nil, err
 	}

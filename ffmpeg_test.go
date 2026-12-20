@@ -1152,16 +1152,34 @@ func TestToolSelfTest(t *testing.T) {
 }
 
 // fakeTool writes a harmless shell script named name into a new directory
-// and puts that directory first on PATH, so runTool runs it as a tool.
+// and puts that directory first on PATH, so runTool runs it as a tool: the
+// gate's kept paths are dropped for the test (unpinTools).
 func fakeTool(t *testing.T, name, body string) {
 	t.Helper()
 	if runtime.GOOS != "linux" {
 		t.Skip("stand-in tools are shell scripts; the sandbox, its limits and process groups are Linux's")
 	}
+	unpinTools(t)
 	allowUnsandboxedWhereNeeded(t)
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body+"\n"), 0o700)) // #nosec G306 -- executable test script
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// unpinTools drops ffmpeg's and ffprobe's kept paths (pinTools) for the
+// test, so the PATH it sets decides what its gates find and its runs run;
+// the paths kept before come back when it ends, and any it kept goes.
+func unpinTools(t *testing.T) {
+	t.Helper()
+	toolPathsMu.Lock()
+	prev := toolPaths
+	toolPaths = nil
+	toolPathsMu.Unlock()
+	t.Cleanup(func() {
+		toolPathsMu.Lock()
+		toolPaths = prev
+		toolPathsMu.Unlock()
+	})
 }
 
 // processGone reports whether pid has exited (or is a zombie, dead but not

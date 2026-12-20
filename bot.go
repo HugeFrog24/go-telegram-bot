@@ -469,10 +469,11 @@ var errGateStopped = fmt.Errorf("%w (the video gate)", errStartStopped)
 
 // resolveVideo returns the defaulted video block when the feature can run:
 // the block is configured, both ffmpeg and ffprobe resolve to absolute paths
-// on PATH (lookupTool), the tools' limits can be set, no sandbox rule reaches
-// the bot's own directories, the video jobs of install (the database's
-// install marker) can make their directories where the sandbox lets the
-// tools read them (videoJobsReady), the Landlock sandbox is there (or
+// on PATH, kept for the process from the first gate on (pinTools), the
+// tools' limits can be set, no sandbox rule reaches the bot's own
+// directories, the video jobs of install (the database's install marker)
+// can make their directories where the sandbox lets the tools read them
+// (videoJobsReady), the Landlock sandbox is there (or
 // video.allow_unsandboxed accepts its absence, with a loud warning), the
 // self-test passes through the production runner, and neither ffmpeg nor
 // ffprobe is a release below the floor, a build the gate cannot judge that
@@ -567,11 +568,11 @@ func resolveVideo(ctx context.Context, config *BotConfig, install string) (*Vide
 }
 
 // videoRunnable says why no tool can run for video at all, or returns nil.
+// It finds ffmpeg and ffprobe first, keeping their paths for every run of
+// the process (pinTools), or finds the paths the first gate kept.
 func videoRunnable() error {
-	for _, tool := range []string{"ffmpeg", "ffprobe"} {
-		if _, err := lookupTool(tool); err != nil {
-			return errors.New("ffmpeg/ffprobe not found on PATH")
-		}
+	if err := pinTools(); err != nil {
+		return errors.New("ffmpeg/ffprobe not found on PATH")
 	}
 	if err := toolLimitsUsable(); err != nil {
 		return err

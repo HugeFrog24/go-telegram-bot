@@ -242,6 +242,7 @@ func TestNewBot_VideoWatchingOnIsLoggedOnceTheGateTurnsItOn(t *testing.T) { //NO
 
 	t.Run("its gate fails: no ffmpeg on PATH", func(t *testing.T) {
 		t.Setenv("PATH", t.TempDir())
+		unpinTools(t)
 		b, logged := loadAndCreate(t, nil)
 		assert.False(t, b.videoOn())
 		assert.Contains(t, logged, "[video_on_bot] video: ffmpeg/ffprobe not found on PATH; video watching is off")
@@ -615,6 +616,7 @@ func TestNewBot_VideoGate(t *testing.T) { //NOSONAR go:S100 -- underscore separa
 		db := setupTestDB(t)
 		reset()
 		t.Setenv("PATH", "")
+		unpinTools(t)
 		b := videoGateBot(t, db, &VideoConfig{})
 		assert.False(t, b.videoOn())
 		assert.Nil(t, b.video)

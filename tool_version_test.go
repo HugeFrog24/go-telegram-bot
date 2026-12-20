@@ -920,6 +920,7 @@ func TestNewBot_VideoGateFFmpegFloor(t *testing.T) { //NOSONAR go:S100 -- unders
 		}
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\nexit 0\n"), 0o700)) // #nosec G306 -- an executable stand-in
 		t.Setenv("PATH", dir)
+		unpinTools(t)
 		runs := stubVersions(t, tokens("8.1.3", "8.1.3"))
 		logged.Reset()
 		warned.Reset()

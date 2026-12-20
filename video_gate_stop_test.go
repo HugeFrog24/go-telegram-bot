@@ -20,8 +20,9 @@ import (
 const gateStubBound = 10 * time.Second
 
 // standInGateTools puts stand-ins for ffmpeg and ffprobe on PATH, alone
-// there, so the gate finds both tools (videoRunnable) on any host. Nothing
-// runs them: the test stands in for the gate's runs too.
+// there, so the gate finds both tools (videoRunnable) on any host, the
+// paths kept before dropped for the test (unpinTools). Nothing runs them:
+// the test stands in for the gate's runs too.
 func standInGateTools(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -33,6 +34,7 @@ func standInGateTools(t *testing.T) string {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\nexit 0\n"), 0o700)) // #nosec G306 -- an executable stand-in
 	}
 	t.Setenv("PATH", dir)
+	unpinTools(t)
 	return dir
 }
 
