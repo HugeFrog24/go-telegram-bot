@@ -197,11 +197,12 @@ services:
     # fails every video sticker (the README's "A video sticker's cap"). The
     # bot's own Go heap grows by about 40 MiB a video job, and the tmpfs
     # mounts count too (up to 64 MiB for /tmp, 64 MiB for /var/tmp). A limit
-    # that never cuts a run short is the runs at once x 1.5 GiB + 512 MiB:
-    # 5 GiB up to 3 CPUs, 6.5 GiB from 4 (the README's video "Memory").
-    # Below it a crafted
-    # file can take the container to the limit, where the OOM killer takes
-    # an ffmpeg run first, and that video, sticker or lookup fails:
+    # that never cuts a run short is the runs at once x 1.5 GiB + 512 MiB,
+    # plus up to about 72 MiB for each bot of the process past the first:
+    # for one bot, 5 GiB up to 3 CPUs, 6.5 GiB from 4 (the README's video
+    # "Memory"). Below it a crafted file can take the container to the
+    # limit, where the OOM killer takes an ffmpeg run first, and that
+    # video, sticker or lookup fails:
     # mem_limit: 5g
 
     # Health check
