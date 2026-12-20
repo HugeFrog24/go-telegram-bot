@@ -524,7 +524,10 @@ func resolveVideo(ctx context.Context, config *BotConfig, install string) (*Vide
 		return nil, false, nil
 	}
 	report, err := gateSelfTest(ctx, config.Video.FontFile, noSandbox == nil)
-	if noSandbox == nil && errors.Is(err, errTaskCapUnbound) {
+	// Once the process has stopped by the check run's end, the stop's check
+	// below ends the gate, as after every run: nothing logged, no grant
+	// taken.
+	if noSandbox == nil && ctx.Err() == nil && errors.Is(err, errTaskCapUnbound) {
 		// Only the check run can tell: the task cap is probed after the
 		// helper drops its capabilities (Ruling 19 item 4).
 		noSandbox = err
@@ -664,9 +667,9 @@ func messageType(msg *models.Message) string {
 // Telegram init; with a client given, the database reads before it), a bot
 // whose gate turned video on logs "video watching on", once (F-9): a bot
 // whose init was refused, or ended by the process's stop, does not. The
-// video gate runs under ctx too (resolveVideo): a stop during it ends the
-// creation at once, with errStartStopped (errGateStopped), the gate's grant
-// given back.
+// video gate runs under ctx too (resolveVideo): a stop by the end of one of
+// its runs ends the creation at once, with errStartStopped
+// (errGateStopped), the gate's grant given back.
 func NewBot(ctx context.Context, db *gorm.DB, config BotConfig, clock Clock, tgClient TelegramClient) (_ *Bot, err error) {
 	var botEntry BotModel
 	err = db.Where("identifier = ?", config.ID).First(&botEntry).Error
