@@ -365,7 +365,7 @@ func TestDelivery_TheFloodBudgetIsTheDeliverys(t *testing.T) { //NOSONAR go:S100
 		return nil
 	})
 
-	got, err := b.deliverText(context.Background(), replyTarget{chatID: customer.ID}, longAnswerPara+"\n\n"+longAnswerPara, newFloodBudget())
+	got, err := b.deliverTurnText(context.Background(), nil, nil, replyTarget{chatID: customer.ID}, longAnswerPara+"\n\n"+longAnswerPara, newFloodBudget())
 
 	require.Error(t, err)
 	calls, sent := sends.snapshot()
@@ -387,7 +387,7 @@ func TestDelivery_AFloodWaitEndsWithItsContext(t *testing.T) { //NOSONAR go:S100
 	var got delivered
 	go func() {
 		var err error
-		got, err = b.deliverText(ctx, replyTarget{chatID: customer.ID}, "hello", newFloodBudget())
+		got, err = b.deliverTurnText(ctx, nil, nil, replyTarget{chatID: customer.ID}, "hello", newFloodBudget())
 		done <- err
 	}()
 	require.Eventually(t, func() bool { calls, _ := sends.snapshot(); return len(calls) == 1 }, 5*time.Second, time.Millisecond)
@@ -484,7 +484,7 @@ func TestDelivery_NothingAfterALostMessageIsSent(t *testing.T) { //NOSONAR go:S1
 		})
 		three := strings.Join([]string{longAnswerPara, strings.ToUpper(longAnswerPara), longAnswerPara}, "\n\n")
 
-		got, err := b.deliverText(context.Background(), replyTarget{chatID: customer.ID}, three, newFloodBudget())
+		got, err := b.deliverTurnText(context.Background(), nil, nil, replyTarget{chatID: customer.ID}, three, newFloodBudget())
 
 		require.ErrorIs(t, err, errBlocked)
 		calls, sent := sends.snapshot()
@@ -633,7 +633,7 @@ func TestDelivery_AFloodedSendIsNoError(t *testing.T) { //NOSONAR go:S100 -- und
 	WarnLogger = log.New(warned, "", 0)
 	t.Cleanup(func() { WarnLogger = prev })
 
-	_, err := b.deliverText(context.Background(), replyTarget{chatID: customer.ID}, "Open the Farm tab.", newFloodBudget())
+	_, err := b.deliverTurnText(context.Background(), nil, nil, replyTarget{chatID: customer.ID}, "Open the Farm tab.", newFloodBudget())
 
 	require.NoError(t, err)
 	assert.Empty(t, errs.String(), "no error is logged")

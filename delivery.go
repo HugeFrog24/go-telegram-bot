@@ -22,12 +22,11 @@ import (
 // Every message the bot writes into a chat, but for its progress notes
 // (status.go), a reply's drafts (draft.go) and a voice reply's audio
 // (sendVoiceReply), which go out on their own, goes out through
-// deliverText, or deliverTurnText, its form for a part of a turn's reply
-// and for a notice: a turn's reply in segments, its final message after a
+// deliverTurnText: a turn's reply in segments, its final message after a
 // draft, a stopped partial, an error reply, a sticker's answer, a voice
 // note's text fallback, and a notice. It splits the text to Telegram's
-// limit and rides out flood control within a bound, and it tells its
-// caller what reached the user, so that only that is recorded (H1).
+// limit and rides out flood control within a bound, and it tells its caller
+// what reached the user, so that only that is recorded (H1).
 const (
 	// telegramMessageLimit is the text cap of sendMessage and
 	// sendMessageDraft: "1-4096 characters after entities parsing". The Bot
@@ -496,18 +495,13 @@ type delivered struct {
 	maybe bool
 }
 
-// deliverText sends text to the target as one message, or as few as
+// deliverTurnText sends text to the target as one message, or as few as
 // Telegram's limit allows (telegramChunks), each sent again after a 429
 // within budget (withFloodRetries). It stops at the first message that
 // fails, as what follows a lost part would read as if nothing were missing,
 // and returns what went out before it, lost, with that failure; a message
 // whose send failed once its request was out counts as gone out
-// (mayHaveReached), with no id.
-func (b *Bot) deliverText(ctx context.Context, to replyTarget, text string, budget *floodBudget) (delivered, error) {
-	return b.deliverTurnText(ctx, nil, nil, to, text, budget)
-}
-
-// deliverTurnText is deliverText for a part of turn's reply: before each
+// (mayHaveReached), with no id. For a part of turn's reply, before each
 // message it checks the turn, and once a clear stopped it (cancelClear),
 // the rest does not go out (errStaleReply), whatever context the reply goes
 // out on (scoped H-A F4). Each message that went out under an id is noted

@@ -88,7 +88,7 @@ func TestDelivery_ARedirectedSendIsNotDeliveredWhetherItsLocationParsesOrNot(t *
 			b, tg := maskedBot(t, "i42_delivery")
 			_ = captureErrorsLocked(t)
 			tg.next("sendMessage", redirectingTo(func(*http.Request) string { return c.location }))
-			got, err := b.deliverText(context.Background(), replyTarget{chatID: customer.ID}, "Open the Farm tab.", newFloodBudget())
+			got, err := b.deliverTurnText(context.Background(), nil, nil, replyTarget{chatID: customer.ID}, "Open the Farm tab.", newFloodBudget())
 			require.Error(t, err)
 			t.Logf("%s: err=%q; counted as sent=%v", c.name, err.Error(), got.text != "")
 			assert.ErrorIs(t, err, errRedirectRefused)
@@ -112,7 +112,7 @@ func TestDelivery_A3xxWithNoLocationIsAnAnswerNotARedirect(t *testing.T) { //NOS
 		_, _ = w.Write([]byte("<html>Moved</html>"))
 	}
 	tg.next("sendMessage", moved)
-	got, err := b.deliverText(context.Background(), replyTarget{chatID: customer.ID}, "Open the Farm tab.", newFloodBudget())
+	got, err := b.deliverTurnText(context.Background(), nil, nil, replyTarget{chatID: customer.ID}, "Open the Farm tab.", newFloodBudget())
 	require.Error(t, err)
 	t.Logf("err=%q; counted as sent=%v", err.Error(), got.text != "")
 	var syntax *json.SyntaxError
@@ -153,7 +153,7 @@ func TestDelivery_A3xxNetHTTPDoesNotFollowIsAnAnswerItsLocationNeverRead(t *test
 				w.Header().Set("Location", portalLocation(r))
 				w.WriteHeader(status)
 			})
-			got, err := b.deliverText(context.Background(), replyTarget{chatID: customer.ID}, "Open the Farm tab.", newFloodBudget())
+			got, err := b.deliverTurnText(context.Background(), nil, nil, replyTarget{chatID: customer.ID}, "Open the Farm tab.", newFloodBudget())
 			require.Error(t, err)
 			t.Logf("err=%q; counted as sent=%v", err.Error(), got.text != "")
 			assert.NotErrorIs(t, err, errRedirectRefused, "no redirect: not refused")

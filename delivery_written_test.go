@@ -103,7 +103,7 @@ func TestDelivery_ASendNoByteOfWhichLeftIsNotDelivered(t *testing.T) { //NOSONAR
 	b, _ := setupBotForTest(t, 123)
 	b.tgBot = realTelegram(t, srv.URL, 2*time.Second, d.dial)
 
-	got, err := b.deliverText(context.Background(), replyTarget{chatID: customer.ID}, "Open the Farm tab.", newFloodBudget())
+	got, err := b.deliverTurnText(context.Background(), nil, nil, replyTarget{chatID: customer.ID}, "Open the Farm tab.", newFloodBudget())
 
 	require.Error(t, err)
 	require.Zero(t, seen.Load(), "no request reached the server")
@@ -127,12 +127,12 @@ func TestDelivery_ARetryThatFailsToDialIsNotDelivered(t *testing.T) { //NOSONAR 
 			if !counted {
 				b.tgBot = uncountedTelegram(t, srv.URL, 2*time.Second, d.dial)
 			}
-			_, err := b.deliverText(context.Background(), replyTarget{chatID: customer.ID}, "First.", newFloodBudget())
+			_, err := b.deliverTurnText(context.Background(), nil, nil, replyTarget{chatID: customer.ID}, "First.", newFloodBudget())
 			require.NoError(t, err)
 			d.failWrites.Store(true)
 			d.failDials.Store(true)
 
-			got, err := b.deliverText(context.Background(), replyTarget{chatID: customer.ID}, "Second.", newFloodBudget())
+			got, err := b.deliverTurnText(context.Background(), nil, nil, replyTarget{chatID: customer.ID}, "Second.", newFloodBudget())
 
 			require.Error(t, err)
 			var op *net.OpError
@@ -183,14 +183,14 @@ func TestDelivery_NothingWrittenIsNotPossiblyDelivered(t *testing.T) { //NOSONAR
 			to := replyTarget{chatID: customer.ID}
 			want := int64(0)
 			if reused {
-				_, err := b.deliverText(context.Background(), to, "Warm-up.", newFloodBudget())
+				_, err := b.deliverTurnText(context.Background(), nil, nil, to, "Warm-up.", newFloodBudget())
 				require.NoError(t, err)
 				want = 1
 			}
 			d.failWrites.Store(true)
 			d.failDials.Store(reused) // a fresh connection's first write fails; or the redial does
 
-			got, err := b.deliverText(context.Background(), to, "Open the Farm tab.", newFloodBudget())
+			got, err := b.deliverTurnText(context.Background(), nil, nil, to, "Open the Farm tab.", newFloodBudget())
 
 			require.Error(t, err)
 			require.Equal(t, want, seen.Load(), "Telegram never saw the send")
@@ -207,7 +207,7 @@ func TestDelivery_WhatLeftTheBotIsToldFromWhatDidNot(t *testing.T) { //NOSONAR g
 	deliver := func(t *testing.T, tg TelegramClient) delivered {
 		b, _ := setupBotForTest(t, 123)
 		b.tgBot = tg
-		got, err := b.deliverText(context.Background(), replyTarget{chatID: customer.ID}, "Open the Farm tab.", newFloodBudget())
+		got, err := b.deliverTurnText(context.Background(), nil, nil, replyTarget{chatID: customer.ID}, "Open the Farm tab.", newFloodBudget())
 		require.Error(t, err)
 		return got
 	}
@@ -277,7 +277,7 @@ func TestDelivery_TheBotsTelegramClientTellsAProxysRefusal(t *testing.T) { //NOS
 			require.NoError(t, err)
 			b.tgBot = tg
 
-			got, err := b.deliverText(context.Background(), replyTarget{chatID: customer.ID}, "Open the Farm tab.", newFloodBudget())
+			got, err := b.deliverTurnText(context.Background(), nil, nil, replyTarget{chatID: customer.ID}, "Open the Farm tab.", newFloodBudget())
 
 			require.Error(t, err)
 			assert.Equal(t, maybe, got.text != "", "possibly delivered")
@@ -354,7 +354,7 @@ func TestDelivery_ARedirectedSendIsNotDelivered(t *testing.T) { //NOSONAR go:S10
 	require.NoError(t, err)
 	b.tgBot = tg
 
-	got, err := b.deliverText(context.Background(), replyTarget{chatID: customer.ID}, "Open the Farm tab.", newFloodBudget())
+	got, err := b.deliverTurnText(context.Background(), nil, nil, replyTarget{chatID: customer.ID}, "Open the Farm tab.", newFloodBudget())
 
 	require.Error(t, err)
 	require.ErrorIs(t, err, errRedirectRefused)
@@ -374,7 +374,7 @@ func TestDelivery_ARequestCutShortOnTheWireIsNotDelivered(t *testing.T) { //NOSO
 	b, _ := setupBotForTest(t, 123)
 	b.tgBot = realTelegram(t, srv.URL, 2*time.Second, d.dial)
 
-	got, err := b.deliverText(context.Background(), replyTarget{chatID: customer.ID}, "Open the Farm tab.", newFloodBudget())
+	got, err := b.deliverTurnText(context.Background(), nil, nil, replyTarget{chatID: customer.ID}, "Open the Farm tab.", newFloodBudget())
 
 	require.Error(t, err)
 	require.Zero(t, seen.Load(), "no request reached the server whole")

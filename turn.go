@@ -134,7 +134,7 @@ type chatTurn struct {
 	drafted bool
 	// broken: a part of the turn's reply was lost on its way (noteSent), so
 	// no later part goes out (claimReply, errDeliveryBroken), as within one
-	// delivery (deliverText): what followed would read as if nothing were
+	// delivery (deliverTurnText): what followed would read as if nothing were
 	// missing (scoped H-A F3). Its error reply still does (ruling R-d).
 	broken bool
 	// disabled: the turn was stopped by its Business connection's disable

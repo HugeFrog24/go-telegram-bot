@@ -125,7 +125,7 @@ func TestDelivery_APossiblyDeliveredSendIsKeptAsSent(t *testing.T) { //NOSONAR g
 			}
 			b.tgBot = realTelegram(t, url, 500*time.Millisecond, c.dial)
 
-			got, err := b.deliverText(context.Background(), replyTarget{chatID: customer.ID}, "Open the Farm tab.", newFloodBudget())
+			got, err := b.deliverTurnText(context.Background(), nil, nil, replyTarget{chatID: customer.ID}, "Open the Farm tab.", newFloodBudget())
 
 			require.Error(t, err)
 			assert.True(t, got.lost, "nothing more of the reply goes out")
@@ -274,7 +274,7 @@ func TestDelivery_ARequestCutShortWhileWrittenIsNotDelivered(t *testing.T) { //N
 		return nil, fmt.Errorf("error do request for method sendMessage, %w", &url.Error{Op: "Post", URL: "https://api.telegram.org/bot***/sendMessage", Err: io.ErrClosedPipe})
 	}
 
-	got, err := b.deliverText(context.Background(), replyTarget{chatID: customer.ID}, "Open the Farm tab.", newFloodBudget())
+	got, err := b.deliverTurnText(context.Background(), nil, nil, replyTarget{chatID: customer.ID}, "Open the Farm tab.", newFloodBudget())
 
 	require.Error(t, err)
 	assert.Empty(t, got.text, "it never reached the user")

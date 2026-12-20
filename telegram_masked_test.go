@@ -229,7 +229,7 @@ func TestTelegramClient_AFloodThroughTheBotsClientWaitsItsRetryAfter(t *testing.
 	tg.next("sendMessage", func(w http.ResponseWriter, _ *http.Request) {
 		telegramOK(w, `{"message_id":77,"date":1,"chat":{"id":1,"type":"private"}}`)
 	})
-	got, err := b.deliverText(t.Context(), replyTarget{chatID: 1}, "Open the Farm tab.", newFloodBudget())
+	got, err := b.deliverTurnText(t.Context(), nil, nil, replyTarget{chatID: 1}, "Open the Farm tab.", newFloodBudget())
 	require.NoError(t, err)
 	assert.Equal(t, []time.Duration{7 * time.Second}, waits(), "the delivery waited the 429's retry_after once")
 	assert.Equal(t, []int{77}, got.ids, "then sent again")

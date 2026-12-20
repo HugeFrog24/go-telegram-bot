@@ -38,7 +38,7 @@ func TestDelivery_ARunOfUnicodeBlanksNeverCutsAReplyShort(t *testing.T) { //NOSO
 			})
 			text := "Intro.\n\n" + strings.Repeat(blank, 5000) + " the tail words."
 
-			got, err := b.deliverText(context.Background(), replyTarget{chatID: customer.ID}, text, newFloodBudget())
+			got, err := b.deliverTurnText(context.Background(), nil, nil, replyTarget{chatID: customer.ID}, text, newFloodBudget())
 
 			require.NoError(t, err, "every message is taken")
 			calls, sent := sends.snapshot()
@@ -220,7 +220,7 @@ func TestDelivery_ARunOfWhatTelegramCountsAsEmptyNeverCutsAReplyShort(t *testing
 			})
 			text := "Answer one.\n\n" + strings.Repeat(string(r)+" ", 2100) + strings.Repeat(string(r), 5000) + "\n\nAnswer two."
 
-			got, err := b.deliverText(context.Background(), replyTarget{chatID: customer.ID}, text, newFloodBudget())
+			got, err := b.deliverTurnText(context.Background(), nil, nil, replyTarget{chatID: customer.ID}, text, newFloodBudget())
 
 			require.NoError(t, err, "every message is taken")
 			calls, sent := sends.snapshot()
@@ -303,7 +303,7 @@ func TestSplitText_KeepsWhatIsInvisibleAtAPiecesEdges(t *testing.T) { //NOSONAR 
 	b, tg := setupBotForTest(t, 123)
 	sends := installSends(tg, nil)
 	text := "Good luck tonight! " + england
-	got, err := b.deliverText(context.Background(), replyTarget{chatID: customer.ID}, text, newFloodBudget())
+	got, err := b.deliverTurnText(context.Background(), nil, nil, replyTarget{chatID: customer.ID}, text, newFloodBudget())
 	require.NoError(t, err)
 	_, sent := sends.snapshot()
 	assert.Equal(t, []string{text}, sent, "the flag goes out whole")
@@ -393,7 +393,7 @@ func TestDelivery_ARunOfWhatTelegramCleansAwayNeverCutsAReplyShort(t *testing.T)
 			})
 			text := "Answer one.\n\n" + strings.Repeat(string(r)+" ", 2100) + "\n\nAnswer two."
 
-			got, err := b.deliverText(context.Background(), replyTarget{chatID: customer.ID}, text, newFloodBudget())
+			got, err := b.deliverTurnText(context.Background(), nil, nil, replyTarget{chatID: customer.ID}, text, newFloodBudget())
 
 			require.NoError(t, err, "every message is taken")
 			_, sent := sends.snapshot()
