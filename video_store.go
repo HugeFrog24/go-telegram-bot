@@ -151,8 +151,9 @@ func (b *Bot) videoRootDir() string { return cmp.Or(b.videoRoot, defaultVideoRoo
 // leaves as it is since Go 1.23, though only as the root itself: one above
 // it fails the resolve, resolveVideoStoreRoot), as an os.Root
 // (openVideoStoreRoot), and returns its resolved path too. create makes it
-// first, mode 0700, when it is missing; a missing root is fs.ErrNotExist
-// otherwise.
+// first, mode 0700, when it is missing, through a junction above it too
+// (os.MkdirAll follows it), before the resolve fails there; a missing root
+// is fs.ErrNotExist otherwise.
 //
 // Once open, the root must be what videoStoreRootAt found at the resolved
 // path just before the open (os.SameFile), as openVideoJobsDir's must be
@@ -250,7 +251,12 @@ var errVideoStoreChanged = errors.New("it changed as it was opened")
 // above the root (data/, or a directory above it): the path is then not
 // found (ERROR_PATH_NOT_FOUND, an fs.ErrNotExist), so such a store never
 // opens: every save fails, and the sweeps and removals, which open it
-// without create, read it as missing.
+// without create, read it as missing. So a video stored before the junction
+// was put there keeps its file when it is deleted: its removal finds no
+// store and returns nil (removeVideoDirs), while its record is made a
+// tombstone all the same (deleteVideos logs it deleted for good), and the
+// file stays until the path resolves again and the sweep removes it
+// (sweepVideoDirs).
 var resolveVideoStoreRoot = filepath.EvalSymlinks
 
 // openVideoStoreRoot opens the video store's root, once resolved and
@@ -324,14 +330,17 @@ func finiteVideo(p mediaProbe) bool {
 // of conversation k, which probeMedia probed: its record, with the next ref
 // of k's (reserveVideo), and its file, named by the probed format
 // (extForFormat), never by Telegram's file name or type (Ruling 2). It
-// expires the video block's retention_hours on, from the later of the
-// bot's clock and Telegram's (G1: a stamp that protects data). It is
-// linked to no row until linkVideoToMessage; a video left unlinked goes
-// with the sweep (A4). The file is written outside every lock. Its error
+// expires the video block's retention_hours on, from the later of the bot's
+// clock and Telegram's (G1: a stamp that protects data). It is linked to no
+// row until linkVideoToMessage; a video left unlinked goes with the sweep
+// (A4). The file is written outside every lock. Once it reserves, its error
 // names the video's ref ("saving video v3 of chat ..."), but for a reserve
 // that failed before it gave one (the store would not open, its
 // conversation's highest ref could not be read, or every ref is used),
-// where the ref is empty.
+// where the ref is empty. Its refusals before the reserve name none:
+// "saving a video: ..." (video watching off, no stored extension, a kind
+// the store does not keep, no data, numbers not finite), errVideoTooLarge's
+// own text, or "saving a video of chat ..." for a message deleted already.
 //
 // A video of a message deleted is refused (E2), with an error wrapping
 // errItemDeleted: one deleted already, before anything is reserved, so at
