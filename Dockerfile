@@ -14,7 +14,7 @@
 # Build stage: it runs on the build machine's own platform and
 # cross-compiles for the target's (tonistiigi/xx), so no compiler runs under
 # emulation: an arm64 build on amd64 had its cgo compile of SQLite crash
-# under QEMU (Task 8a: a gcc internal compiler error, then an assembler
+# under QEMU (a gcc internal compiler error, then an assembler
 # segfault). It is the Alpine branch the runtime stage runs, so the CGO
 # binary (SQLite) is built against the musl it runs on. A native build (the
 # target is the build platform) runs the same gcc and go build as before; a
@@ -75,7 +75,7 @@ RUN if xx-info is-cross; then \
     xx-verify telegram-bot
 
 # Runtime stage: pinned to the Alpine 3.24 branch, never latest or edge, so
-# a rollover never changes ffmpeg's major version unseen (Ruling 20); a build
+# a rollover never changes ffmpeg's major version unseen; a build
 # takes the branch's ffmpeg, 8.1.4 as of 2026-12-03. 3.25 is a deliberate move.
 FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
@@ -90,14 +90,14 @@ FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5
 # sqlite is the sqlite3 CLI, which the bot does not use (it links SQLite
 # in): it stays for the operator's read-only checks, such as
 # docker exec go-telegram-bot sqlite3 -readonly data/bot.db 'PRAGMA integrity_check'
-# (dropping it, blind Task 8a #5, was declined).
+# (kept on purpose, for those checks).
 # /app and all in it stay root's: the bot's user may write only /app/data
 # and /app/logs (mode 0700), never its own binary, so a compromised bot
 # cannot replace what the next start runs.
 # /app/config is an empty directory, root's at 0755: only the mount point
 # for the configs (compose mounts ./config there). The image ships no
 # config, not even the template: whatever lay in the build context's
-# config/ would be baked into a layer, tokens included (blind Task 8b #3).
+# config/ would be baked into a layer, tokens included.
 # Without a mount, the bot finds no config and exits.
 RUN apk --no-cache upgrade && \
     apk --no-cache add ca-certificates tzdata sqlite ffmpeg font-dejavu && \
