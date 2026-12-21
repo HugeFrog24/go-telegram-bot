@@ -3,9 +3,9 @@ package main
 import "sync"
 
 // peerRegistry is the Business connections the running bots of a process
-// serve, by the user each is of: what tells a peer business (R4,
-// peerBusiness) across every bot of the process, not only the one a
-// message reaches (blind B r2 #7). Two bots of one process, each serving
+// serve, by the user each is of: what tells a peer business
+// (peerBusiness) across every bot of the process, not only the one a
+// message reaches. Two bots of one process, each serving
 // one business, would otherwise answer each other's businesses: the reply
 // of the one reaches the other's chat as its business's message. Each
 // bot's entries are set as its cache of a connection changes

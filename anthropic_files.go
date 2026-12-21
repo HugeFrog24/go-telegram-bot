@@ -37,8 +37,8 @@ var fileNotFoundPrefixes = []string{"File not found: ", "File `"}
 // (uploadChat). The nonce makes the name the one upload's alone: another
 // upload of the same photo (Telegram delivering it again, a copy of the
 // database handling it too) is named apart, so no entry is ever another
-// upload's (blind H-B1 r4 #1, #3; scoped r4 F6). Uploads named from round
-// 2 to round 4 of H-B1 carry no nonce (<prefix><chat>-<message>.<ext>),
+// upload's. Uploads some earlier builds named
+// carry no nonce (<prefix><chat>-<message>.<ext>),
 // and are still read so.
 func formatUploadFilename(install string, botID uint, chatID int64, tgMessageID int, nonce, ext string) string {
 	return fmt.Sprintf("%s%d-%d-%s.%s", uploadPrefix(install, botID), chatID, tgMessageID, nonce, ext)
@@ -87,8 +87,8 @@ const uploadExpiryMargin = time.Hour
 const maxUploadExpiry = 90 * 24 * time.Hour
 
 // uploadExpiry is how long after its upload a file of the bot's expires, a
-// backstop for an upload no row records that the reconcile cannot delete
-// (ruling R-h): a day after the retention sweep would take the message
+// backstop for an upload no row records that the reconcile cannot delete:
+// a day after the retention sweep would take the message
 // holding it, retention_days + 1 days. With no retention (0) there is none;
 // nor for 90 days or more, past what the Files API allows, as an upload
 // expiring before its message is swept would leave the conversation without
@@ -115,7 +115,7 @@ func (b *Bot) uploadsExpireAt(started time.Time) *time.Time {
 }
 
 // uploadImageToAnthropic sends data to the Files API as filename, in one
-// request: the SDK's retries never send it again (HC2-76: they would send
+// request: the SDK's retries never send it again (they would send
 // the same name, and a second file could be stored under it, one no journal
 // entry names), as uploadItemImage does that itself, under a name of its
 // own; nothing else sends it again once the Files API may have taken it
@@ -137,7 +137,7 @@ func (b *Bot) uploadImageToAnthropic(ctx context.Context, data []byte, filename,
 }
 
 // errNoFileID is an upload's 2xx answer that names no file: no body (null),
-// or an id absent, empty, or not a JSON string (blind hc2h F1). The SDK's
+// or an id absent, empty, or not a JSON string. The SDK's
 // decoder reads an id of another type into the string loosely ({"id":5}
 // reads "5", and its field counts as Valid), so the id's raw JSON is what
 // tells: a JSON string's starts with its quote. An id is taken whatever its
@@ -160,11 +160,11 @@ func (b *Bot) deleteFileFromAnthropic(ctx context.Context, fileID string) error 
 
 // inlineFilesPace paces the Files API deletes the bots of the process make
 // inline, outside the background jobs: a /clear_hard's, a Business
-// deletion's, an album trim's and a compensation's (L7). Four a second,
+// deletion's, an album trim's and a compensation's. Four a second,
 // eight at once, shared by every bot of the process: with the background
 // jobs' pace (backgroundFilesPace) the process stays near eight a second,
 // about 480 a minute, under the Files API's limit of about 500 a minute.
-// Process-wide by ruling 9.2: one tenant's mass delete can use it up, and
+// Process-wide on purpose: one tenant's mass delete can use it up, and
 // another bot's inline deletes meanwhile go to the cleanup job instead.
 var inlineFilesPace = rate.NewLimiter(rate.Every(250*time.Millisecond), 8)
 
@@ -238,14 +238,14 @@ func queuedCleanup(fileID string, row uint, kept bool) FileCleanup {
 // compensatingDelete deletes Files API uploads that no message will hold:
 // row's (0 for none: no row names them), which they then leave
 // (forgetUploads), so it keeps no id of an upload that is gone. A row's
-// videos go with them (A3): its media message was refused, its media
+// videos go with them: its media message was refused, its media
 // with it.
 //
 // The deletes run detached from ctx, which a /clear may have cancelled with
 // the photo's turn, under a bounded timeout of their own, at the inline
 // pace (inlineDeletes). A delete that fails is logged with its file id
-// only, and recorded for the cleanup job to try again (FileCleanup,
-// EXT-6), which takes it out of row once done; one past the pace's wait is
+// only, and recorded for the cleanup job to try again (FileCleanup),
+// which takes it out of row once done; one past the pace's wait is
 // recorded for the job untried.
 // The journal entries of the uploads deleted, or recorded so, close
 // (closeJournal): one whose record failed too stays open, for the
@@ -287,7 +287,7 @@ func (b *Bot) compensatingDelete(ctx context.Context, row uint, fileIDs []string
 
 // forgetUploads takes the uploads gone, deleted from the Files API or found
 // already gone there, out of row (0: none), soft-deleted or not, so no row
-// keeps the id of an upload that is gone (stripUploads; H-A carry). A
+// keeps the id of an upload that is gone (stripUploads). A
 // failure is logged: the row then keeps ids of uploads that are gone, which
 // a request reading it heals (selfHeal).
 func (b *Bot) forgetUploads(row uint, gone map[string]bool) {
@@ -300,7 +300,7 @@ func (b *Bot) forgetUploads(row uint, gone map[string]bool) {
 }
 
 // recordCleanupAttempts is how many times recordCleanups tries to store a
-// batch of cleanups, recordCleanupPause apart (scoped H-B1 M4).
+// batch of cleanups, recordCleanupPause apart.
 const (
 	recordCleanupAttempts = 3
 	recordCleanupPause    = 50 * time.Millisecond
@@ -311,7 +311,7 @@ const (
 // returns the last failure, logged with their count: those deletes are then
 // recorded nowhere. A row deleted for good that keeps their uploads is owed
 // a delete for good by its caller, which the tidy tick tries again every
-// minute (deleteForGood, HC2-55). A compensating delete that names no row
+// minute (deleteForGood). A compensating delete that names no row
 // (compensatingDelete(ctx, 0, ...)) is of uploads held by no row: one an
 // open upload journal entry still names (an upload whose outcome the bot
 // never recorded) is left to the reconcile (takeJournal), which deletes
@@ -395,10 +395,10 @@ type apiErrorBody struct {
 }
 
 // parseMissingFileIDFromBody is the file a 404's body raw says is gone. Only
-// the API's own not-found error says so (blind H-B1 r4 #4): raw is its error
+// the API's own not-found error says so: raw is its error
 // JSON, of type not_found_error, and its message names the file: the first
 // of the request's own files (requested) the message names, a whole ID,
-// whatever the sentence around it (scoped H-B1 r3, blind r2 #4: the Files
+// whatever the sentence around it (the Files
 // API's "File not found: <id>", its docs' "File `<id>` not found."); or,
 // failing that, an ID either sentence names, a file the request does not
 // hold. "" for any other body: one that is not that JSON, another type, a
@@ -454,8 +454,7 @@ func requestedFiles(messages []anthropic.BetaMessageParam) []string {
 // deleted, then the rows hard-deleted (deleteForGood). It returns the files
 // that could not be deleted yet (undeleted). A row kept for an upload whose
 // cleanup record could not be stored (undeleted.lost) is owed a delete for
-// good in its conversation, which the tidy tick records (payHardPart,
-// HC2-55).
+// good in its conversation, which the tidy tick records (payHardPart).
 func (b *Bot) hardDeleteScope(ctx context.Context, reach clearReach, query string, args ...interface{}) (pending undeleted, err error) {
 	scope := func() *gorm.DB { return reach.rows(b.db.Where(query, args...)) }
 	var rows []Message
@@ -491,14 +490,14 @@ func (b *Bot) hardDeleteScope(ctx context.Context, reach clearReach, query strin
 // pending or queued so, or lost when even their record could not be
 // stored: the row then keeps their ids all the same, and its caller owes
 // it a delete for good, whose payment the tidy tick tries every minute
-// until the records are stored (payHardPart; HC2-55: the debt is kept in
+// until the records are stored (payHardPart: the debt is kept in
 // memory, so a restart before then leaves the row for a later sweep or
 // clear to find).
 //
-// The rows' videos go too, whatever becomes of their uploads (A3): a row
+// The rows' videos go too, whatever becomes of their uploads: a row
 // kept for its uploads is a deleted message all the same. That is best
 // effort: a video that stays is logged and left to the sweep, and never
-// fails or holds up the rows' deletion (A4).
+// fails or holds up the rows' deletion.
 func (b *Bot) deleteForGood(ctx context.Context, rows []Message) (u undeleted, err error) {
 	var ids, kept []uint
 	var later []FileCleanup
@@ -565,31 +564,31 @@ func queuedFiles(ctx context.Context) context.Context {
 }
 
 // keepForFileCleanup is what becomes of rows deleted for good whose Files
-// API uploads could not all be deleted (S14): each stays soft-deleted, so no
+// API uploads could not all be deleted: each stays soft-deleted, so no
 // conversation loads it, with the uploads' file ids, until the cleanup job
 // has deleted them and then deletes the row (FileCleanup), or a /clear_hard
 // of its conversation, which finds soft-deleted rows too, does. It keeps
-// only what that needs (blind H-B1 #3): its id, its uploads' ids, its bot
+// only what that needs: its id, its uploads' ids, its bot
 // and conversation (bot_id, chat_id, business_connection_id, thread_id:
 // the reconcile finds its uploads by its chat, unrecordedUploads), its
 // stamps and flags. What else made it a message goes at once, as the rest
-// of a deleted message does (D4): its text, its sender (ID, username and
+// of a deleted message does: its text, its sender (ID, username and
 // role), its sticker, its images' labels, its media notes, and the Telegram
 // messages it stood for or answered.
 // Its sender's record then counts it as no message of theirs (pruneUsers).
 // A blanking that fails is logged, and its rows go into the database's set
 // of blankings to try again (blankRetries), which the next tidy tick of any
 // bot of this process sharing the database blanks by id, within the minute,
-// and every tick after until that goes through (reblankFailed; blind H-B1
-// r5b #1, scoped r5b F-A, F-D). That set is kept in memory only: a process
+// and every tick after until that goes through (reblankFailed).
+// That set is kept in memory only: a process
 // that stops first leaves the row to the next start's pass
 // (blankOldKeptRows), which finds a row by its kept_row cleanup, if that
 // record was stored, or else to the retention sweep; with retention_days 0
 // there is none (sweepRetention), and the row keeps its text until a
-// /clear_hard of its conversation (hardDeleteScope; blind hc2h). The
+// /clear_hard of its conversation (hardDeleteScope). The
 // failure also marks the database (keptBlankFailed), and the next sweep
 // tick of a bot of this process runs that pass again, from the first
-// (maintain; scoped H-B1 r5 F1, blind r5 #1, r5b F-C).
+// (maintain).
 //
 // It reports whether the blanking went through.
 func (b *Bot) keepForFileCleanup(ids []uint) bool {
@@ -637,8 +636,8 @@ const oldKeptRowsChunk = `SELECT messages.id FROM file_cleanups CROSS JOIN messa
 	AND (` + keptRowNotBlank + `) ORDER BY file_cleanups.message_id LIMIT ?`
 
 // blankOldKeptRows blanks, as the bot's background jobs start, the rows
-// kept for their uploads before such rows were blanked (scoped H-B1 r2
-// F10), any bot's, as keepForFileCleanup blanks them: a row deleted, with
+// kept for their uploads before such rows were blanked, any bot's,
+// as keepForFileCleanup blanks them: a row deleted, with
 // a pending cleanup that keeps it, that still holds anything personal. It
 // reads only those rows, through the partial index of the cleanups that
 // keep a row (idx_file_cleanups_kept), and writes none already blank;
@@ -768,18 +767,18 @@ func (b *Bot) deleteRowFiles(ctx context.Context, row Message, batch *inlineDele
 
 // markFilesPendingCleanup takes the uploads deadFileIDs, which the Files API
 // no longer has (selfHeal), out of conversation k's live rows, the messages
-// of the images with them while those are kept aligned (R2), their labels
+// of the images with them while those are kept aligned, their labels
 // and those messages' notes (withoutImages), and returns how many rows it
 // wrote. Each row is written as stripRow writes it: only these columns,
 // only while the row is live (a Save of the copy read would bring back a
 // row a /clear deleted since, its upsert, or insert it again after a
 // /clear_hard), and only while it is as read, a compare-and-set, so a
 // Business deletion's trim that lands between the read and the write is
-// never undone (scoped r3 I-1): the deleted item's upload and message stay
+// never undone: the deleted item's upload and message stay
 // out of the row. A row it cannot strip (one that keeps changing under it,
 // trimAttempts misses, or whose write fails) is left as it is, its dead
 // upload with it: the failure is logged by its row, and the pass goes on to
-// the next row (blind r4 Minor 1). A read of the rows that fails is logged
+// the next row. A read of the rows that fails is logged
 // too. Each failure is logged here once, and the errors are returned
 // joined, or nil: a request that reads such a row later heals it again.
 func (b *Bot) markFilesPendingCleanup(ctx context.Context, k convKey, deadFileIDs []string) (int, error) {

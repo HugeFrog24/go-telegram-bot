@@ -81,7 +81,7 @@ func initDB() (*gorm.DB, error) {
 	}
 
 	// What a process that ended uncleanly erased in its last minute is
-	// still in the log (blind H-B1 r3 #4).
+	// still in the log.
 	truncateAtStart(db)
 
 	return db, nil
@@ -91,7 +91,7 @@ func initDB() (*gorm.DB, error) {
 // timeout, foreign keys, secure delete, a bounded log, and one connection,
 // logging through log (none given: GORM's silent logger).
 //
-// Secure delete (blind H-B1 #4) has SQLite overwrite with zeros what a
+// Secure delete has SQLite overwrite with zeros what a
 // statement deletes, on its page and on a page it frees: a message deleted
 // for good (a /clear_hard, a Business deletion, the retention sweep) leaves
 // no copy of its text in the file. FAST would leave whole pages freed with
@@ -125,7 +125,7 @@ func openDB(path string, log ...logger.Interface) (*gorm.DB, error) {
 // chunkRows is how many rows one statement of a long write that runs on
 // its own (dropStaleJournal, blankOldKeptRows) changes at most, and
 // chunkRowsPerRun how many one run of it changes: neither ever holds the
-// bot's only connection long while the bot polls (scoped H-B1 r3 F7), and
+// bot's only connection long while the bot polls, and
 // what is left goes to the next run.
 const (
 	chunkRows       = deletionChunk

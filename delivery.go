@@ -26,7 +26,7 @@ import (
 // draft, a stopped partial, an error reply, a sticker's answer, a voice
 // note's text fallback, and a notice. It splits the text to Telegram's
 // limit and rides out flood control within a bound, and it tells its caller
-// what reached the user, so that only that is recorded (H1).
+// what reached the user, so that only that is recorded.
 const (
 	// telegramMessageLimit is the text cap of sendMessage and
 	// sendMessageDraft: "1-4096 characters after entities parsing". The Bot
@@ -101,12 +101,12 @@ type answerStatusKey struct{}
 // written out whole once httptrace's WroteRequest says so with no error,
 // and, on a connection that counts what is written to it (countWrites), once
 // bytes left on it after the attempt got it (GotConn): WroteRequest fires as
-// soon as the request is in the transport's buffer, before its flush (blind
-// H-A r2 #1). Until then Telegram cannot have it, as a request cut short is
+// soon as the request is in the transport's buffer, before its flush.
+// Until then Telegram cannot have it, as a request cut short is
 // no request to it. Each of the transport's own attempts (a retry on a new
 // connection once a pooled one failed with nothing written, an HTTP/2 retry)
 // gets its connection afresh (GetConn), and starts unwritten and uncounted:
-// what counts is what the last attempt wrote (ruling R-e), on its own
+// what counts is what the last attempt wrote, on its own
 // connection. The Telegram client notes the HTTP status of the answer on
 // the context (telegramHTTP).
 func sendTraced(ctx context.Context, send func(ctx context.Context) (int, error)) (id int, seen sendTrace, err error) {
@@ -158,7 +158,7 @@ const connLayers = 8
 
 // countedOf is the countedConn conn is, or the one under it, through the
 // layers that name the connection under them (NetConn): TLS, and TLS in TLS
-// behind an https:// proxy (blind H-A r3 #3); nil when none.
+// behind an https:// proxy; nil when none.
 func countedOf(conn net.Conn) *countedConn {
 	for range connLayers {
 		switch c := conn.(type) {
@@ -271,8 +271,8 @@ func locationCut(cause error) error {
 }
 
 // mayHaveReached reports whether a send that failed with err, its request's
-// trace having seen seen, may have reached the user all the same (ruling
-// R-e, which refines R-b). When it is unclear whether Telegram processed
+// trace having seen seen, may have reached the user all the same.
+// When it is unclear whether Telegram processed
 // it, it counts as delivered: a duplicate answer is worse than a reply the
 // user can ask for again.
 //
@@ -305,7 +305,7 @@ func mayHaveReached(err error, seen sendTrace) bool {
 		return false
 	}
 	// An ok=false with no error code is not Telegram's: a gateway's JSON,
-	// whose HTTP status tells (scoped H-A r3 F2).
+	// whose HTTP status tells.
 	if code, ok := telegramErrorCode(err); ok && code != 0 {
 		return !clientError(code)
 	}
@@ -368,11 +368,11 @@ type textChunk struct {
 // splitText splits text into pieces of at most limit units, as size counts
 // them per rune (cutPieces), and leaves out every piece Telegram would
 // refuse as empty (emptyToTelegram): an empty message would cut the reply
-// short (blind H-A #2, r2 #3, r3 #1). Only a whole piece is left out, one of
+// short. Only a whole piece is left out, one of
 // blanks alone, as a run of blanks longer than a message makes; what of
 // such characters stands next to other text is kept, as it may mean
-// something there (a flag's tag characters, a direction mark, a joiner;
-// blind H-A r3 #2). A text of blanks has no piece.
+// something there (a flag's tag characters, a direction mark, a joiner).
+// A text of blanks has no piece.
 func splitText(text string, limit int, size func(rune) int) []textChunk {
 	return slices.DeleteFunc(cutPieces(text, limit, size), func(c textChunk) bool { return emptyToTelegram(c.text) })
 }
@@ -430,8 +430,7 @@ func emptyToTelegram(s string) bool {
 // refuses what is_empty_string (misc.cpp) calls empty, which takes as
 // spaces U+1680, U+180E, U+2000-U+200A, U+202F, U+205F, U+2800, U+3000,
 // U+FFFC and the tags U+E0000-U+E007F, trims the ASCII blanks, and skips
-// U+200B-U+200F, U+FEFF and U+00A0: a text of nothing else is empty (blind
-// H-A r3 #1).
+// U+200B-U+200F, U+FEFF and U+00A0: a text of nothing else is empty.
 func telegramBlank(r rune) bool {
 	switch {
 	case unicode.IsSpace(r), r >= 0 && r <= 0x20, r == 0x030A, r == 0x0333, r == 0x033F, r == 0x180E,
@@ -485,7 +484,7 @@ func clampToTelegram(text string) string {
 // delivered is what of a text reached the user: the text of the messages
 // that went out, as far as they reached into it, and their Telegram ids;
 // whether a message of it was lost on the way, after which nothing more of
-// the reply may go out but an error reply (lost; ruling R-d); and whether a
+// the reply may go out but an error reply (lost); and whether a
 // message of it may have reached the user with no id (maybe: its send failed
 // once its request was out, mayHaveReached).
 type delivered struct {
@@ -504,9 +503,9 @@ type delivered struct {
 // (mayHaveReached), with no id. For a part of turn's reply, before each
 // message it checks the turn, and once a clear stopped it (cancelClear),
 // the rest does not go out (errStaleReply), whatever context the reply goes
-// out on (scoped H-A F4). Each message that went out under an id is noted
-// as the turn's as soon as its send returns (noteSending, R3-2), and as
-// notice's, a notice's registration until its row records it (I-7). A nil
+// out on. Each message that went out under an id is noted
+// as the turn's as soon as its send returns (noteSending), and as
+// notice's, a notice's registration until its row records it. A nil
 // turn is no turn's, a nil notice no notice's.
 func (b *Bot) deliverTurnText(ctx context.Context, turn *chatTurn, notice *noticeIDs, to replyTarget, text string, budget *floodBudget) (delivered, error) {
 	var out delivered
@@ -537,8 +536,8 @@ func (b *Bot) deliverTurnText(ctx context.Context, turn *chatTurn, notice *notic
 // noteSending records message id, just sent, as one of turn's reply's
 // while the part it belongs to is still being sent (sendingIDs), and as one
 // notice, a Business notice's registration (noticeIDsSending), has gone out
-// as until its row records it (I-7), under turnsMu, taken alone: a deletion
-// of it meanwhile is of the bot's own message (runningSentIDs, R3-2;
+// as until its row records it, under turnsMu, taken alone: a deletion
+// of it meanwhile is of the bot's own message (runningSentIDs;
 // noticeSentIDs). A nil turn is no turn's, a nil notice no notice's.
 func (b *Bot) noteSending(turn *chatTurn, notice *noticeIDs, id int) {
 	if turn == nil && notice == nil {
@@ -567,7 +566,7 @@ func (b *Bot) sendReply(ctx context.Context, turn *chatTurn, to replyTarget, tex
 // budget, and what went out is noted on the turn (noteSent). Once a part was
 // lost, no later part goes out (errDeliveryBroken): the user would read the
 // rest as if nothing were missing; but for an error reply, which says that
-// something is (ruling R-d). A nil turn is a delivery of its own, with a
+// something is. A nil turn is a delivery of its own, with a
 // budget of its own.
 func (b *Bot) sendClaimed(turn *chatTurn, kind replyKind, send func(budget *floodBudget) (delivered, error)) (delivered, error) {
 	if err := b.claimReply(turn, kind); err != nil {

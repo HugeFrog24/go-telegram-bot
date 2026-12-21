@@ -22,7 +22,7 @@ import (
 )
 
 // The Telegram init's calls (initTelegramBot) are tried again while their
-// errors may pass (HC2-79): a bot whose getMe meets a dropped connection is
+// errors may pass: a bot whose getMe meets a dropped connection is
 // not dropped for it, and the other bots of the process run on whatever one
 // bot's init meets.
 const (

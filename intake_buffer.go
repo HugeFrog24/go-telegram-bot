@@ -31,7 +31,7 @@ type pendingIntake struct {
 	opened time.Time
 }
 
-// maxBatchWindows bounds a batch's wait (B6): however often new messages or
+// maxBatchWindows bounds a batch's wait: however often new messages or
 // edits re-arm its quiet window, it flushes at most this many windows after
 // its first message.
 const maxBatchWindows = 4
@@ -72,7 +72,7 @@ func (b *Bot) bufferIntake(req turnRequest) {
 }
 
 // textsOnWay is a conversation's text messages that joined memory but whose
-// batch or turn is not on record yet: a media turn waits for them (G5).
+// batch or turn is not on record yet: a media turn waits for them.
 type textsOnWay struct {
 	seqs    map[uint64]struct{}
 	changed chan struct{} // closed when one lands; nil while no one waits
@@ -183,7 +183,7 @@ func (b *Bot) touchIntake(k convKey, isEmojiOnly bool) bool {
 // The batch leaves the buffer and its turn is registered, or collected behind
 // the running turn, in one step under turnsMu, then intakeBuffersMu: a media
 // turn never finds the chat free with the batch out of the buffer and not yet
-// on record (G5).
+// on record.
 func (b *Bot) flushIntake(ctx context.Context, k convKey, seq uint64) {
 	want, memoryGen := b.flushWant(k)
 	chatMemory := b.getOrCreateChatMemory(k)

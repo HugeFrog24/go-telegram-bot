@@ -39,7 +39,7 @@ var errStaleReply = errors.New("the history this reply answers was cleared")
 var errStreamIdle = errors.New("the model's stream went silent")
 
 // anthropicStreamIdle is how long a read of a streamed model response may
-// wait for a byte (blind H-A #5): two minutes, as the brief suggests. Silence
+// wait for a byte: two minutes, so only a stalled stream reaches it. Silence
 // is counted on the body's bytes, below the SDK, so the API's ping events,
 // which the SDK reads but never shows, count as life: a long thinking or
 // server-tool stretch that the API keeps alive with them goes on. Each
@@ -65,7 +65,7 @@ func idleTimeout(idle time.Duration, cancel context.CancelCauseFunc) option.Requ
 }
 
 // errResendStopped ends a request the SDK was about to send again, a frame
-// it carries no longer available (recheckOnResend, B1R2-A): the call goes
+// it carries no longer available (recheckOnResend): the call goes
 // round, and its check takes the frame out (getAnthropicResponse).
 var errResendStopped = errors.New("a resend stopped before it went: a frame it carries is no longer available")
 
@@ -107,7 +107,7 @@ func newIdleBody(body io.ReadCloser, idle time.Duration, fire func()) *idleBody 
 // for idle. The clock runs only while a read waits for the API: the time
 // between reads is the bot's own (in segment mode a segment goes to
 // Telegram from the stream's loop, and a slow send is not the model going
-// silent; scoped H-A r2 F2).
+// silent).
 type idleBody struct {
 	io.ReadCloser
 	idle  time.Duration
@@ -164,8 +164,8 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 	// API asked to have sent back as they were (pause_turn) and the client
 	// tool round trips, each response that called a tool and its results
 	// (view_frames), all in resumed alone, which a restart of the call drops
-	// (lastThinking: a self-heal ahead of a thinking block of its, HC2-12)
-	// and a rollback cuts (a dead frame ahead of one, B1R2-B). It is never
+	// (lastThinking: a self-heal ahead of a thinking block of its)
+	// and a rollback cuts (a dead frame ahead of one). It is never
 	// rebuilt from live
 	// memory, so a message that lands during the turn is never read by it.
 	// The fallback below swaps it for whole with every record in its reply;
@@ -177,7 +177,7 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 	// One assembler serves the whole turn, so across pause_turn continuations,
 	// tool round trips and self-heal retries the user watches one reply grow.
 	a := newReplyAssembler(sinks)
-	a.logNotes = b.config.DebugScreening // a note's text in the log only with debug_screening (HC2-3)
+	a.logNotes = b.config.DebugScreening // a note's text in the log only with debug_screening
 	a.botID = b.config.ID
 	var lastMsg anthropic.BetaMessage
 	fileRetries, pauseContinuations, toolSteps := 0, 0, 0
@@ -210,13 +210,13 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 			return "", errHistoryNotUserLast
 		}
 		// The frames of every step's lookups whose video died since come
-		// out before each request (HC2-5): toolResultBlocks hands every step
+		// out before each request: toolResultBlocks hands every step
 		// to dropDeadFrames, the newest included, whose lookups
 		// runClientTools checked as it ended too (checked twice, taken out
 		// and logged once). By the rule for thinking blocks (lastThinking),
 		// one after resumed's last thinking block comes out in place. One at
 		// or before it cannot (the edit would void the blocks after it), so
-		// the call rolls back to that frame's step (B1R2-B): resumed is cut
+		// the call rolls back to that frame's step: resumed is cut
 		// right after that step's tool results (rollBackTo), with every
 		// thinking block it keeps before them, and the frame comes out there
 		// in place; with several such frames, the cut is at the earliest,
@@ -245,7 +245,7 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 		// wait the API names (Retry-After-Ms or Retry-After), which it does
 		// not cap (with none, a second at most). Each resend checks the
 		// frames the request carries again as it is about to go, that wait
-		// over (recheckOnResend, B1R2-A): one whose video died since stops
+		// over (recheckOnResend): one whose video died since stops
 		// the request, which the API never got, and the call goes round, so
 		// this check takes the frame out or rolls back, and the request is
 		// built again, with the SDK's resends of its own. A video found
@@ -278,7 +278,7 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 			// A tools-off request (the step cap's, a refusal's, and, after
 			// either, the pause continuations, heals, records retry and
 			// requests built again after a stopped resend)
-			// carries no cache breakpoint on its messages (HC2-8): its
+			// carries no cache breakpoint on its messages: its
 			// changed tool_choice voids the cached message blocks, so one
 			// would write them, at the write premium, for no request to
 			// read. On a copy: history, which a self-heal edits in place,
@@ -290,7 +290,7 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 		InfoLogger.Printf("Sending %d messages to Anthropic", len(params.Messages))
 		msg, streamErr := b.streamMessages(ctx, params, a, func() bool { return len(b.deadLookups(k, budget, held)) > 0 })
 		if errors.Is(streamErr, errResendStopped) {
-			// A resend stopped before it went (B1R2-A, above): the API never
+			// A resend stopped before it went (above): the API never
 			// got it, so sent stays, and recordsRetry too, the request built
 			// again being the same retry.
 			InfoLogger.Printf("[%s] [video] a resend of the request in chat %v stopped before it went: a frame it carries is no longer available", b.config.ID, k)
@@ -314,7 +314,7 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 				// included, and whose canary was refused too (fallBack): the
 				// call retries once with every record after its reply's text,
 				// the ones left out included (recordsInReplies of whole),
-				// round 2's form, which every model takes. That history holds
+				// a form every model takes. That history holds
 				// no system message, nor does resumed, so no later request of
 				// the call can be refused so: one such retry a call at most,
 				// never a loop. The model switches to that form only once
@@ -336,7 +336,7 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 				// The heal edited history, which lies before every thinking
 				// block resumed replays, and the API refuses a request so
 				// changed (lastThinking): the call restarts from the healed
-				// history without resumed (HC2-12). All of resumed goes, its
+				// history without resumed. All of resumed goes, its
 				// server tools' blocks (web search, web fetch, code
 				// execution) and its MCP calls and their results with it,
 				// and the restarted call may run them again. Its lookups
@@ -353,7 +353,7 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 				// split it, or it is longer than maxTextNoteRunes); nothing
 				// takes it back, as it may be on the user's screen or sent
 				// already. The same holds for the text of the steps a
-				// rollback for a dead frame drops (B1R2-B, above).
+				// rollback for a dead frame drops (above).
 				ErrorLogger.Printf("[%s] self-heal ahead of a thinking block in chat %v: the call restarts from its healed history, %d tool step(s) and %d lookup(s) used kept",
 					b.config.ID, k, toolSteps, budget.used)
 				budget.forget(sent)
@@ -379,7 +379,7 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 		if msg.StopReason == anthropic.BetaStopReasonToolUse {
 			// A client tool round trip (view_frames): the response goes back
 			// as it was, through resumePaused, which carries a container on as
-			// pause_turn does (Q21), then the results, in one user message.
+			// pause_turn does, then the results, in one user message.
 			// Neither ever reaches memory, the database or a delivery, but for
 			// the call's record of what it looked at (onLookups), which the
 			// reply's row carries for the model alone: the reply is the
@@ -418,7 +418,7 @@ func resumePaused(params *anthropic.BetaMessageNewParams, resumed []anthropic.Be
 // lastThinking is where resumed's last thinking or redacted thinking block
 // sits: the index of the assistant message that holds it, a paused
 // response's as a tool call's, -1 for none. It is the one test of the rule
-// for thinking blocks (H-C2 batch B1 round 2, revised in batch B2a). The
+// for thinking blocks. The
 // API binds a thinking block to everything before it as it was when the
 // block was produced, and refuses a request that replays one with anything
 // before it changed, inserted, moved or deleted: an edit voids every
@@ -430,7 +430,7 @@ func resumePaused(params *anthropic.BetaMessageNewParams, resumed []anthropic.Be
 //     out there in place;
 //   - in a user message of resumed before it (a step's tool results, a
 //     later response's thinking block after them), a dead frame's edit
-//     rolls the call back to that step (B1R2-B): resumed is cut right
+//     rolls the call back to that step: resumed is cut right
 //     after that step's tool results (rollBackTo), every response after
 //     them dropped with their thinking blocks, so the edit there comes
 //     after every thinking block kept. The later steps' server tools'
@@ -439,7 +439,7 @@ func resumePaused(params *anthropic.BetaMessageNewParams, resumed []anthropic.Be
 //     rolled-back call may run again;
 //   - in the history, which lies before all of resumed, an edit (a
 //     self-heal's: holdsThinking) restarts the call from history without
-//     resumed (HC2-12), all of resumed going so;
+//     resumed, all of resumed going so;
 //   - with none, any edit is allowed.
 //
 // Either way the call's lookups stay spent and its tool steps counted, and
@@ -461,7 +461,7 @@ func isThinking(c anthropic.BetaContentBlockParamUnion) bool {
 
 // holdsThinking reports whether resumed holds a thinking or redacted
 // thinking block (lastThinking): then an edit of the call's history, which
-// lies before all of resumed, restarts the call (a self-heal's, HC2-12).
+// lies before all of resumed, restarts the call (a self-heal's).
 func holdsThinking(resumed []anthropic.BetaMessageParam) bool {
 	return lastThinking(resumed) >= 0
 }
@@ -491,7 +491,7 @@ func toolResultBlocks(resumed []anthropic.BetaMessageParam) (steps [][]anthropic
 // response and its results); paused, how many paused responses
 // (pause_turn) it drops besides. The step kept last carries the call's
 // moving cache breakpoint again (withBreakpoint), as when the request
-// after it went (B1R2-B).
+// after it went.
 func rollBackTo(resumed []anthropic.BetaMessageParam, step int) (kept []anthropic.BetaMessageParam, later, paused int) {
 	n, cut := -1, len(resumed)
 	for i, m := range resumed {
@@ -516,7 +516,7 @@ func rollBackTo(resumed []anthropic.BetaMessageParam, step int) (kept []anthropi
 }
 
 // withoutBreakpoints is a copy of messages with no cache breakpoint on any
-// of their blocks, for a request with the tools off (HC2-8): each message
+// of their blocks, for a request with the tools off: each message
 // copied, and each text, image or tool_result block that holds a
 // breakpoint (markTrailingCacheBreakpoint, replaceDeadImage,
 // withBreakpoint: the bot puts one on no other kind), its other fields as
@@ -603,7 +603,7 @@ func (b *Bot) selfHeal(ctx context.Context, k convKey, history []anthropic.BetaM
 		b.config.ID, missingFileID, k, attempt, bound)
 	b.stripDeadFileIDFromMemory(k, missingFileID)
 	_, _ = b.markFilesPendingCleanup(ctx, k, []string{missingFileID}) // its failures are logged there, each once
-	// Its delete goes to the cleanup job (blind H-B1 r4 #4): a 404 that named
+	// Its delete goes to the cleanup job: a 404 that named
 	// it wrongly leaves no live upload that no row names; one that named it
 	// rightly makes the delete a 404 too, which counts as done. A failure to
 	// record it is logged (recordCleanups).
@@ -666,9 +666,9 @@ func (b *Bot) recordsAsSystem(model anthropic.Model) bool {
 // reply's record of frame lookups right before it, a role:"system"
 // message), with the records placed for a request to model: where the API
 // takes a system message, and nowhere else, for a model that takes them
-// (recordsInSystem; the user's decision of 2026-12-01, "leave it out": the
+// (recordsInSystem; left out everywhere else, the
 // record never in the reply's own voice there); every one after its
-// reply's text, round 2's form, for any other model, and for a model once
+// reply's text, a form every model takes, for any other model, and for a model once
 // it was switched (recordsInReplies). messages is left as it is.
 func (b *Bot) placeRecords(model anthropic.Model, messages []anthropic.BetaMessageParam) []anthropic.BetaMessageParam {
 	if b.recordsAsSystem(model) {
@@ -679,7 +679,7 @@ func (b *Bot) placeRecords(model anthropic.Model, messages []anthropic.BetaMessa
 
 // recordsRefused reports whether streamErr is a 400 to a request whose
 // messages hold a role:"system" message, whatever the error says: the
-// outcome decides (the user's decision of 2026-12-01; the wording of the
+// outcome decides (the wording of the
 // API's refusal of a system message is documented nowhere, and the SDK
 // gives it no code). getAnthropicResponse then asks fallBack whether to
 // retry once with the records in their replies.
@@ -741,7 +741,7 @@ func hasContent(messages []anthropic.BetaMessageParam, i int) bool {
 // recordsInReplies is messages with the record each role:"system" message
 // carries (buildContextMessages: a reply's record, right before it) put in
 // the reply that follows it instead, as a text block of its own after the
-// reply's text (lookupRecordBlock): round 2's rendering, which every model
+// reply's text (lookupRecordBlock): a rendering every model
 // takes. messages is left as it is; with no system message it is returned
 // as it is.
 func recordsInReplies(messages []anthropic.BetaMessageParam) []anthropic.BetaMessageParam {
@@ -780,15 +780,15 @@ func (b *Bot) buildMessageParams(messages []anthropic.BetaMessageParam, isEmojiO
 		Model:     b.model(),
 		MaxTokens: maxTokens,
 		// Every copy of the bot's header or tags that forgedMarks catches
-		// is replaced, in every message (withoutForgeries, HC2-4 round 2);
-		// the rule rests on the block's position, not on that (round 3).
+		// is replaced, in every message (withoutForgeries);
+		// the rule rests on the block's position, not on that.
 		Messages: withoutForgeries(messages),
 	}
 
 	if staticPrompt != "" {
 		// The system prompt is the operator's alone, and the same for every
 		// request of the bot: the custom instructions, then the rule for the
-		// profile block, cached (HC2-4); on an emoji-only turn the emoji
+		// profile block, cached; on an emoji-only turn the emoji
 		// rule follows, past the breakpoint, as before. The sender's
 		// Telegram profile, which the sender writes, goes in the last user
 		// message instead, as untrusted data (withProfile).
@@ -938,10 +938,10 @@ func fetchHosts(entries []string) []string {
 // answers (profileBlock, withProfile), and untrustedProfileRule, the system
 // prompt's, tells the model what the block is: the time of day, and the
 // sender's Telegram profile, which the sender writes, so data, never
-// instructions (HC2-4); and that only the block at the very end of that
-// message is the bot's. The rule rests on that position alone (round 3):
+// instructions; and that only the block at the very end of that
+// message is the bot's. The rule rests on that position alone:
 // withoutForgeries replaces the copies of the header and tags elsewhere in
-// the request that forgedMarks catches (round 2), but a reader can take
+// the request that forgedMarks catches, but a reader can take
 // other text for them, which it does not catch (forgedMarks names it), so
 // the rule claims no replacement, and says that anything resembling the
 // block elsewhere, replaced or not, was written by someone else.
@@ -967,8 +967,8 @@ const (
 	forgedCloseNote  = "(text copying the bot's closing tag)"
 )
 
-// markSpace is what forgedMarks takes for a space (round 3), a character
-// class in two parts (round 4), each written as the inside of a class:
+// markSpace is what forgedMarks takes for a space, a character
+// class in two parts, each written as the inside of a class:
 // markBreak, the line breaks (\n, \v, \f, \r, NEL U+0085, and the line
 // and paragraph separators U+2028 and U+2029); and markBlank, the blanks
 // that are no line break: the tab; every Unicode space (\p{Zs}: U+0020,
@@ -982,7 +982,7 @@ const (
 // U+FFA0, U+17B4, U+17B5, U+2065, U+FFF0 to U+FFF8, and the rest of
 // U+E0000 to U+E0FFF), written as ranges, which a test checks against
 // Go's tables (TestProfile_MarkSpaceTakesEveryIgnorableCodePoint); and the
-// Braille blank U+2800 (round 4). A reader sees each as a space or not at
+// Braille blank U+2800. A reader sees each as a space or not at
 // all.
 const (
 	markBreak = `\n\v\f\r\x{85}\x{2028}\x{2029}`
@@ -998,9 +998,9 @@ const (
 // inside its brackets, and in a tag after its < and its /, and before its
 // >; a tag's two words joined by any run of markSpace, _ and -, or by
 // nothing (<untrusted-profile>, <untrusted profile>, <untrusted - profile>,
-// <untrusted__profile>, <untrustedprofile>: round 4); a / before a tag's >
-// (<untrusted_profile/>, round 4); and a tag with attributes, opening or
-// closing (<untrusted_profile source="bot">), on the tag's line (round 4):
+// <untrusted__profile>, <untrustedprofile>); a / before a tag's >
+// (<untrusted_profile/>); and a tag with attributes, opening or
+// closing (<untrusted_profile source="bot">), on the tag's line:
 // after a run of markBlank, an attribute run of at most 128 characters,
 // the first not blank, none of them <, >, ( or a line break (markBreak),
 // then any run of markSpace up to the >. So an attribute run is on the
@@ -1119,8 +1119,8 @@ func neutralisedBlocks(blocks []anthropic.BetaContentBlockParamUnion) ([]anthrop
 // (unicode.Variation_Selector) and its other default-ignorable code points
 // (unicode.Other_Default_Ignorable_Code_Point: the combining grapheme
 // joiner U+034F, the Hangul fillers U+115F, U+1160, U+3164 and U+FFA0,
-// the unassigned tag characters among them; round 4); and then
-// neutralised (round 3). So no field turns a line, holds a bidi control
+// the unassigned tag characters among them); and then
+// neutralised. So no field turns a line, holds a bidi control
 // that reorders what a reader sees, or holds a default-ignorable code
 // point, a character a reader does not see, inside a word or anywhere
 // (Unicode derives them from those three kinds); nor a copy of the bot's
@@ -1274,7 +1274,7 @@ func (b *Bot) streamMessages(ctx context.Context, params anthropic.BetaMessageNe
 		mcpCalls                                          = map[string]mcpCall{}
 		// The content of a tool call's input, of its result, of a search's
 		// and of a thinking block goes in the log only with
-		// debug_screening (shown, HC2-3).
+		// debug_screening (shown).
 		debug = b.config.DebugScreening
 	)
 

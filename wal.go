@@ -17,8 +17,8 @@ import (
 
 // Secure delete (openDB) zeroes what a statement deletes in the database
 // file, but the write-ahead log keeps the frames written while the text was
-// live until it is overwritten, which a quiet database may never do (scoped
-// H-B1 r2 F3, blind r2 #3). So whatever deletes rows for good or blanks
+// live until it is overwritten, which a quiet database may never do.
+// So whatever deletes rows for good or blanks
 // them marks the database erased (markErased): the retention sweep, the
 // user prune, a deletion for good (a /clear_hard, a Business deletion), the
 // blanking of a row kept for its uploads, the cleanup job finishing one, a
@@ -26,8 +26,8 @@ import (
 // every delete of upload journal entries, whose names carry a chat and a
 // message; and within a minute the tidy loop truncates the log
 // (checkpointErased), at most once a tick for all the bots sharing the
-// database (blind H-B1 r5 #3). The tick truncates the log whenever it
-// holds anything, marked or not (scoped H-B1 r4 F4, F7): the mark is a
+// database. The tick truncates the log whenever it
+// holds anything, marked or not: the mark is a
 // process's own, so another process's erasure (one that shut down while
 // this one read, its own truncation busy), and a path that marks nothing
 // (a user's username changed), leave the log at the next tick too, or, once
@@ -36,7 +36,7 @@ import (
 // shell). The mark lives in memory only, so a process that ended
 // uncleanly within that minute (killed, crashed, its power cut) leaves the
 // text in the log: the next one truncates it as it opens the database
-// (initDB), before any bot starts (blind H-B1 r3 #4). The log is also kept to journalSizeLimit after each checkpoint, and
+// (initDB), before any bot starts. The log is also kept to journalSizeLimit after each checkpoint, and
 // truncated, then the database closed, which checkpoints and removes the
 // log, at shutdown (closeDB).
 
@@ -100,7 +100,7 @@ var logTruncations sync.Map
 
 // logTruncation is when the maintenance ticks of the bots sharing a
 // database last tried to truncate its log, and by which bot's tick, so
-// they try once a tick between them (blind H-B1 r5 #3, scoped r5 F4): the
+// they try once a tick between them: the
 // bot whose tick tried last tries at each of its ticks, and another only
 // once a tick has gone by since the last try ended (that bot stopped, or
 // its tick is late). pausedTo is until when the unmarked tries wait, after
@@ -171,7 +171,7 @@ func (b *Bot) checkpointErased() {
 	tries.tried(time.Now())
 	switch {
 	case err != nil:
-		if marked { // never false: an erasure marked while it ran keeps its mark (blind H-B1 r5b #2)
+		if marked { // never false: an erasure marked while it ran keeps its mark
 			erased.Store(true)
 		}
 		ErrorLogger.Printf("[%s] truncating the database's log: %v; tried again in a minute", b.config.ID, err)

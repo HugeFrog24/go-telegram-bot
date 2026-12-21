@@ -7,15 +7,15 @@ import (
 )
 
 // UploadJournal is an upload of a bot's to the Files API whose outcome the
-// bot may never learn (user decision D10): an entry is committed before the
+// bot may never learn: an entry is committed before the
 // upload's request is sent (openJournal), and removed once its outcome is
 // known (closeJournal): its file ID recorded on its row, or deleted by a
 // compensation, or that delete handed to the cleanup job; or at once, with
 // no upload made, when what it was for was taken, or given up, while the
 // entry was written (for example, a clear or a deletion took its item, its
 // Business connection was disabled, or a photo's album failed:
-// uploadItemImage's live, HC2-60), or when the Files API refused the
-// upload outright and stored nothing (uploadAnswer.refused, HC2-76). An
+// uploadItemImage's live), or when the Files API refused the
+// upload outright and stored nothing (uploadAnswer.refused). An
 // entry so removed at once whose removal fails (closeJournalEntries logs
 // it) stays until its life ends, when dropStaleJournal drops it: no file
 // bears its name for the reconcile to find. An upload that timed out,
@@ -25,17 +25,17 @@ import (
 // The reconcile deletes a listed file only while an open entry of its bot's
 // names it (reconcileUploads), so it never takes an upload its own database
 // did not start: a copy of the database's, or a restored backup's, new
-// uploads are not in its journal (scoped H-B1 r2 F7). Uploads made before
+// uploads are not in its journal. Uploads made before
 // the journal existed, and those of entries a restored backup lacks, are
-// never reconciled (the user's accepted trade-off): the expiry backstop
+// never reconciled (an accepted trade-off): the expiry backstop
 // (uploadExpiry) is what deletes those, where retention allows one.
 //
 // An entry holds the upload's name, which carries the chat and message
 // it was for and the upload's own nonce (formatUploadFilename), so none
 // outlives the upload it was made for: DropAfter is when it goes, MadeAt
 // plus the journalLife of its bot as it was made, as long as that upload
-// can exist, whatever retention its bot runs at or is swept at later
-// (blind H-B1 r5 #2); an entry made before entries held one (nil) goes at
+// can exist, whatever retention its bot runs at or is swept at later;
+// an entry made before entries held one (nil) goes at
 // uploadJournalLife (dropStaleJournal). Only the open entry's bot's
 // openJournal writes it. The reconcile matches an entry with a listed file
 // by its name alone (journaledUploads): its MadeAt and DropAfter only age
@@ -62,7 +62,7 @@ const uploadJournalLife = 30 * 24 * time.Hour
 // to 89), uploadJournalLife at most. An open entry holds a chat's ID (a
 // customer's Telegram ID in a private or Business chat) and a message's,
 // so, while retention_days is 1 to 29, it never outlives the messages it
-// was for by more than a day (blind H-B1 r3 #5).
+// was for by more than a day.
 func (b *Bot) journalLife() time.Duration {
 	if expiry, ok := b.uploadExpiry(); ok && expiry < uploadJournalLife {
 		return expiry
@@ -74,7 +74,7 @@ func (b *Bot) journalLife() time.Duration {
 // name, before its request is sent, and returns its ID. An upload whose
 // entry cannot be committed is not made. It is made at Telegram's time
 // when known (telegramNow): a host clock running fast would date it ahead,
-// and it would outlive its bound (scoped H-B1 r3 F3). It is dropped after
+// and it would outlive its bound. It is dropped after
 // its journalLife from then, as its upload expires (DropAfter).
 func (b *Bot) openJournal(name string) (uint, error) {
 	made := b.telegramNow()
@@ -109,7 +109,7 @@ func (b *Bot) closeJournal(fileIDs []string) {
 // takeJournal takes the journal entries of the uploads fileIDs out of the
 // bot's memory of them (uploadLanded), and returns those it held: once an
 // upload's outcome is known, or all that could be done about it was
-// (compensatingDelete), the bot keeps no entry of it (blind H-B1 r3 #2).
+// (compensatingDelete), the bot keeps no entry of it.
 func (b *Bot) takeJournal(fileIDs []string) []uint {
 	b.journalMu.Lock()
 	defer b.journalMu.Unlock()
@@ -141,9 +141,9 @@ func (b *Bot) closeJournalEntries(entries []uint) {
 // oldest uploads choosing first. A name carries its upload's nonce
 // (formatUploadFilename), so an entry names one upload only: a held twin
 // of an orphan (Telegram delivering its message again), or a copy of the
-// database's upload of the same message, has a name of its own (blind H-B1
-// r4 #1, #3). Only names from before the nonce, or that an earlier
-// version's SDK sent again (HC2-76: copies of one upload under its one
+// database's upload of the same message, has a name of its own.
+// Only names from before the nonce, or that an earlier
+// version's SDK sent again (copies of one upload under its one
 // entry), can be shared, by several uploads (and, before the nonce,
 // entries), and none of those entries outlives uploadJournalLife. The
 // entries are read deletionChunk names at a time.
@@ -191,7 +191,7 @@ func (b *Bot) journaledUploads(uploads []listedUpload) ([]listedUpload, error) {
 // A host clock behind keeps them longer, by as much as it is behind. more
 // reports, and journalLeft records, that a drop stopped at its run's bound:
 // the maintenance loop runs it again at the catch-up pace, until the
-// backlog is drained (scoped H-B1 r4 F8).
+// backlog is drained.
 func (b *Bot) dropStaleJournal() (more bool) {
 	defer func() { b.journalLeft.Store(more) }()
 	now, known := b.earlierNow()

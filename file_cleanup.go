@@ -14,7 +14,7 @@ import (
 )
 
 // FileCleanup is a Files API upload the bot still has to delete: one whose
-// delete failed (EXT-6), wherever it was asked for (a /clear_hard, a
+// delete failed, wherever it was asked for (a /clear_hard, a
 // Business deletion, a compensation after an upload no message holds, a
 // retention sweep, a reconcile), or one a retention sweep handed straight to
 // the cleanup job. The job (runFileCleanup) deletes it, with backoff, until
@@ -25,7 +25,7 @@ import (
 // MessageID is the row that held the upload, 0 for none. Once the upload is
 // gone it leaves that row (stripUploads), so no row keeps the id of an
 // upload that is gone. KeptRow marks a row kept, soft-deleted and with its
-// text gone, only for its uploads (S14, keepForFileCleanup): once it holds
+// text gone, only for its uploads (keepForFileCleanup): once it holds
 // none, the job deletes it for good. idx_file_cleanups_kept is the rows
 // kept so (blankOldKeptRows).
 type FileCleanup struct {
@@ -182,7 +182,7 @@ func (b *Bot) fileGone(c FileCleanup) error {
 				return fmt.Errorf("deleting kept row %d for good: %w", c.MessageID, err)
 			}
 			b.markErased()
-			b.dropVideosOf([]uint{c.MessageID}, "its kept row was deleted for good") // gone as it was kept, unless that failed (A3)
+			b.dropVideosOf([]uint{c.MessageID}, "its kept row was deleted for good") // gone as it was kept, unless that failed
 		}
 	}
 	return b.db.Delete(&FileCleanup{}, c.ID).Error
@@ -215,8 +215,8 @@ func (b *Bot) stripUploads(row uint, gone map[string]bool) (left int, err error)
 // a deletion's trim, another strip, an item recorded, or labels or notes
 // written meanwhile are never undone, and the notes it keeps are judged
 // against the own message the row has as written (noteCounts falls back to
-// it once the list is empty; scoped Task 4 r2 #1). stored is the lists as
-// read (readStored), which it compares byte for byte (col IS ?; HC2-31). On
+// it once the list is empty). stored is the lists as
+// read (readStored), which it compares byte for byte (col IS ?). On
 // a miss it reads the row again, with them, and strips that: trimAttempts
 // tries at most, each miss another write that went through, and then it
 // gives up (errAlbumRowContended), having written no copy it read. db is
@@ -227,7 +227,7 @@ func (b *Bot) stripUploads(row uint, gone map[string]bool) (left int, err error)
 // the row holds then (0 once it is gone), whether it wrote, and what of a
 // writer's bug the write dropped (stray), for the caller to log once. A strip of
 // an album video item's sheet takes the item, and so its video, with it
-// (withoutImages; m-1, accepted: video Task 6's decision 2).
+// (withoutImages).
 func stripRow(db func() *gorm.DB, row Message, stored storedJSON, drop func(fileID string) bool,
 	cleaned func() time.Time) (left int, stripped bool, stray strayMedia, err error) {
 	for try := range trimAttempts {

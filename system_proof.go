@@ -26,7 +26,7 @@ const canaryTimeout = 30 * time.Second
 // (its errors page, platform.claude.com/docs/en/api/errors), and each bot
 // may carry a key of its own (anthropic_api_key). A 400 within it, at that
 // bot, is answered as that canary was, with no request of its own
-// (fallBack; I-26); another bot's 400 sends that bot's own canary.
+// (fallBack); another bot's 400 sends that bot's own canary.
 const canaryBackOff = 10 * time.Minute
 
 // canarySystemText is the role:"system" message of the canary

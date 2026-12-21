@@ -14,13 +14,13 @@ import (
 // Install is the database's one install record: the marker every upload of
 // this install's bots is named with (formatUploadFilename), and the
 // reconcile looks for (reconcileUploads), so two installs that share an
-// Anthropic workspace never take each other's uploads (ruling R-g): each
+// Anthropic workspace never take each other's uploads: each
 // database numbers its first bot 1, so a bot's ID tells no install from
 // another. The marker is random, made once, on the first start against the
 // database, and read back on every start after it; nothing of the config or
 // its secrets goes into it. A copy of the database is the same install.
-// (A database a build of H-B1 round 5 ran holds a kept_rows_blanked_at
-// column too, which nothing reads or writes any more: scoped H-B1 r5 F1.)
+// (A database an earlier build ran may hold a kept_rows_blanked_at
+// column too, which nothing reads or writes any more.)
 type Install struct {
 	ID        uint   `gorm:"primaryKey"`
 	Marker    string `gorm:"not null"`

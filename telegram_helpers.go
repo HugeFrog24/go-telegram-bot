@@ -122,7 +122,7 @@ type replyTarget struct {
 	shared bool
 	// forum: threadID is a topic of a forum supergroup, or of a private
 	// chat with the bot (a bot with forum topic mode), and so names a
-	// conversation of its own (conv; user decision D2).
+	// conversation of its own (conv).
 	forum bool
 	// forumChat: the chat is a forum supergroup (has topics), whatever topic
 	// the message is in, the General one included: its rows from before
@@ -131,7 +131,7 @@ type replyTarget struct {
 	// directTopic: the chat is a channel's direct-messages chat, and
 	// threadID is the topic of it that holds one user's messages to the
 	// channel (direct_messages_topic): a conversation of its own, sent to
-	// with direct_messages_topic_id rather than message_thread_id (R14).
+	// with direct_messages_topic_id rather than message_thread_id.
 	directTopic bool
 }
 
@@ -154,7 +154,7 @@ func (t replyTarget) directMessagesTopic() int {
 
 // topiclessDirectMessage reports whether msg is in a channel's
 // direct-messages chat but names no topic of it: the bot cannot tell whose
-// conversation it belongs to, so it is left (R14).
+// conversation it belongs to, so it is left.
 func topiclessDirectMessage(msg *models.Message) bool {
 	return msg.Chat.IsDirectMessages && msg.DirectMessagesTopic == nil
 }

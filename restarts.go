@@ -7,10 +7,10 @@ import (
 	"golang.org/x/time/rate"
 )
 
-// L5 (Task B r2 carry): a deletion in a Business chat restarts the running
+// A deletion in a Business chat restarts the running
 // turn that read, or answers, a message it takes (stopForRemovalLocked; not
-// a reply it takes only on a guess, HC2-72 F1), at no cost to the customer, who can delete and resend at will; so does
-// the customer's own /clear there (HC2-64: a business owner's commands in a
+// a reply it takes only on a guess), at no cost to the customer, who can delete and resend at will; so does
+// the customer's own /clear there (a business owner's commands in a
 // Business chat are never run), which they can send and resend too, as
 // often as their command limit lets them (commandAllowed: no one is exempt
 // in a Business chat).
@@ -91,7 +91,7 @@ func (b *Bot) takeRestart(k convKey) (delay time.Duration, now bool) {
 }
 
 // sweepRestartBudgets evicts the restart budgets that are full: as a fresh
-// one, nothing is lost (L1).
+// one, nothing is lost.
 func (b *Bot) sweepRestartBudgets() {
 	now := b.clock.Now()
 	lossless := func(l *rate.Limiter) bool { return full(l, now) }
@@ -108,7 +108,7 @@ type deferredRestart struct {
 
 // deferRestart runs req, the rerun of a turn a deletion or the customer's
 // own clear cancelled past its restart budget, after delay, as a flush of
-// its conversation k (respondToChat), holding k in flight until then (L1's
+// its conversation k (respondToChat), holding k in flight until then (its
 // pending restart). Nothing is deferred once the bot stops
 // (stopDeferredRestarts), and a rerun whose update's context ended returns
 // at once. respondToChat reads the conversation's memory generation afresh,
@@ -147,7 +147,7 @@ func (b *Bot) takeDeferred(d *deferredRestart) bool {
 	return !b.restartsStopped
 }
 
-// stopDeferredRestarts stops the deferred reruns as the bot stops (A3): no
+// stopDeferredRestarts stops the deferred reruns as the bot stops: no
 // timer fires from then on, each one stopped releases its conversation's
 // hold, and a rerun already running is waited for, within at most.
 func (b *Bot) stopDeferredRestarts(within time.Duration) bool {
@@ -167,7 +167,7 @@ func (b *Bot) stopDeferredRestarts(within time.Duration) bool {
 }
 
 // runGroup counts work under way, as a sync.WaitGroup does, but a wait for
-// it can give up and leave nothing behind (waitWithin, M10): a WaitGroup's
+// it can give up and leave nothing behind (waitWithin): a WaitGroup's
 // Wait cannot be given up, so a timed wait on one leaves a goroutine
 // blocked until the work ends. Its mu is a leaf.
 type runGroup struct {

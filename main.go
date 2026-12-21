@@ -61,9 +61,9 @@ func main() {
 			go bot.Start(ctx)
 
 			<-ctx.Done()
-			// A video job's download is removed (scoped Task 5 r2 F1), a
+			// A video job's download is removed, a
 			// turn cut short still removes its status message, and the
-			// background jobs stop at the run they are in (scoped H-B1 M8):
+			// background jobs stop at the run they are in:
 			// all within one deadline, and every bot waits from the same
 			// moment, so the exit waits shutdownGrace at most.
 			bot.stop(shutdownAt.deadline())
@@ -74,7 +74,7 @@ func main() {
 
 	wg.Wait()
 	// Nothing runs on the database now: closing it checkpoints its log and
-	// removes it (E5).
+	// removes it.
 	closeDB(db)
 
 	InfoLogger.Println("All bots have stopped. Exiting application.")
@@ -95,9 +95,9 @@ func logStartFailure(id string, err error) {
 
 // processBots is what the bots of one process share: the sweep of the
 // bots of the database no config here runs, which one of those that run
-// takes on (scoped H-B1 M7), the registry of the Business connections
+// takes on, the registry of the Business connections
 // every one of them serves, so that no two of them answer each other's
-// businesses (L6), and what is known per model of its taking a
+// businesses, and what is known per model of its taking a
 // role:"system" message (systemProofs), so that a model is proven or
 // switched once for the process, whichever bot's call it was. Each bot
 // sends its own canaries, and one the API refused (a 400) or that failed
@@ -118,8 +118,8 @@ func newProcessBots(configs []BotConfig, notRun configsNotRun) processBots {
 // newBot is the bot of cfg (NewBot), sharing what the process's bots share.
 // Its Telegram init is tried again while its errors may pass, until ctx, the
 // process's run, ends (initTelegramBot), and meanwhile it is not marked: no
-// stand-in of the steward's ever stands for a bot that may yet start
-// (HC2-43). One whose start fails for good (a bad token, a database error)
+// stand-in of the steward's ever stands for a bot that may yet start.
+// One whose start fails for good (a bad token, a database error)
 // is not retried, and is marked: the steward sweeps its videos as those of
 // a bot not run here (startFailed). One whose start the process's stop
 // ended (errStartStopped) is not marked: the process is ending.

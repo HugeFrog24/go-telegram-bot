@@ -118,7 +118,7 @@ type chatTurn struct {
 	// replyNowhere: a clear of the whole conversation, sent in it, landed
 	// after this committed turn read messages it deletes (clearInPlaceLocked):
 	// its reply is sent, and what it answers counts as answered, but it is
-	// stored nowhere, not even aside (user decision D7, blind r5 #1c).
+	// stored nowhere, not even aside.
 	replyNowhere bool
 	// shown: the turn's answer is on its way to the user (markCommitted): its
 	// draft or first segment is out, or its reply is being filed and sent
@@ -126,21 +126,21 @@ type chatTurn struct {
 	// it is never restarted, but has shown nothing until then. A send that
 	// is claimed sets it (claimReply), and one that delivered nothing, of a
 	// reply nothing of which reached the user, clears it again (noteSent):
-	// nothing of the turn is on screen (scoped H-A F5).
+	// nothing of the turn is on screen.
 	shown bool
 	// drafted: a draft of the turn's reply was handed to Telegram, which may
 	// show it whether or not its call comes back (handDraft), so the user may
-	// have read it though nothing of the reply was sent (blind H-A #1).
+	// have read it though nothing of the reply was sent.
 	drafted bool
 	// broken: a part of the turn's reply was lost on its way (noteSent), so
 	// no later part goes out (claimReply, errDeliveryBroken), as within one
 	// delivery (deliverTurnText): what followed would read as if nothing were
-	// missing (scoped H-A F3). Its error reply still does (ruling R-d).
+	// missing. Its error reply still does.
 	broken bool
 	// disabled: the turn was stopped by its Business connection's disable
 	// (stopConnection), not by a clear: it sends nothing more, but what of
-	// its reply went out before is filed all the same (ruling R-a,
-	// fileReply), unless a clear or deletion that reaches what it read
+	// its reply went out before is filed all the same
+	// (fileReply), unless a clear or deletion that reaches what it read
 	// lands first (stopForRemovalLocked).
 	disabled bool
 	// dropDraft drops what the turn's draft holds unsent (draftStream's
@@ -158,18 +158,18 @@ type chatTurn struct {
 	mediaRow  uint
 	// mediaSent is the newest Telegram message of a media turn's message
 	// (newestSentID), recorded at admission: a clear sent before it does not
-	// stop the turn (V1).
+	// stop the turn.
 	mediaSent int
 	// sentIDs are the Telegram messages the turn's reply went out as, so
 	// far, and sentText what of the reply they carried (noteSent): the reply
 	// is filed as what went out (recordDelivered), with those messages, so a
-	// deletion of any of them takes it (R2).
+	// deletion of any of them takes it.
 	sentIDs  []int
 	sentText string
 	// sendingIDs are the messages of the part being sent that went out
 	// already (noteSending), each from the moment its send returned, until
 	// the part's send is over and noteSent records them in sentIDs: the
-	// bot's own meanwhile too (runningSentIDs, R3-2). Never filed, so no
+	// bot's own meanwhile too (runningSentIDs). Never filed, so no
 	// message is counted twice.
 	sendingIDs []int
 	// sentMaybe: a message of the reply may have reached the user with no
@@ -178,27 +178,27 @@ type chatTurn struct {
 	// deletedUnplaced is the newest message a deletion in the turn's Business
 	// conversation named, while the turn ran, that the bot had no row of
 	// (noteUnplacedDeletion): its reply, filed after it, may have gone out as
-	// that message, with no id (discardIfUnplaced, ruling R-f).
+	// that message, with no id (discardIfUnplaced).
 	deletedUnplaced int
 	// heldStoodDown are the customer messages, by row id, its context held
-	// as ones the business owner's hand reply answered (stoodDown, D1): to
+	// as ones the business owner's hand reply answered (stoodDown): to
 	// the model they were answered already, so the turn's reply does not
 	// answer them (fileReply), and once that hand reply is deleted another
-	// turn answers them (restoreStoodDown; D5, strict reading). Set with its
+	// turn answers them (restoreStoodDown). Set with its
 	// snapshot.
 	heldStoodDown map[uint]bool
 	// readUnanswered are the user messages its context held unanswered
 	// (above answeredThrough as it read them), each by its sequence, row,
 	// newest Telegram message and sender: what its reply answers, which
 	// later messages can trim out of the window before the reply is filed,
-	// so fileReply reads those trimmed since here too (trimmedOf, answersID,
-	// HC2-67a), and so does a clear or a deletion that runs meanwhile
-	// (stopForRemovalLocked, scoped G1 F1). Set with its snapshot.
+	// so fileReply reads those trimmed since here too (trimmedOf, answersID),
+	// and so does a clear or a deletion that runs meanwhile
+	// (stopForRemovalLocked). Set with its snapshot.
 	readUnanswered []readMessage
 	// redos is how often the turn wrote its reply again (claimReply).
 	redos int
 	// deferred: a deletion or the customer's own clear cancelled the turn
-	// to restart it past its restart budget (L5, takeRestart): its rerun
+	// to restart it past its restart budget (takeRestart): its rerun
 	// waits restartDelay on a timer of its own (deferRestart) instead of
 	// taking the chat at once.
 	deferred     bool
@@ -213,7 +213,7 @@ type chatTurn struct {
 	// carries its own call's alone.
 	lookupNote string
 	// lookupScope is what the turn's lookups may name: the videos of the
-	// context it read last (markContext), nil before it read any (HC2-13).
+	// context it read last (markContext), nil before it read any.
 	lookupScope *lookupScope
 }
 
@@ -297,7 +297,7 @@ func (b *Bot) beginTextTurnLocked(req turnRequest, wantSeq uint64, chatMemory *C
 				b.config.ID, req.chatID, wantSeq, running.seq)
 		case !running.committed:
 			// A message's flush reruns at once, though a deletion or an own
-			// clear past its restart budget deferred the rerun (L5): the new
+			// clear past its restart budget deferred the rerun: the new
 			// message is the trigger that answers what is left.
 			running.reason, running.deferred = cancelRestart, false
 			running.rerun, running.rerunWant = &req, wantSeq
@@ -364,7 +364,7 @@ func (b *Bot) markContext(turn *chatTurn, messages []Message, frontierSeq, memor
 	// turn that reads again (claimReply's redo) having shown nothing reads
 	// memory as the clear left it; a clear from here on sets its reply aside
 	// anew. One that showed anything, or delivered it, keeps what the clear
-	// set: that reply came from what the clear deleted (blind H-A #1).
+	// set: that reply came from what the clear deleted.
 	if !turn.shown && !turn.reachedLocked() {
 		turn.replyAside, turn.replyNowhere = false, false
 	}
@@ -442,8 +442,8 @@ func (b *Bot) lookupSink(turn *chatTurn) func(string) {
 // turnLookupScope is the lookupScope of the turn whose own context ctx is
 // (registerTurnLocked), under turnsMu: nil, the empty scope, for a turn
 // that has read no context yet, and for a context of no turn's, so a
-// lookup outside a turn names no video (the scope fails closed: blind
-// hc2b1 #2). Every call of the model of the bot runs on its turn's
+// lookup outside a turn names no video (the scope fails closed).
+// Every call of the model of the bot runs on its turn's
 // context; a test that calls the model or a lookup directly gives it a
 // turn's (inTurnReading, inTurnReadingAll: test files alone).
 func (b *Bot) turnLookupScope(ctx context.Context) *lookupScope {
@@ -458,8 +458,8 @@ func (b *Bot) turnLookupScope(ctx context.Context) *lookupScope {
 
 // turnLookupPerson is the asker of the lookups of the turn whose own
 // context ctx is: whose asker's share of the lookup slot they are charged
-// to (HC2-7; lookupShares), beside the videos' share of each one's
-// video's sender when that is another's (videoSender; R2-1, R3-1:
+// to (lookupShares), beside the videos' share of each one's
+// video's sender when that is another's (videoSender;
 // lookupVideoShares). Under turnsMu: the sender of the message the turn
 // answers, as the turn has it on record (a media turn's message's,
 // mediaFrom; any other turn's request's, req.userID), keyed as a video's
@@ -469,8 +469,8 @@ func (b *Bot) turnLookupScope(ctx context.Context) *lookupScope {
 // request's sender's: the newest message's (pendingIntake). A rerun
 // carries a request too, and is that request's sender's: a turn restarted
 // by an edit is the edit's request's, so its asker is the edited
-// message's sender, whoever's the newest message is (restartForEdit; the
-// scoped re-check of round 2, finding 1); a turn restarted for a removal
+// message's sender, whoever's the newest message is (restartForEdit);
+// a turn restarted for a removal
 // keeps the stopped turn's request, and so its sender, whoever's messages
 // the removal took (restartForRemovalLocked); the text turn that answers
 // others' messages in the place of a media turn whose own message a
@@ -503,12 +503,12 @@ func (b *Bot) turnLookupNote(turn *chatTurn) string {
 
 // handDraft is the step before a draft of turn's reply goes to Telegram,
 // under turnsMu: a turn cancelled for any reason (a clear, the user's Stop,
-// a restart) shows nothing more (scoped H-A r2 N1), and a draft whose text
+// a restart) shows nothing more, and a draft whose text
 // is no longer the newest its stream holds (a redo dropped it, under this
 // lock, claimReply) does not go out. Any other is handed over: the turn
 // is committed, shown and drafted from here on, whether or not the call
 // comes back, so a clear that catches its reply then never has it written
-// again (blind H-A #1). d.mu is taken under turnsMu.
+// again. d.mu is taken under turnsMu.
 func (b *Bot) handDraft(turn *chatTurn, d *draftStream, text string) bool {
 	b.turnsMu.Lock()
 	defer b.turnsMu.Unlock()
@@ -544,7 +544,7 @@ func (b *Bot) stopTurn(k convKey, draftID int) bool {
 // restartForEdit reruns a turn that is reading the pre-edit text of the
 // message at msgSeq and has shown nothing yet. Reports whether it did. A
 // committed turn keeps going: the user has already seen a reply to the old
-// wording. Edits restart a given turn's work at most once (B6): a turn that
+// wording. Edits restart a given turn's work at most once: a turn that
 // is itself an edit's rerun is not restarted again; the edit is collected
 // behind it as any flush is, and as the turn read the message, does not
 // rerun it (finishTurn).
@@ -561,7 +561,7 @@ func (b *Bot) restartForEdit(req turnRequest, msgSeq uint64) bool {
 		return false
 	}
 	req.editRestart = true
-	running.reason, running.deferred = cancelRestart, false // the edit's rerun goes at once (L5)
+	running.reason, running.deferred = cancelRestart, false // the edit's rerun goes at once
 	running.rerun, running.rerunWant = &req, msgSeq
 	running.rerunFirst = earliest(running.rerunFirst, running.firstSeq, msgSeq)
 	running.cancel()
@@ -582,7 +582,7 @@ func (b *Bot) editTargetLocked(k convKey, msgSeq uint64) *chatTurn {
 
 // editWouldAct reports whether an edit of the message at msgSeq in
 // conversation k would re-arm a quiet window or restart a turn, both of
-// which a sender over their rate limit may not do (B6).
+// which a sender over their rate limit may not do.
 func (b *Bot) editWouldAct(k convKey, msgSeq uint64) bool {
 	b.turnsMu.Lock()
 	defer b.turnsMu.Unlock()
@@ -626,13 +626,13 @@ const (
 	// a sticker's answer, a voice reply or its text fallback.
 	replyWhole
 	// replyError is an error reply, held whole too. It goes out after a lost
-	// part of the reply as well (ruling R-d): it tells the user that
+	// part of the reply as well: it tells the user that
 	// something is missing.
 	replyError
 	// replyFinal is the final message of a reply streamed as drafts
 	// (newAnswerOutput), which goes out whole once the model is done: until
 	// a draft of it was handed to Telegram, nothing of it reached the user,
-	// and it is held whole as replyWhole is (HC2-70); after that, it is a
+	// and it is held whole as replyWhole is; after that, it is a
 	// part as any other.
 	replyFinal
 )
@@ -640,8 +640,8 @@ const (
 // claimReply is the step before a message of turn's reply, of kind, goes
 // out, under turnsMu: a turn a clear stopped (cancelClear) sends nothing
 // more, and gets errStaleReply; nor does one a part of whose reply was lost
-// (broken), with errDeliveryBroken, but for its error reply (replyError,
-// ruling R-d: only the reply's content stops there); any other is
+// (broken), with errDeliveryBroken, but for its error reply (replyError:
+// only the reply's content stops there); any other is
 // committed and shown from here on (as markCommitted), so a clear that
 // lands while its reply goes out does as one landing after it does: it
 // stops the turn only when it takes all the turn answers, and otherwise
@@ -655,11 +655,11 @@ const (
 // first (replyNowhere, clearInPlaceLocked), with nothing of the turn's reply
 // delivered to the user (reachedLocked: no message of it went out and no
 // draft of it was handed to Telegram; a send claimed before that delivered
-// nothing does not count, scoped H-A F1): it was written from what the
+// nothing does not count): it was written from what the
 // clear deleted. The turn writes it again instead, from memory as the clear
 // left it (errReplyRedo), at most maxReplyRedos times; it stays the turn it
 // was, holding the conversation, and what it answers is answered once, by
-// the reply that goes out (I3, I4).
+// the reply that goes out.
 func (b *Bot) claimReply(turn *chatTurn, kind replyKind) error {
 	if turn == nil {
 		return nil
@@ -732,7 +732,7 @@ func (b *Bot) endTurn(turn *chatTurn) {
 //   - with handOver, to a rerun that still has something to answer and was
 //     collected before the oldest waiting media turn took its ticket: text
 //     sent before the media goes first;
-//   - otherwise to that media turn (F6: steady text cannot starve it), with
+//   - otherwise to that media turn (steady text cannot starve it), with
 //     the rerun, if any, collected behind it; unless a batch from before its
 //     ticket is waiting that it may not take over, which beginMediaTurn then
 //     runs first;
@@ -754,7 +754,7 @@ func (b *Bot) closeTurn(turn *chatTurn, handOver bool) (*turnRequest, *chatTurn,
 			b.config.ID, turn.seq, turn.conv, h.want)
 		return nil, nil, nil
 	case h.deferred:
-		b.deferRestart(turn.conv, *h.rerun, h.delay) // past its restart budget (L5)
+		b.deferRestart(turn.conv, *h.rerun, h.delay) // past its restart budget
 		return nil, nil, nil
 	case h.runnable && h.media != nil:
 		InfoLogger.Printf("[%s] turn: chat %v collected message %d runs after waiting media turn %d",
@@ -772,7 +772,7 @@ type handover struct {
 	rerun         *turnRequest
 	want          uint64
 	due, runnable bool
-	// deferred: the rerun waits delay for its restart budget (L5); the
+	// deferred: the rerun waits delay for its restart budget; the
 	// chat is not handed to it.
 	deferred bool
 	delay    time.Duration
@@ -858,7 +858,7 @@ func (b *Bot) deliverTurn(turn *chatTurn, req turnRequest, out replyOutput, join
 	switch b.claimDelivery(turn) {
 	case cancelClear:
 		InfoLogger.Printf("[%s] turn %d for chat %d dropped: the chat's history was cleared, or its connection disabled", b.config.ID, turn.seq, req.chatID)
-		b.recordDelivered(turn, req.conv()) // what went out before a disable (R-a); a cleared turn files nothing
+		b.recordDelivered(turn, req.conv()) // what went out before a disable; a cleared turn files nothing
 		return false
 	case cancelRestart:
 		// Also when the call finished before it noticed: the turn showed

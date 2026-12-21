@@ -10,9 +10,9 @@ import (
 // every cleanup; the retention sweep first after catchUp, then every
 // hourly, or after catchUp again while a run stopped at its bound; the
 // reconcile first after catchUp, then every reconcile, on a timer of its
-// own (scoped H-B1 M1); beat's heartbeat at the start, then every
+// own; beat's heartbeat at the start, then every
 // heartbeat, or every catchUp until one is recorded; tidy's sweeps of
-// what the bot keeps in memory every tidy (A2); and the video sweep at the
+// what the bot keeps in memory every tidy; and the video sweep at the
 // start, then every videos (sweepVideosEvery). A zero field takes the
 // production value.
 type jobSchedule struct {
@@ -48,10 +48,10 @@ const heartbeatInterval = 30 * time.Minute
 
 // heartbeat records on the bot's record that a process runs it, now, by the
 // later of the bot's clock and Telegram's time (laterNow): the steward of
-// another process sharing the database leaves the bot to this one (user
-// decision D9, orphanSweep). While Telegram has said no time it records
-// nothing, logged once: a host clock behind would make the bot look gone
-// (scoped H-B1 r3 F5). It reports whether it recorded it.
+// another process sharing the database leaves the bot to this one
+// (orphanSweep). While Telegram has said no time it records
+// nothing, logged once: a host clock behind would make the bot look gone.
+// It reports whether it recorded it.
 func (b *Bot) heartbeat() (recorded bool) {
 	now, known := b.laterNow()
 	if !known {
@@ -98,7 +98,7 @@ func (s jobSchedule) withDefaults() jobSchedule {
 // tidy sweeps what the bot keeps in memory (sweepState) every minute,
 // until ctx ends: on a goroutine and a ticker of its own, so no run of the
 // cleanup job or the reconcile, which take minutes while the Files API is
-// slow or hangs, ever holds it up (A2). It is one of the bot's background
+// slow or hangs, ever holds it up. It is one of the bot's background
 // jobs: stop waits for it.
 func (b *Bot) tidy(ctx context.Context) {
 	ticker := time.NewTicker(b.jobs.withDefaults().tidy)
@@ -118,10 +118,10 @@ func (b *Bot) sweepState() { b.sweepStateIn(context.Background()) }
 
 // sweepStateIn is one run of tidy's sweeps, ctx the tick's (the bot's):
 // first those of memory alone, the conversation memories idle for an hour
-// (sweepIdleMemories), the cap pass let run again (rearmCapPass, M9), the
+// (sweepIdleMemories), the cap pass let run again (rearmCapPass), the
 // clears' state that decides nothing any more (sweepClears), the limiters
 // and restart budgets that hold no one back (sweepLimiters,
-// sweepRestartBudgets), so no database wait can delay them (N3); then the
+// sweepRestartBudgets), so no database wait can delay them; then the
 // writes conversations owe, a tick's bounded worth (payDebtsIn: no Files
 // API call; each payment checks ctx before it starts, and a batch's or a
 // settle's statements take it, so a stop ends them; a trim's, an unread
@@ -129,14 +129,14 @@ func (b *Bot) sweepState() { b.sweepStateIn(context.Background()) }
 // compensation running to its own timeout so its uploads are recorded
 // whatever: at most one such payment runs on past a stop), the
 // restorations of what the owner's deleted hand replies answered whose
-// reads failed, a few conversations a tick (retryHandReplies, HC2-57: off
+// reads failed, a few conversations a tick (retryHandReplies: off
 // the tick, as a payment's restoration is), the rows whose blanking failed
 // as they were kept, by their ids (reblankFailed), and last the
 // truncation of the database's log, once a tick for all the bots sharing it
 // (checkpointErased), here so a Files API that hangs, holding the cleanup
-// job up, never delays it (blind H-B1 r5b #4).
+// job up, never delays it.
 func (b *Bot) sweepStateIn(ctx context.Context) {
-	// Each on its own: one that panics skips none of the others (SR3-7).
+	// Each on its own: one that panics skips none of the others.
 	b.maintenanceStep("idle memories", func() { b.sweepIdleMemories() })
 	b.maintenanceStep("cap pass", b.rearmCapPass)
 	b.maintenanceStep("clears", b.sweepClears)
@@ -151,10 +151,10 @@ func (b *Bot) sweepStateIn(ctx context.Context) {
 // beat records that the bot runs (heartbeat) as Start starts it, then every
 // half hour, until ctx ends: on a goroutine and a ticker of its own, so no
 // run of the cleanup job or the reconcile, which take minutes while the
-// Files API is slow, holds it up past the steward's seenElsewhere (blind
-// H-B1 r3 #3). Until a heartbeat is first recorded (one skipped while
+// Files API is slow, holds it up past the steward's seenElsewhere.
+// Until a heartbeat is first recorded (one skipped while
 // Telegram's time is not known, or whose write failed), it tries again at
-// the catch-up pace, a minute, not half an hour on (scoped H-B1 r4 F5). It
+// the catch-up pace, a minute, not half an hour on. It
 // is one of the bot's background jobs: stop waits for it.
 func (b *Bot) beat(ctx context.Context) {
 	when := b.jobs.withDefaults()
@@ -224,7 +224,7 @@ func (b *Bot) maintain(ctx context.Context) {
 			b.maintenanceStep("cleanup job", func() { b.runFileCleanup(ctx) })
 		case <-sweep.C:
 			next := when.hourly
-			if b.keptBlankFailed().Swap(false) { // a row kept since kept its text (scoped H-B1 r5 F1)
+			if b.keptBlankFailed().Swap(false) { // a row kept since kept its text
 				b.keptCursor, keptLeft = 0, true
 			}
 			if keptLeft {
@@ -361,21 +361,21 @@ func (d *shutdownDeadline) deadline() time.Time {
 // its removal tried, and its slot freed, which their update's context's
 // end set going), then for its status lines to be removed
 // (waitForStatusLines), then for its background jobs, the heartbeat's
-// among them, to stop (awaitJobs), all sharing the one deadline (scoped
-// H-B1 r2 F8, scoped Task 5 r2 F1). A video job still at work then is
+// among them, to stop (awaitJobs), all sharing the one deadline.
+// A video job still at work then is
 // logged by count; its directory is left to the stale-job sweep
 // (sweepStaleVideoJobs). Each background job is idempotent, so one cut off
 // by the exit only leaves its work to the next start. It reports whether
 // the background jobs stopped. The bot's connections leave the process's
-// registry of peers first: it serves them no more (A4); and its deferred
-// reruns stop, one already running waited for within the deadline (A3).
+// registry of peers first: it serves them no more; and its deferred
+// reruns stop, one already running waited for within the deadline.
 func (b *Bot) stop(deadline time.Time) bool {
 	b.peers.leave(b)
 	left := func() time.Duration { return max(time.Until(deadline), 0) }
 	if n := b.videoJobsAtWork.await(left()); n > 0 {
 		ErrorLogger.Printf("[%s] shutdown: %d video job(s) had not removed their downloads by the deadline", b.config.ID, n)
 	}
-	if !b.stopDeferredRestarts(left()) { // no deferred rerun outlives it (A3)
+	if !b.stopDeferredRestarts(left()) { // no deferred rerun outlives it
 		InfoLogger.Printf("Bot %s: a deferred rerun did not end by the shutdown's deadline", b.config.ID)
 	}
 	b.waitForStatusLines(left())

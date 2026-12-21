@@ -10,8 +10,8 @@ import (
 )
 
 // The host's clock decides what the retention sweep deletes for good, so a
-// clock set or jumped forward would delete messages that are not that old
-// (blind H-B1 #7). Before each run the sweep checks the host's clock
+// clock set or jumped forward would delete messages that are not that old.
+// Before each run the sweep checks the host's clock
 // against Telegram's (clockAhead): the Date of the latest answers of
 // Telegram's Bot API (getUpdates answers at least once a minute), and the
 // dates of the updates the bot handles, carried forward by a clock no one
@@ -49,14 +49,14 @@ const dateSamples = 7
 // by the monotonic clock: each time they said, less the monotonic reading it
 // arrived at, is a base, and base plus a monotonic reading is their time at
 // that reading. It is the median of the bases of the latest dateSamples
-// answers' Dates (the lower one of an even count), so no one answer moves it
-// (scoped H-B1 r2 F4, blind r2 #7): an answer dated far ahead, as a
+// answers' Dates (the lower one of an even count), so no one answer moves it:
+// an answer dated far ahead, as a
 // TLS-intercepting proxy or a gateway with a bad clock could serve, is one
 // sample among honest ones, and moves it no further than they say. It is
 // never earlier than the latest base of a message's date (floor): a date
 // Telegram's servers give an update, which no user sets, and which is no
 // later than the true time it arrived at. No sample is capped at the host's
-// clock, so a host clock days behind learns the true time (E3). Guarded by
+// clock, so a host clock days behind learns the true time. Guarded by
 // mu.
 type serverTime struct {
 	mu sync.Mutex
@@ -176,7 +176,7 @@ func (b *Bot) clockTrusted() (trusted, waiting bool) {
 	return true, false
 }
 
-// One clock rule (blind H-B1 r3 #1, scoped r3 F1, F3, F5): either clock
+// One clock rule: either clock
 // may be the wrong one, the host's set or jumped, or Telegram's forged
 // ahead by what serves its answers (a TLS-intercepting proxy, a gateway
 // with a bad clock: the median of the Dates does not help when every one
@@ -229,8 +229,8 @@ const clockBehindLogEvery = time.Hour
 // guardedNow is the bot's clock, or Telegram's time (serverTime) while the
 // bot's clock is more than clockAheadBound behind it: the later of the two
 // but for that bound, the time a row is created at as the retention sweep
-// ages it, and its uploads' expiry counted from (blind H-B1 r2 #2, scoped
-// r2 F5). A host that boots with its clock behind (no
+// ages it, and its uploads' expiry counted from.
+// A host that boots with its clock behind (no
 // real-time clock, a VM restored from a snapshot, before NTP syncs) would
 // otherwise create the backlog Telegram delivers then days old, and the
 // sweep would delete it once the clock is set right. Logged, at most once

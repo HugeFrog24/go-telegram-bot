@@ -59,7 +59,7 @@ func (l *commandLimiter) reserve(now time.Time) (giveBack func(), ok bool) {
 
 // limitKey is whose limits a message, an edit or a command takes from: its
 // sender's own (user), and for a channel poster (profile.poster) the shared
-// limits of the posters of its chat too (posterChat, 0 for none, L2).
+// limits of the posters of its chat too (posterChat, 0 for none).
 type limitKey struct {
 	user, posterChat int64
 }
@@ -74,7 +74,7 @@ func (p profile) limitIn(to replyTarget) limitKey {
 }
 
 // posterLimiter is the limits every channel poster of one chat shares, on
-// top of each one's own (L2, blind B r1 #8): one user's message limits, as
+// top of each one's own: one user's message limits, as
 // renewed hourly and daily, and one user's command limits. One person
 // posting as many channels is held to one user's worth in the chat. A
 // poster it refuses is not banned: a ban there would silence every channel
@@ -124,8 +124,8 @@ func (b *Bot) allowCommand(key limitKey) (allowed, notify bool) {
 
 // commandAllowed applies the command limit to user, from whom a handled
 // command came, by key (allowCommand); owners and admins are exempt, but
-// not in a Business chat, where every sender is an ordinary user (T8,
-// hasScopeIn). A refused command is told so, aside, at most once a minute,
+// not in a Business chat, where every sender is an ordinary user
+// (hasScopeIn). A refused command is told so, aside, at most once a minute,
 // or once its chat's posters' shared limit runs dry.
 func (b *Bot) commandAllowed(ctx context.Context, to replyTarget, user User, key limitKey) bool {
 	elevated := user.IsOwner || user.Role.Name == "admin" || user.Role.Name == "owner"
@@ -156,10 +156,10 @@ func (b *Bot) checkRateLimits(userID int64) bool {
 // them for temp_ban_duration, and every message of theirs during the ban is
 // refused. notify is set for the refusal that starts the ban only: the
 // sender is told once per ban, in whichever chat that was, and not again
-// for each message the ban refuses, anywhere (R4), so two bots, or two
+// for each message the ban refuses, anywhere, so two bots, or two
 // Business connections of one, that are each other's senders cannot keep
 // each other busy with notices. A channel poster's message takes one from
-// its chat's posters' shared limits too, both or neither (L2): refused
+// its chat's posters' shared limits too, both or neither: refused
 // there, the poster is not banned, and is told once each time they run dry.
 func (b *Bot) admitMessage(key limitKey) (allowed, notify bool) {
 	b.userLimitersMu.Lock()
@@ -194,7 +194,7 @@ func (b *Bot) admitMessage(key limitKey) (allowed, notify bool) {
 // editToken takes one message from key's limits for an edit that would
 // act (re-arm a quiet window, restart a turn), and reports whether one was
 // free: its sender's own, and for a channel poster its chat's posters'
-// shared ones too, both or neither. It never bans (R12): an edit over a
+// shared ones too, both or neither. It never bans: an edit over a
 // limit, or during a ban, only corrects the record, and costs the sender
 // nothing more.
 func (b *Bot) editToken(key limitKey) bool {
@@ -210,7 +210,7 @@ func (b *Bot) editToken(key limitKey) bool {
 	}
 	shared := b.posterLimiterLocked(key.posterChat)
 	if _, ok := shared.msgs.reserve(now); ok {
-		shared.msgDry = false // a token given ends the dry spell: the next exhaustion is told (M7)
+		shared.msgDry = false // a token given ends the dry spell: the next exhaustion is told
 		return true
 	}
 	giveBack()
@@ -218,8 +218,8 @@ func (b *Bot) editToken(key limitKey) bool {
 }
 
 // albumItemToken takes one message from key's limits for an album's video
-// item past what the album's own admission paid for (decision 1, round 2:
-// prepareAlbumVideo), and reports whether one was free: as an edit's token
+// item past what the album's own admission paid for
+// (prepareAlbumVideo), and reports whether one was free: as an edit's token
 // is taken (editToken), its sender's own and, for a channel poster, its
 // chat's posters' shared ones, both or neither. It never bans and tells no
 // one: an item over the limit is only not watched.
@@ -315,12 +315,12 @@ func (b *Bot) withinRateLimit(ctx context.Context, to replyTarget, key limitKey)
 
 // commandAdmitted reports whether command, message's (not stored yet), from
 // user to the conversation of to, by key, runs, before anything of it is
-// stored (scoped H-B1 M5): a form that needs a scope no sender has in a
+// stored: a form that needs a scope no sender has in a
 // Business chat never does (elevatedInBusiness), nor one over its sender's
 // command limit (commandAllowed); neither is stored. One a deletion took
 // whole before it arrived is let through at no cost to the limit, to be
 // stored and to go as the deletion took it (discardIfDeleted); one a /clear
-// sent after it took still runs (T1), and counts.
+// sent after it took still runs, and counts.
 func (b *Bot) commandAdmitted(ctx context.Context, to replyTarget, user User, key limitKey, command string, message Message) bool {
 	if b.elevatedInBusiness(to, command, message.Text, message.UserID) {
 		InfoLogger.Printf("[%s] %s from user %d in Business chat %v needs a scope no sender has there: not stored, not run",
@@ -337,7 +337,7 @@ func (b *Bot) commandAdmitted(ctx context.Context, to replyTarget, user User, ke
 
 // admitted is withinRateLimit for message, not stored yet, by key to the
 // conversation of to: a message the rate limit refuses is refused before
-// anything of it is stored, no row and no memory entry (B1-1, EXT-4). One a
+// anything of it is stored, no row and no memory entry. One a
 // deletion or a /clear already took (goneOnArrival) is let through without a
 // token, as before admission came first: it is stored, then goes as they took
 // it (discardIfGone), and costs its sender nothing. A message refused is
@@ -351,8 +351,8 @@ func (b *Bot) admitted(ctx context.Context, to replyTarget, key limitKey, messag
 }
 
 // goneOnArrival reports whether message, not stored yet, was taken before it
-// arrived: whole by a deletion handled first (its tombstones, R1), or by a
-// /clear sent after it but handled first (siblingCleared, S12).
+// arrived: whole by a deletion handled first (its tombstones), or by a
+// /clear sent after it but handled first (siblingCleared).
 func (b *Bot) goneOnArrival(message Message) bool {
 	if b.deletedOnArrival(message) {
 		return true
@@ -362,7 +362,7 @@ func (b *Bot) goneOnArrival(message Message) bool {
 }
 
 // deletedOnArrival reports whether message, not stored yet, was deleted
-// whole by a deletion handled before it arrived (its tombstones, R1).
+// whole by a deletion handled before it arrived (its tombstones).
 func (b *Bot) deletedOnArrival(message Message) bool {
 	gone := b.buriedOf(message)
 	if len(gone) == 0 {
@@ -372,7 +372,7 @@ func (b *Bot) deletedOnArrival(message Message) bool {
 	return whole
 }
 
-// The limiters (L1, H3): a sender's message and command limits, and a
+// The limiters: a sender's message and command limits, and a
 // chat's posters' shared ones, are evicted only when evicting them is
 // lossless: every bucket full, no ban in force, no notice owed (lossless).
 // One made again is then as a sender's limits start: full, its periods
@@ -412,7 +412,7 @@ func (l *commandLimiter) lossless(now time.Time) bool {
 }
 
 // lossless reports whether evicting p at now loses nothing: its message
-// and command limits full (M7). Run dry or not: full, its next refusal is
+// and command limits full. Run dry or not: full, its next refusal is
 // a new exhaustion, told as a new limiter's would be.
 func (p *posterLimiter) lossless(now time.Time) bool {
 	return p.msgs.lossless(now) && p.cmds.lossless(now)
@@ -460,7 +460,7 @@ func sweepLossless[K comparable, V any](mu sync.Locker, of func() map[K]V, lossl
 	for chunk := range slices.Chunk(keys, limiterSweepChunk) {
 		func() {
 			mu.Lock()
-			defer mu.Unlock() // a panic leaves no lock held (SR3-7)
+			defer mu.Unlock() // a panic leaves no lock held
 			m := of()
 			for _, k := range chunk {
 				if v, ok := m[k]; ok && lossless(v) {

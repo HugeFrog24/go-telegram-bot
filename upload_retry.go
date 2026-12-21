@@ -12,7 +12,7 @@ import (
 )
 
 // An upload to the Files API is sent again by the bot itself, never by the
-// Anthropic SDK's retries (HC2-76, blind H-B1 r4 #1c): the SDK sends the
+// Anthropic SDK's retries: the SDK sends the
 // same request again, the same name with it, so an upload the Files API
 // stored before its answer was lost could be stored twice under one journal
 // entry's name, and the bot would record one of the two files, close the
@@ -27,7 +27,7 @@ import (
 // waitToResend; and a request whose bearer credentials could not be
 // fetched, which never reaches record, so the bot sends it no more, where
 // the SDK would have sent it again). Nothing else sends an upload again
-// once the Files API may have taken it (blind hc2h F4): the SDK's bearer
+// once the Files API may have taken it: the SDK's bearer
 // auth resends one after a 401, for credentials it renews (OAuth,
 // federation, a profile), and Go's HTTP transport one it wrote none of, or,
 // over HTTP/2, one whose stream the server refused or never processed

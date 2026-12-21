@@ -10,7 +10,7 @@ import (
 	"gorm.io/gorm"
 )
 
-// Retention (B1-2): each bot keeps a message retention_days days at most
+// Retention: each bot keeps a message retention_days days at most
 // (90 by default; 0 keeps every message for good). An hourly sweep deletes,
 // for good, every row of the bot's stamped before that (sweepRetention),
 // whatever it is: a user's message, a reply, a notice, the business owner's
@@ -21,7 +21,7 @@ import (
 // than the period. The stamp alone is no age: it orders the conversation,
 // and a message placed before others that joined after it (mediaSlot) is
 // stamped right after the message before its slot (replyStamp), in a quiet
-// chat months before it was sent (blind HB1 #2). Either is UTC, or the zone
+// chat months before it was sent. Either is UTC, or the zone
 // of the time it was stored in, which the comparison reads (julianday).
 //
 // What is linked to a swept row goes with it, or is left, so:
@@ -29,11 +29,11 @@ import (
 //   - its Files API uploads are handed to the cleanup job (FileCleanup),
 //     which deletes them, and then the row: until then the row is kept,
 //     soft-deleted, with its text gone, holding only their ids, as a row
-//     kept for its uploads is (S14);
+//     kept for its uploads is;
 //   - a row already kept for its uploads (one a cleanup of its names) is not
 //     swept again: the cleanup job finishes it;
-//   - a user record goes once its user has no message left (user decision
-//     D8, pruneUsers), unless it is more than a plain user's;
+//   - a user record goes once its user has no message left
+//     (pruneUsers), unless it is more than a plain user's;
 //   - in-memory state (a clear's cutoffs and marks, tombstones, the owner's
 //     last hand reply in a conversation) holds no message content, and ends
 //     on its own (tombstones) or with the process.
@@ -45,7 +45,7 @@ import (
 // new, and kept, and answers what it answered, those swept included, which
 // are gone with their rows. A turn that reads memory after the sweep, or a
 // waiting batch's flush, finds what is left: one left with nothing to answer
-// ends silently, as when a /clear took its messages (I2). The sweep never
+// ends silently, as when a /clear took its messages. The sweep never
 // restores, re-answers or re-marks anything: it only deletes, and a reply
 // swept before its question never makes the question unanswered (its row
 // is marked answered).
@@ -77,7 +77,7 @@ func (b *Bot) sweepRetention(ctx context.Context) (swept int, more bool) {
 		return 0, false
 	}
 	if trusted, waiting := b.clockTrusted(); !trusted {
-		return 0, waiting // a clock not known to be right deletes nothing (blind H-B1 #7)
+		return 0, waiting // a clock not known to be right deletes nothing
 	}
 	cutoff := wallUTC(b.clock.Now()).AddDate(0, 0, -days)
 	for range sweepChunks {
@@ -108,7 +108,7 @@ func (b *Bot) sweepRetention(ctx context.Context) (swept int, more bool) {
 
 // pruneInterval is how often, at most, a bot's users are pruned
 // (pruneUsers): its sweep runs a minute apart while it catches up, and the
-// prune reads every plain user of the bot's (scoped H-B1 r2 F9). A record
+// prune reads every plain user of the bot's. A record
 // made or changed within it is kept too.
 const pruneInterval = time.Hour
 
@@ -133,7 +133,7 @@ func (p *pruneSchedule) due(now time.Duration) bool {
 }
 
 // pruneUsers deletes, for good, the records of the bot's plain users who
-// have no message left (user decision D8), as a retention run ends, at most
+// have no message left, as a retention run ends, at most
 // once every pruneInterval (b.prunes; a bot with none prunes at each run).
 // A record counts as a plain user's when it is not the owner's (is_owner)
 // and its role is "user", the role a user's record is made with; a message
@@ -231,7 +231,7 @@ func (b *Bot) bannedUsers() map[int64]bool {
 // the cleanup job is deleting (a kept row's FileCleanup names it). The text
 // bound, widened by maxStampOffset, has the query search a range of the
 // index on (bot_id, timestamp), in its order, so it reads only rows stamped
-// before the bound, and sorts none (scoped H-B1 M3, blind #6); julianday
+// before the bound, and sorts none; julianday
 // compares the instants, whatever zone each was written in. A row with no
 // creation time (none should have one) goes by its stamp alone.
 func (b *Bot) expiredRows(cutoff time.Time, n int) ([]Message, error) {
@@ -266,7 +266,7 @@ func (b *Bot) sweepRows(rows []Message) {
 		return
 	}
 	b.sweepFromMemory(rows)
-	b.dropVideosOf(ids, "the retention sweep deleted their messages") // A3, A6: those kept for their uploads too
+	b.dropVideosOf(ids, "the retention sweep deleted their messages") // their videos go with them, those of the rows kept for their uploads too
 	var gone, kept []uint
 	var later []FileCleanup
 	for _, row := range rows {
@@ -316,8 +316,7 @@ func (b *Bot) sweepFromMemory(rows []Message) {
 
 // firstSweepCountCap is the most rows the first-sweep count counts
 // (logFirstSweep): past it, the log says "at least" so many, so the count
-// never holds the database's only connection long, whatever the backlog
-// (scoped H-B1 r2 F9).
+// never holds the database's only connection long, whatever the backlog.
 const firstSweepCountCap = 100000
 
 // countExpired is how many of the bot's rows its retention sweep would

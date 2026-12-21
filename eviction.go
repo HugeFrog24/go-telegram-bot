@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// L1 (H3, EXT-4): a conversation's memory is unloaded once it is idle, and
+// A conversation's memory is unloaded once it is idle, and
 // loaded again from the database on its next use (getOrCreateChatMemory),
 // so a bot's memory stays bounded however many users, chats and topics it
 // has, and nothing a conversation that comes back sees changes. A memory is
@@ -39,11 +39,11 @@ const (
 	// for the process's life (clearFailed), as before eviction.
 	clearKeep = 24 * time.Hour
 	// memorySweepChunk is how many memories one hold of chatMemoriesMu sweeps at
-	// most (A1: a few milliseconds a hold at 10,000).
+	// most (a few milliseconds a hold at 10,000).
 	memorySweepChunk = 2000
 	// capRetryMargin is how many more memories a load must find loaded,
 	// after a cap pass that could not get down to the low water mark (most
-	// in flight), before it runs the pass again (M9); the next tidy tick
+	// in flight), before it runs the pass again; the next tidy tick
 	// lets the next load run it anyway (rearmCapPass).
 	capRetryMargin = 100
 )
@@ -52,7 +52,7 @@ const (
 // memory is not unloaded meanwhile, and counts as used when it is released
 // (released, read by the next sweep or cap pass: noteReleasesLocked).
 // Releasing twice is releasing once. holdsMu is a leaf, and hold and its
-// release take no other lock (M1): either may run under any lock.
+// release take no other lock: either may run under any lock.
 func (b *Bot) hold(k convKey) (release func()) {
 	b.holdsMu.Lock()
 	if b.holds == nil {
@@ -145,7 +145,7 @@ func (b *Bot) memoryLimits() (idle time.Duration, capacity, lowWater int) {
 
 // evictableLocked reports whether mem, conversation k's, not in flight, may
 // be unloaded: not one whose clear's delete failed (clearFailed), nor one
-// that owes a write that keeps it loaded (its debt, M2: any but a delete
+// that owes a write that keeps it loaded (its debt: any but a delete
 // for good alone, owesLocked). The caller holds chatMemoriesMu.
 func (b *Bot) evictableLocked(k convKey, mem *ChatMemory) bool {
 	return !mem.clearFailed && !b.owesLocked(k)
@@ -168,13 +168,13 @@ func (b *Bot) unloadLocked(k convKey, mem *ChatMemory, now time.Duration) {
 // loaded, those not in flight, the least recently used first, down to the
 // low water mark; never fresh, the memory being loaded. After a pass that
 // could not get there (most in flight), the next runs only once
-// capRetryMargin more are loaded, or after the tidy tick (M9); a pass logs
+// capRetryMargin more are loaded, or after the tidy tick; a pass logs
 // when it unloaded something, or once a minute. The caller holds
 // chatMemoriesMu.
 func (b *Bot) evictOverCapLocked(fresh convKey) {
 	_, capacity, lowWater := b.memoryLimits()
 	if n := len(b.chatMemories); n <= capacity || (b.capStuckAt > 0 && n < b.capStuckAt+capRetryMargin) {
-		return // under the cap, or still close to where the last pass got stuck (M9)
+		return // under the cap, or still close to where the last pass got stuck
 	}
 	busy := b.busyKeysLocked()
 	type candidate struct {
@@ -209,7 +209,7 @@ func (b *Bot) evictOverCapLocked(fresh convKey) {
 }
 
 // rearmCapPass lets the next load over the cap run the cap pass again,
-// however few memories were loaded since one got stuck (M9): the tidy tick.
+// however few memories were loaded since one got stuck: the tidy tick.
 func (b *Bot) rearmCapPass() {
 	b.chatMemoriesMu.Lock()
 	defer b.chatMemoriesMu.Unlock()
@@ -218,9 +218,8 @@ func (b *Bot) rearmCapPass() {
 
 // sweepIdleMemories unloads every memory not in flight that went unused
 // for the idle time, memorySweepChunk memories a hold of chatMemoriesMu, the
-// conversations in flight read again each hold (A1). It returns how many it
-// unloaded. Its locks are released by defer: a panic leaves none held
-// (blind r4 #7).
+// conversations in flight read again each hold. It returns how many it
+// unloaded. Its locks are released by defer: a panic leaves none held.
 func (b *Bot) sweepIdleMemories() int {
 	idle, _, _ := b.memoryLimits()
 	keys := func() []convKey {
@@ -341,7 +340,7 @@ const maxHeldClears = 8
 // [chat_id], beginUserClear) held bot-wide (chatCutoffs, allChatsCutoffs):
 // its cutoff; its command (sent: the chat it was sent in and its message
 // there, none for one sent in a private chat), in which it never deleted a
-// message sent after it (clearSent, HC2-63); whether it deleted for good
+// message sent after it (clearSent); whether it deleted for good
 // (hard, a /clear_hard); when it was taken (at); and whether its delete
 // failed (held for the process's life then). low is the lowest cutoff of
 // the clears merged into it (heldClear.merge), its own if none were.
@@ -356,7 +355,7 @@ type heldClear struct {
 // reaches reports whether clear h deleted m: m is at or below its cutoff,
 // and not sent after its command in the chat it was sent in; or takes it:
 // a message of that chat sent before its command, though stored after the
-// cutoff (handled after it: clearSent.before, blind G1 F3).
+// cutoff (handled after it: clearSent.before).
 func (h heldClear) reaches(m Message) bool {
 	return m.ID != 0 && (m.ID <= h.cutoff && !h.sent.after(m) || h.sent.before(m))
 }
@@ -385,7 +384,7 @@ func (h heldClear) merge(o heldClear) heldClear {
 
 // heldClears are an admin's clears of one user's messages held bot-wide for
 // one chat ID, or for every chat, oldest first: each by its own cutoff and
-// command, as clears handled in any order (T1) each deleted what it deleted.
+// command, as clears handled in any order each deleted what it deleted.
 type heldClears []heldClear
 
 // reaches reports whether any clear of hs deleted m.

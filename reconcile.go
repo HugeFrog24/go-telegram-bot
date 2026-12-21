@@ -13,7 +13,7 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/v2/option"
 )
 
-// The reconcile (B1-4) finds the Files API uploads of the bot's that no row
+// The reconcile finds the Files API uploads of the bot's that no row
 // records: those an upload stored at Anthropic after the bot gave up on it
 // (it timed out, or the process stopped while it was in flight), whose id
 // the bot never learned. Each run first drops the journal entries past
@@ -22,7 +22,7 @@ import (
 // each file that is
 //
 //   - named, exactly, by an open entry of the bot's upload journal
-//     (UploadJournal, user decision D10): an upload its own database
+//     (UploadJournal): an upload its own database
 //     started and never learned the outcome of, its name its own by its
 //     nonce (formatUploadFilename), so a copy of the database, or a
 //     restored backup, never takes another's newer uploads, and a held
@@ -33,17 +33,17 @@ import (
 //     installs of the bot with databases of their own (whose bots are
 //     numbered alike), or other software may share the API key, and see
 //     each other's files (the workspace is the Files API's boundary); a
-//     file named before installs had a marker is never taken (ruling R-g);
+//     file named before installs had a marker is never taken;
 //   - older than reconcileGrace, so an upload still in flight, whose id is
 //     on its way to its row, is never taken: measured by the earliest of
 //     the host's clock, the Files API's own time (its answer's Date) and
 //     Telegram's time (earlierNow), as any decision that deletes is (the
-//     clock rule), so a host clock running fast cuts the grace short never
-//     (blind H-B1 #7), with a Date or without one (scoped H-B1 r4 F2,
-//     blind r4 #2); a run while Telegram's time is not known lists no page
-//     and deletes nothing (logged once; scoped H-B1 r5b F-E), as the host's
-//     clock and a Date wrong the same way would take an upload in flight
-//     (blind r5's check), and the next goes on from the same page: the
+//     clock rule), so a host clock running fast cuts the grace short never,
+//     with a Date or without one;
+//     a run while Telegram's time is not known lists no page
+//     and deletes nothing (logged once), as the host's
+//     clock and a Date wrong the same way would take an upload in flight,
+//     and the next goes on from the same page: the
 //     Date only ever lowers the time;
 //   - held by no row of the chat its name carries, the only rows that can
 //     hold it (any bot's, any connection's, deleted or not: a kept row's,
@@ -52,7 +52,7 @@ import (
 //     (unrecordedUploads); a name that carries no chat is never taken. As
 //     an upload recorded on its row closes its entry, a journaled one is
 //     held by no row in all but a failure's case: this look-up is the
-//     second check, not the one deletion rests on (blind H-B1 r2 #8).
+//     second check, not the one deletion rests on.
 //
 // A delete that fails is recorded for the cleanup job, as any other. A
 // journaled file found held, deleted, or so recorded is handled: the one
@@ -72,13 +72,13 @@ const (
 
 // reconcileUploads is one run of the reconcile: at most reconcilePages
 // pages of reconcilePageSize files listed, and reconcileDeletes deletes
-// tried, whether they go through or fail (scoped H-B1 M2), each call paced
+// tried, whether they go through or fail, each call paced
 // (paceFilesCall) and bounded by filesCallTimeout. It returns how many
 // files it deleted.
 func (b *Bot) reconcileUploads(ctx context.Context) (deleted int) {
 	b.dropStaleJournal()
 	if _, known := b.reconcileNow(); !known {
-		return 0 // and lists nothing (scoped H-B1 r5b F-E): the next run starts at the page this one would have
+		return 0 // and lists nothing: the next run starts at the page this one would have
 	}
 	tried := 0
 	prefix := uploadPrefix(b.install, b.botID)
@@ -94,8 +94,8 @@ func (b *Bot) reconcileUploads(ctx context.Context) (deleted int) {
 			}
 			return deleted
 		}
-		// Its !known is a guard the run's first check leaves unreachable
-		// (scoped hc2h S4): Telegram's time, once known, stays known
+		// Its !known is a guard the run's first check leaves unreachable:
+		// Telegram's time, once known, stays known
 		// (serverTime.at).
 		now, known := b.reconcileNow()
 		if !known {
@@ -188,7 +188,7 @@ func (b *Bot) listFiles(ctx context.Context, page string) (files []anthropic.Fil
 	if err != nil {
 		return nil, "", time.Time{}, err
 	}
-	if res == nil { // a JSON null (blind H-B1 #9)
+	if res == nil { // a JSON null
 		return nil, "", time.Time{}, errNoFileList
 	}
 	if answer != nil {
@@ -222,7 +222,7 @@ func heldEntries(uploads, orphans []listedUpload) []uint {
 // uploadChat is the chat a file named name carries, when name is one of an
 // upload of the bot's whose names start with prefix (uploadPrefix), in
 // either form formatUploadFilename has made: <prefix><chat>-<message>-
-// <nonce>.<ext> (isUploadNonce), or, from round 2 to round 4 of H-B1,
+// <nonce>.<ext> (isUploadNonce), or, as some earlier builds named them,
 // <prefix><chat>-<message>.<ext>; the chat an integer (a group's is
 // negative), the message one of 0 or more. A name of the older form never
 // reads as the newer (its chat would have to be <chat>-<message>), nor one
@@ -265,8 +265,8 @@ func labelChat(label string) (chat int64, ok bool) {
 // row of the chats named (its first) holds: any bot's row, any connection's,
 // deleted or not, aside or kept. It reads the partial index of the uploads
 // of the rows that hold any, by chat (idx_messages_uploads), alone: a
-// page's lookup reads those chats' uploads, never every row (scoped H-B1
-// M3, blind #6). A row's uploads that are not a JSON array are read as none
+// page's lookup reads those chats' uploads, never every row.
+// A row's uploads that are not a JSON array are read as none
 // (rowUploadsJSON), so such a row fails no page.
 const heldUploadsQuery = `SELECT DISTINCT held.value FROM messages, json_each(` + rowUploadsJSON + `) AS held
 	WHERE messages.chat_id IN ? AND messages.image_file_ids IS NOT NULL AND held.value IN ?`

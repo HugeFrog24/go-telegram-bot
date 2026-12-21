@@ -103,7 +103,7 @@ func (b *Bot) generateSpeech(ctx context.Context, text string) ([]byte, error) {
 // (downloadTelegramFile), and transcribes it. Once its audio is downloaded,
 // before its request is built, it asks live, and again as each attempt of
 // the request starts to send its body, once connected, before any byte of
-// it goes out (liveBody, HC2-61; net/http sends the request again on a
+// it goes out (liveBody; net/http sends the request again on a
 // reused connection that failed before writing anything, and on HTTP/2's
 // GOAWAY or REFUSED_STREAM, its GetBody): an error (the note cleared or
 // deleted during its download, or while the request connects,

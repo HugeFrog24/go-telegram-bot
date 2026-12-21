@@ -10,8 +10,7 @@ import (
 // wrote (a tool call's input, its result, a search's, a thinking block, a
 // progress note): s itself, cut to limit runes (0 for no cut) with
 // "...(truncated)" after a cut, only when debug, the bot's debug_screening,
-// is on; otherwise its size alone, so the normal logs carry no content
-// (HC2-3).
+// is on; otherwise its size alone, so the normal logs carry no content.
 func shown(debug bool, s string, limit int) string {
 	if !debug {
 		return fmt.Sprintf("(%d bytes, shown with debug_screening)", len(s))

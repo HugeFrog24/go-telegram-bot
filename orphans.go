@@ -10,10 +10,10 @@ import (
 )
 
 // Retention covers every bot whose rows the database holds, not only those
-// this process runs (scoped H-B1 M7, blind #5). One running bot, the first
+// this process runs. One running bot, the first
 // to run its retention sweep (the steward), also sweeps, after its own and
 // in the same runs, the bots this process does not run, each by the first
-// of these that holds (user decision D9, retentionFor):
+// of these that holds (retentionFor):
 //
 //  1. a bot this process runs sweeps its own rows (sweepRetention);
 //  2. a bot last seen within seenElsewhere (BotModel.LastSeenAt, which
@@ -43,7 +43,7 @@ import (
 // process runs (rules 1 and 2 alone, a bot configured here whose start
 // failed for good counting as not run here: videosUnrun), and of each bot the
 // video store names that no row does: a bot's videos go at their own
-// expiry (retention_hours), not its retention_days (ruling R1), and a
+// expiry (retention_hours), not its retention_days, and a
 // directory in the store of a bot no bot record names (a database reset)
 // goes once no live video holds it (sweepOrphanVideos).
 //
@@ -181,10 +181,10 @@ func (o *orphanSweep) unrun(bot orphanBot, now time.Time) bool {
 	return !o.runsHere(bot) && !seenWithin(bot, now)
 }
 
-// videosUnrun is unrun for the video pass (sweepOrphanVideos, R1), which
+// videosUnrun is unrun for the video pass (sweepOrphanVideos), which
 // goes by this alone: a bot configured here whose start failed for good
 // (startFailed) counts as not run here too, as it is never retried and no
-// sweep of its own runs (blind r2 #4b); one another process runs is still
+// sweep of its own runs; one another process runs is still
 // seen within seenElsewhere. Its rows keep unrun's rule. A bot whose
 // Telegram init is still being tried is not marked, so it counts as run
 // here: nothing of it is swept until it starts and sweeps its own.
@@ -259,10 +259,10 @@ func (o *orphanSweep) retentionFor(bot orphanBot, now time.Time) orphanVerdict {
 // sweep when no process runs it (sweepOrphanVideos). While a config file
 // cannot be read, no row goes and no first sight is recorded (it may be
 // that file's bot), but the video sweeps still run: they need no config,
-// a video going at its own expiry (R1; scoped r2 I-2, blind r2 #4a). So
+// a video going at its own expiry. So
 // too while the host clock is ahead of Telegram's time by more than
 // clockAheadBound: no row goes and no first sight is recorded, but the
-// video sweeps run, by the earlier clock, so no video goes early (HC2-45).
+// video sweeps run, by the earlier clock, so no video goes early.
 // Nothing runs before Telegram's time is known. Which bots may hold
 // videos it reads once a run (readVideoHolders), for every stand-in it
 // makes. It reports whether one stopped at its bound with more to sweep.
@@ -295,7 +295,7 @@ func (b *Bot) sweepOrphanBots(ctx context.Context) (more bool) {
 			more = true
 		}
 		if o.videosUnrun(bot, now) {
-			b.sweepOrphanVideos(bot, held) // R1: each video at its own expiry, whatever the verdict
+			b.sweepOrphanVideos(bot, held) // each video at its own expiry, whatever the verdict
 		}
 	}
 	return b.sweepVideoOnlyBots(ctx, bots, held, now) || more
@@ -363,8 +363,8 @@ func (b *Bot) sweepVideoOnlyBots(ctx context.Context, withRows []orphanBot, held
 // process runs (videosUnrun), if it may hold videos (held.holds, the run's
 // one read of what holdsVideos reads: its records, tombstones too, or its
 // directory in the store): each of its videos goes
-// at its own expiry, whatever the bot's retention (R1), and what any
-// delete of its missed goes too (A4). A bot no record names (a database
+// at its own expiry, whatever the bot's retention, and what any
+// delete of its missed goes too. A bot no record names (a database
 // reset) then loses its directory, once no live video of its holds it
 // (removeUnownedVideoDir). Its tombstones' sweep goes on where its last
 // stand-in's stopped (tombstonesAfter). It takes none of the steward's
@@ -392,7 +392,7 @@ func (b *Bot) sweepOrphanVideos(bot orphanBot, held *videoHolders) {
 // still sweeps its videos (by the bot as read, with no stamp). So a bot
 // first seen has its expired videos swept up to three hours late, once (and
 // later by as far as the later clock, which stamps it, is ahead of the
-// earlier, which reads it: HC2-45, the stamp left as it is).
+// earlier, which reads it: the stamp left as it is).
 func (b *Bot) seeFirst(bot orphanBot, now time.Time) {
 	err := b.db.Exec(`INSERT INTO bot_models (id, created_at, updated_at, last_seen_at) VALUES (?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at WHERE bot_models.last_seen_at IS NULL`,
@@ -419,7 +419,7 @@ func (o *orphanSweep) prunesOf(id uint) *pruneSchedule {
 // Telegram time. It runs no turn, holds no memory, and calls no API.
 // Whether it may hold videos (videosKept) is its caller's to set: the
 // steward's, from what it read once a run (videoHolders), not a read of
-// the stand-in's own (holdsVideos) each (HC2-46).
+// the stand-in's own (holdsVideos) each.
 func (b *Bot) orphan(bot orphanBot, days int) *Bot {
 	name := bot.identifier
 	if name == "" {
@@ -433,7 +433,7 @@ func (b *Bot) orphan(bot orphanBot, days int) *Bot {
 		serverTime:   b.serverTime,
 		chatMemories: make(map[convKey]*ChatMemory),
 		userLimiters: make(map[int64]*userLimiter),
-		videoRoot:    b.videoRoot, // its swept rows' videos go too (A3), beneath its own bot directory
+		videoRoot:    b.videoRoot, // its swept rows' videos go too, beneath its own bot directory
 	}
 	return o
 }

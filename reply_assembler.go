@@ -72,7 +72,7 @@ type replyAssembler struct {
 	blockCited bool
 	held       string // a short run that may yet turn out to be a note
 	// logNotes: the [note] log line prints a note's text, the bot's
-	// debug_screening on; otherwise only its size (HC2-3).
+	// debug_screening on; otherwise only its size.
 	logNotes bool
 	// botID heads the line of a segment whose send failed: the bot's
 	// identifier.

@@ -13,7 +13,7 @@ import (
 
 const albumFlushWindow = 1 * time.Second
 
-// albumItemCap is how many items an album holds at most (L1): Telegram's
+// albumItemCap is how many items an album holds at most: Telegram's
 // most for one media group. An album at it, refused items counted, flushes
 // at once, and a later item of the same media group starts an album of its
 // own, which the rate limit admits as any: a media group that never ends
@@ -29,7 +29,7 @@ type pendingAlbum struct {
 	row    Message
 	stored bool
 	// storing is closed once the store of the album's row, made outside
-	// albumBuffersMu (H8), is done: nil for an album that stores none (a
+	// albumBuffersMu, is done: nil for an album that stores none (a
 	// refused one). Until then the ids of the items arriving are kept in
 	// pendingIDs, written onto the row once it is stored; dropped is set
 	// when the album is dropped meanwhile (dropAlbumsOf), and the store then
@@ -39,7 +39,7 @@ type pendingAlbum struct {
 	storing    chan struct{}
 	pendingIDs []int
 	dropped    bool
-	// refused: the rate limit refused the album at its first item (B1-1):
+	// refused: the rate limit refused the album at its first item:
 	// nothing of it is stored, and each later item is dropped as it arrives,
 	// until the album's window closes.
 	refused bool
@@ -50,7 +50,7 @@ type pendingAlbum struct {
 	unpaid bool
 	limit  limitKey
 	// release releases the hold that keeps the album's conversation in
-	// flight while it is buffered and flushed (L1): by its flush once done,
+	// flight while it is buffered and flushed: by its flush once done,
 	// or by the disable that drops it (dropAlbumsOf).
 	release                                     func()
 	to                                          replyTarget
@@ -68,14 +68,14 @@ type pendingAlbum struct {
 	// those a deletion took before they arrived included: a clear goes by
 	// the newest of them no deletion took (albumsSentAfter).
 	sent []int
-	// edits are its items' caption edits handled before its record write
-	// (HC2-19): nil for an album that stores none (a refused one), shared
+	// edits are its items' caption edits handled before its record write:
+	// nil for an album that stores none (a refused one), shared
 	// by every copy of it (settled).
 	edits *albumEdits
 }
 
 // albumEdits is what an album in flight keeps of its items' caption edits
-// until its record write (HC2-19). Telegram sends an album's items as
+// until its record write. Telegram sends an album's items as
 // updates of their own, which the bot handles at once, so an item's caption
 // can be edited before the album's row names the item the album's caption
 // is on: that is its record write's to say (keptUploads: the last item, by
@@ -149,7 +149,7 @@ func (b *Bot) bufferAlbumItem(
 ) {
 	key := albumKey{conv: to.conv(), mediaGroupID: msg.MediaGroupID}
 	// An album whose first item was sent before a /clear handled first takes
-	// no token as that item arrives (siblingCleared, S12). Its flush clears
+	// no token as that item arrives (siblingCleared). Its flush clears
 	// it, at no token, when each of its items was sent before the clear
 	// (discardIfGone), as before; one it keeps, an item of it sent after the
 	// clear, is put to the rate limit then (admitAtFlush).
@@ -160,7 +160,7 @@ func (b *Bot) bufferAlbumItem(
 	// A later item goes into the album's copy under the lock, and onto its
 	// row once the lock is released (recordAlbumItem); the first item's row
 	// is stored once the lock is released too (storeFirstItem): no write to
-	// the database holds the bot-wide album lock (blind r4 #5, H8).
+	// the database holds the bot-wide album lock.
 	later := func() uint {
 		b.albumBuffersMu.Lock()
 		defer b.albumBuffersMu.Unlock()
@@ -170,10 +170,10 @@ func (b *Bot) bufferAlbumItem(
 			// The album is one message to the rate limit, as before: put
 			// to it as its first item arrives, once, under the album lock
 			// (userLimitersMu is taken under no other lock), before anything
-			// of it is stored. Refused, none of its items is (B1-1). It pays
+			// of it is stored. Refused, none of its items is. It pays
 			// for the album's photos, or, with none, for its first video
 			// item; each other video item is a message of its own, taken as
-			// it is prepared (prepareAlbumVideo; decision 1, round 2). One
+			// it is prepared (prepareAlbumVideo). One
 			// whose first item a clear covered is put to it at its flush
 			// instead, if the flush keeps it (unpaid).
 			allowed := true
@@ -236,7 +236,7 @@ func (b *Bot) bufferAlbumItem(
 		return later
 	}()
 	if refused {
-		b.noteRefused(to, msg.ID) // its row never exists (B1-1, scoped H-B1 M6)
+		b.noteRefused(to, msg.ID) // its row never exists
 	}
 	if notify {
 		b.sendRateLimitExceededMessage(ctx, to) // once per ban, outside the album lock
@@ -279,7 +279,7 @@ func (b *Bot) storeFirstItem(album *pendingAlbum, msg *models.Message, to replyT
 	var meanwhile []int
 	var dropped bool
 	func() {
-		// Settled however the store ends, a panic too (M10): the album's
+		// Settled however the store ends, a panic too: the album's
 		// flush waits for storing, and its hold with it.
 		defer func() {
 			b.albumBuffersMu.Lock()
@@ -314,18 +314,18 @@ var errAlbumRowUnstored = errors.New("the album's first row was not stored")
 // albumsSentAfter is the rows of conversation k's albums in flight
 // (albumsInFlight: buffered, or being answered) that a clear sent there as
 // Telegram message msgID leaves, as it leaves every message sent after it
-// (V1, clearReach): those whose newest item, as the album knows its items,
+// (clearReach): those whose newest item, as the album knows its items,
 // was sent after the clear (albumsLeft). Their rows may name none of those
 // messages yet: an album whose first item was deleted before it arrived
 // names its later ones only as they are recorded (storeAlbumArrival,
 // recordAlbumItem), and its row then went by the clear's cutoff alone, its
-// album dropped unanswered (scoped Task B r5 F7). An item a deletion took,
+// album dropped unanswered. An item a deletion took,
 // before it arrived or since, is on neither the row nor memory, so the
 // album goes by its newest item no deletion took: one whose only items
 // sent after the clear were deleted goes with it, in the database as in
-// memory (blind H-C1 #3), by the clear's own delete, or, when those items
+// memory, by the clear's own delete, or, when those items
 // are deleted only after the clear left the album, by its join, which the
-// clear then refuses (deleteCleared, HC2-59). One that had joined by then
+// clear then refuses (deleteCleared). One that had joined by then
 // stays, with its items sent before the clear, in memory and in the
 // database: the deletion only trims it, and nothing asks the clear again.
 // Only while a deletion took every item it has so far (its first one, its
@@ -354,8 +354,7 @@ func (b *Bot) albumsSentAfter(k convKey, msgID int) []uint {
 // deletion owed (owedItem), as mediaItemLive decides about an item; or,
 // for an album a deletion took every item of so far, whose newest item
 // was. The debt is read once for them all. The caller holds no lock: it
-// takes chatMemoriesMu (read), then tombstonesMu; with no albums, neither
-// (HC2-50).
+// takes chatMemoriesMu (read), then tombstonesMu; with no albums, neither.
 func (b *Bot) albumsLeft(k convKey, msgID int, albums []albumAfter) []uint {
 	if len(albums) == 0 {
 		return nil
@@ -446,11 +445,11 @@ func (b *Bot) flushTaken(ctx context.Context, captured pendingAlbum) {
 	items := captured.items
 
 	sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })
-	// The photos deleted before the album was flushed are left out (R1), and
+	// The photos deleted before the album was flushed are left out, and
 	// leave its row, its caption with the photo it is on, before anything
 	// else becomes of it; an album deleted whole is deleted for good. An
 	// album sent before a /clear but handled after it is cleared with the
-	// rest (S12), by its items' messages.
+	// rest, by its items' messages.
 	conv := captured.to.conv()
 	items = slices.DeleteFunc(items, func(m *models.Message) bool { return b.buried(conv, m.ID) })
 	if !captured.stored {
@@ -475,13 +474,13 @@ func (b *Bot) flushTaken(ctx context.Context, captured pendingAlbum) {
 // and with the notice its first item would have taken (admitMessage): a
 // /clear handled first covered that item as it arrived, so the album took
 // no token then (unpaid), and its flush keeps it, an item of it sent after
-// that clear (blind G1 round 2 N1). Refused, nothing of it is answered, and
+// that clear. Refused, nothing of it is answered, and
 // row, stored as it arrived, goes for good, as a refused album never stores
 // one; it holds no Files API upload yet, as those are made only as it is
 // answered (handleMediaItems). Its items count as refused in a Business
 // chat, as a refused album's do (noteRefused), from before its row goes: a
 // deletion of one, handled as the row is deleted, never finds a message no
-// row stands for and the bot does not know it refused (R2-4).
+// row stands for and the bot does not know it refused.
 func (b *Bot) admitAtFlush(ctx context.Context, album pendingAlbum, row Message) bool {
 	allowed, notify := b.admitMessage(album.limit)
 	if allowed {

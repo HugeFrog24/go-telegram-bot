@@ -42,7 +42,7 @@ func (b *Bot) draftEligible(to replyTarget) bool {
 //
 // Before each call the sender hands the draft over (hand): from then on it
 // counts as shown, whether or not the call comes back, as Telegram may show
-// it either way (blind H-A #1). d.mu may be taken under Bot.turnsMu.
+// it either way. d.mu may be taken under Bot.turnsMu.
 type draftStream struct {
 	b         *Bot
 	to        replyTarget

@@ -14,13 +14,13 @@ import (
 // batch, one turn and one set of rows. Every chat-scoped map, query and lookup
 // goes by it.
 //
-// The topic follows the user decisions that each forum topic is its own
-// conversation (B1), and so is each topic of a private chat with the bot
-// (D2). Telegram also sends message_thread_id on reply threads in a plain
+// The topic is in the key so that each forum topic is its own
+// conversation, and so is each topic of a private chat with the bot.
+// Telegram also sends message_thread_id on reply threads in a plain
 // supergroup, which do not split a conversation (targetFor sets
 // replyTarget.forum only for a topic message), and a Business chat has no
 // topics, so there it is 0. In a channel's direct-messages chat it is the
-// direct_messages_topic of the user whose messages it holds (R14).
+// direct_messages_topic of the user whose messages it holds.
 type convKey struct {
 	businessConnectionID string
 	chatID               int64
@@ -67,15 +67,14 @@ func (m *Message) inConv(k convKey) {
 // before rows carried their connection has a NULL business_connection_id and
 // thread_id, which no "= ?" matches: those rows stay in the database (and in
 // /stats) but no conversation loads, answers, edits or clears them, so every
-// conversation started afresh when the connection was first stored (user
-// decision B2).
+// conversation started afresh when the connection was first stored.
 func (b *Bot) convScope(k convKey) (string, []any) {
 	return "bot_id = ? AND business_connection_id = ? AND chat_id = ? AND thread_id = ?",
 		[]any{b.botID, k.businessConnectionID, k.chatID, k.threadID}
 }
 
 // albumKey is one album being buffered: its conversation and Telegram's
-// media_group_id, which is unique only inside a chat (external review EXT-1).
+// media_group_id, which is unique only inside a chat.
 type albumKey struct {
 	conv         convKey
 	mediaGroupID string
@@ -91,16 +90,16 @@ type profile struct {
 	// group itself, as it does every other anonymous admin.
 	anonymous bool
 	// poster: a channel posting in the chat (sender_chat, not the chat
-	// itself), which shares its chat's posters' limits (L2, limitIn). Not
+	// itself), which shares its chat's posters' limits (limitIn). Not
 	// a channel's post Telegram forwarded into its linked discussion group
-	// by itself (is_automatic_forward, M8): that is the channel's own,
-	// held to its own limits only. By design (L2), one person posting as
+	// by itself (is_automatic_forward): that is the channel's own,
+	// held to its own limits only. By design, one person posting as
 	// channels can use up the chat's shared limits for every other channel
 	// poster there, for up to a day.
 	poster bool
 }
 
-// senderOf is the sender of msg (B11). A message sent on behalf of a chat
+// senderOf is the sender of msg. A message sent on behalf of a chat
 // (sender_chat: a channel posting in a group, or the group itself for an
 // anonymous admin) is that chat's: Telegram puts one stand-in user in from
 // for all of them (Channel_Bot, GroupAnonymousBot), so going by from would

@@ -211,18 +211,18 @@ type BusinessConfig struct {
 	// AllowedConnectionUsers are the Telegram user IDs, besides the bot's
 	// owner, whose business accounts may connect the bot as their Business
 	// bot. An update through anyone else's connection is ignored: nothing is
-	// stored or answered (B8).
+	// stored or answered.
 	AllowedConnectionUsers []int64 `json:"allowed_connection_users,omitempty"`
 	// AnswerAfterOwnerReply keeps the bot answering a customer's messages
 	// that the business owner already answered by hand. Off by default: the
 	// owner's hand reply answers the customer's messages before it, and the
-	// bot stands down on them (user decision D1, recordOwnerMessage).
+	// bot stands down on them (recordOwnerMessage).
 	AnswerAfterOwnerReply bool `json:"answer_after_owner_reply,omitempty"`
 	// VoiceNotes has the bot answer a customer's voice notes in a Business
-	// chat, every sender there being a customer (T8), as it answers an
+	// chat, every sender there being a customer, as it answers an
 	// admin's in their own chat with it, up to a cap (businessVoiceMaxLength,
 	// businessVoiceMaxBytes). Off by default: a customer's note is refused.
-	// It needs elevenlabs_api_key (HC2-66).
+	// It needs elevenlabs_api_key.
 	VoiceNotes bool `json:"voice_notes,omitempty"`
 }
 
@@ -277,7 +277,7 @@ type BotConfig struct {
 }
 
 // defaultRetentionDays is how many days a bot keeps a message when its
-// config names no retention_days (user decision, H-B1).
+// config names no retention_days.
 const defaultRetentionDays = 90
 
 // maxRetentionDays bounds retention_days: a hundred years, far past any
@@ -335,7 +335,7 @@ func loadAllConfigs(dir string) ([]BotConfig, error) {
 // unset is the default); and whether a config file could not be read at
 // all (unreadable). The retention sweep of the bots not run here leaves the
 // held ones alone, and sweeps the inactive ones at their own retention
-// (user decision D9, orphanSweep).
+// (orphanSweep).
 type configsNotRun struct {
 	held       map[string]bool
 	inactive   map[string]int
@@ -529,7 +529,7 @@ func validateConfig(config *BotConfig, ids, tokens map[string]bool) error {
 	tokens[config.TelegramToken] = true
 
 	// A model of spaces alone is missing too: no /set_model could name it
-	// to go back to it (setModel; HC2-2 round 4).
+	// to go back to it (setModel).
 	if strings.TrimSpace(config.Model) == "" {
 		return fmt.Errorf("missing 'model' field")
 	}
@@ -539,7 +539,7 @@ func validateConfig(config *BotConfig, ids, tokens map[string]bool) error {
 	// Other_Default_Ignorable_Code_Point), names no model the API knows, and
 	// in the log reads as one it may (most such characters show as nothing)
 	// or, holding a control character, forges a line, or, holding a line or
-	// paragraph separator, breaks one in some log viewers (I-5).
+	// paragraph separator, breaks one in some log viewers.
 	if config.Model != strings.TrimSpace(config.Model) {
 		return fmt.Errorf("invalid 'model' value %q: a space at its ends", config.Model)
 	}

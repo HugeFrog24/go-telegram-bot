@@ -14,8 +14,8 @@ type BotModel struct {
 	// LastSeenAt is when a process last ran the bot: each running bot sets
 	// it as it starts and every heartbeatInterval after (heartbeat); the
 	// steward of another process sets it once, the first time it finds the
-	// bot run by none it knows of and with no config (user decision D9,
-	// orphanSweep). NULL until either did.
+	// bot run by none it knows of and with no config
+	// (orphanSweep). NULL until either did.
 	LastSeenAt *time.Time
 	// ChosenModel is the model a /set_model chose for the bot (switchModel),
 	// which overrides its config's model, at startup and after (loadModel):
@@ -28,7 +28,7 @@ type BotModel struct {
 	// ChosenOver is the config's model the choice in ChosenModel was made
 	// over, which the /set_model that stored it writes with it
 	// (switchModel); NULL with ChosenModel, and on a choice stored before
-	// it was, which the next start clears (dropStaleChoice, HC2-2 round 2).
+	// it was, which the next start clears (dropStaleChoice).
 	// Added by AutoMigrate (initDB), NULL in the rows it finds.
 	ChosenOver *string
 	Configs    []ConfigModel `gorm:"foreignKey:BotID;constraint:OnDelete:CASCADE"`
@@ -53,7 +53,7 @@ type Message struct {
 	// idx_messages_bot_timestamp is the range the retention sweep searches
 	// (expiredQuery). idx_messages_reload is a conversation's rows by their
 	// stamp, the newest first, which a memory's load reads (loadChatHistory)
-	// from the index, with no sort, under the memory lock (L1).
+	// from the index, with no sort, under the memory lock.
 	BotID uint `gorm:"index;index:idx_messages_conversation,priority:1;index:idx_messages_bot_timestamp,priority:1;index:idx_messages_reload,priority:1"`
 	// idx_messages_uploads is the uploads of the rows that hold any, by
 	// chat, which the reconcile reads (heldUploadsQuery) from the index
@@ -93,15 +93,15 @@ type Message struct {
 	// of the row (writtenJSON). Go's encoder writes "<" as \u003c, SQLite's
 	// functions as "<", so a value written another way matches only as
 	// read: a compare against the marshalling misses, and the writer reads
-	// the row again, with its text, and writes on its next try (HC2-31; Task
-	// 4 blind #2). Its elements stay plain JSON strings, as Go's encoder
+	// the row again, with its text, and writes on its next try.
+	// Its elements stay plain JSON strings, as Go's encoder
 	// writes them: the field's type is never changed, so a stored value
 	// re-marshals to its own bytes, and a compare against the marshalling
-	// holds on its first try (MediaNote, Task 4 blind r2 #1).
+	// holds on its first try (MediaNote).
 	ImageLabels []string `gorm:"type:text;serializer:json"`
 	// MediaNotes are factual notes on media of the row's that the bot did not
 	// watch, each naming the item it describes, which must be one the row
-	// stands for (J1 for notes, noteCounts, the video store's rule,
+	// stands for (noteCounts, the video store's rule,
 	// standsForItem): an item of TelegramMessageIDs when the row lists any,
 	// else the row's own TelegramMessageID; never 0. Only such a note counts:
 	// it is shown to the model after the images, never to the user, and it
@@ -152,7 +152,7 @@ type Message struct {
 	// AnswersTelegramID is, on the bot's reply, the Telegram message id of
 	// the newest message its turn answered (fileReply): a clear sent in the
 	// conversation takes the reply when it takes that message, however late
-	// the reply went out (user decision D7, clearReach). 0 elsewhere, and on
+	// the reply went out (clearReach). 0 elsewhere, and on
 	// a reply whose turn answered no message with an id; NULL on rows stored
 	// before it was.
 	AnswersTelegramID int
@@ -166,15 +166,15 @@ type Message struct {
 	// conversation loads only its rows; NULL on rows stored before it was.
 	ThreadID int `gorm:"index:idx_messages_reload,priority:4"`
 	// StoodDownBy is, on a customer message the business owner's hand reply
-	// answered (user decision D1), the Telegram message id of that reply: the
+	// answered, the Telegram message id of that reply: the
 	// bot does not answer it too. 0 for any other message, and once a reply
 	// of the bot's covers it too, or no surviving hand reply covers it any
-	// more (D5). NULL on rows stored before it was.
+	// more. NULL on rows stored before it was.
 	StoodDownBy int
 	// HandReply marks a business owner's message that is a hand reply: typed
 	// by the owner, not an automatic away or greeting message, another bot's
 	// message or a bot command. It answers the customer messages sent before
-	// it (D1), while it is not deleted.
+	// it, while it is not deleted.
 	HandReply bool `gorm:"default:false"`
 	// Aside keeps a stored message out of the conversation: a handled
 	// command and its reply, a rate-limited message and its notice, a voice
@@ -185,15 +185,15 @@ type Message struct {
 	Aside bool `gorm:"default:false"`
 	// PossiblyDelivered marks a reply or a notice of the bot's a message of
 	// which may have reached the chat with no Telegram id the bot knows: its
-	// send failed once its request was out (rulings R-b, R-e), or, for a
-	// notice, its send panicked (deliverNotice, N4). A reply is filed as any
+	// send failed once its request was out, or, for a
+	// notice, its send panicked (deliverNotice). A reply is filed as any
 	// reply; in a Business chat a deletion there of a message the bot has no
 	// row of, newer than the one the reply answers (AnswersTelegramID), takes
-	// it, from memory as from the database (ruling R-f, revised): that message
+	// it, from memory as from the database: that message
 	// may be the reply's.
 	PossiblyDelivered bool `gorm:"default:false"`
 	// LookupNote is, on the bot's reply, the record of the frames the call
-	// of the model that wrote it looked at (video Task 7 rounds 2 to 4):
+	// of the model that wrote it looked at:
 	// its entries alone (lookupRecordSheet, lookupRecordFrame, joined by
 	// "; "), refs, times and counts Go formatted, never the frames, a path
 	// or an error. Only the model is shown it, wrapped where a request
@@ -218,8 +218,8 @@ type Message struct {
 // or else against jsonColumn's marshalling of the row (writtenJSON). A stored
 // value that does not re-marshal to the same bytes (keys in another order,
 // a field more) matches only as read: a compare against the marshalling
-// misses, and the writer reads the row again and writes on its next try
-// (HC2-31, HC2-32; Task 4 blind r2 #1). Fields are therefore only ever
+// misses, and the writer reads the row again and writes on its next try.
+// Fields are therefore only ever
 // appended, each with omitempty, and its tags are never renamed or
 // reordered, so a compare against the marshalling holds on its first try;
 // TestJSONColumns_AStoredValueReMarshalsToItsBytes pins the encoding of
@@ -252,7 +252,7 @@ type Video struct {
 	// it came in, an album's item's own, which a deletion of that item finds
 	// it by. idx_videos_bot_message is a bot's videos by their row: a delete
 	// of rows reads their videos off it (videosOfRows), and the sweep its
-	// unlinked ones (E10).
+	// unlinked ones.
 	MessageID         uint `gorm:"index:idx_videos_bot_message,priority:2"`
 	TelegramMessageID int
 	// Kind is the Telegram media it came as: "video", "animation",
@@ -266,7 +266,7 @@ type Video struct {
 	SizeBytes     int64
 	// KeyframeGap is the video's longest keyframe gap, in seconds, as its
 	// intake's scan found it in the file's own packet flags and timestamps
-	// (keyframeGapOf; HC2-9), and its whole length when the scan failed:
+	// (keyframeGapOf), and its whole length when the scan failed:
 	// for an ordinary video the most of it a frame lookup has to decode
 	// before the stretch it reads, for a file made to pass the check no
 	// bound on that (maxLookupKeyframeGap: a screen, not a bound). A lookup
@@ -305,8 +305,7 @@ type ChatMemory struct {
 
 	// sentClear is what the newest clear of the whole conversation sent in
 	// it (handled last, whatever its message) reaches (beginClearWhere): a
-	// message it reaches was deleted, and never joins; one sent after it
-	// does (V1).
+	// message it reaches was deleted, and never joins; one sent after it does.
 	sentClear clearReach
 
 	// userCutoffs holds, per sender, what the newest /clear of their own
@@ -319,17 +318,17 @@ type ChatMemory struct {
 	// their Telegram messages: the one that created this memory, and those
 	// that created the memories it replaced; userClearedBefore are, per
 	// sender, the /clear commands sent here of their messages alone: their
-	// own, and an admin's /clear <user_id> [chat_id] (beginUserClear, blind
-	// G1 F3). A message of a sender such a clear covers (anyone's, for a
+	// own, and an admin's /clear <user_id> [chat_id] (beginUserClear).
+	// A message of a sender such a clear covers (anyone's, for a
 	// whole clear) sent before the command but handled after it, which no
-	// row cutoff covers, was cleared all the same (siblingCleared, R1).
+	// row cutoff covers, was cleared all the same (siblingCleared).
 	// Guarded by chatMemoriesMu.
 	clearedBefore     clearMarks
 	userClearedBefore map[int64]clearMarks
 
 	// handReplyID is the Telegram message id of the newest hand reply of the
 	// business owner's in this conversation that is not deleted, 0 for none:
-	// a customer message sent before it was answered by it (D1, S4), and
+	// a customer message sent before it was answered by it, and
 	// joins no later. Guarded by chatMemoriesMu.
 	handReplyID int
 
@@ -344,9 +343,9 @@ type ChatMemory struct {
 	// trimmedThrough is the highest sequence of a user message the window
 	// trimmed out of this memory (trimLocked). A message a turn read
 	// unanswered that is gone from memory since counts for what its reply
-	// answers when at or below it (trimmedOf, HC2-67a), and for what a clear
+	// answers when at or below it (trimmedOf), and for what a clear
 	// or a deletion that runs meanwhile judges the turn by
-	// (stopForRemovalLocked, scoped G1 F1). Guarded by chatMemoriesMu.
+	// (stopForRemovalLocked). Guarded by chatMemoriesMu.
 	trimmedThrough uint64
 
 	// pinnedSeq is the media message that joined and that its turn has not
@@ -356,18 +355,18 @@ type ChatMemory struct {
 
 	// lastUsed is the bot clock's monotonic reading when the memory was last
 	// used (loadedChatMemory, getOrCreateChatMemory, a hold's release): the
-	// idle sweep and the cap go by it (L1).
+	// idle sweep and the cap go by it.
 	lastUsed atomic.Int64
 
 	// clearedAt is the monotonic reading of the newest clear that set the
 	// memory's clear state, and clearFailed whether a clear's delete failed:
 	// its clears are then kept, and it stays loaded, for the process's life
-	// (L1, unloadLocked). Guarded by chatMemoriesMu.
+	// (unloadLocked). Guarded by chatMemoriesMu.
 	clearedAt   time.Duration
 	clearFailed bool
 
 	// filings is how many replies are being filed into this memory with
-	// their rows still being written (fileReply, H8), and filingStamp the
+	// their rows still being written (fileReply), and filingStamp the
 	// latest of their stamps: a message joining at the end meanwhile is
 	// stamped after it (stampAt). Guarded by chatMemoriesMu.
 	filings     int
@@ -380,7 +379,7 @@ type ChatMemory struct {
 const roleBusinessOwner = "business_owner"
 
 // rolePeerBusiness is the UserRole of a message another business the bot
-// serves sent into one of its Business chats (recordPeerMessage, R4): the
+// serves sent into one of its Business chats (recordPeerMessage): the
 // other party's words, kept as context but never answered, so two
 // businesses the bot serves cannot keep it answering itself.
 const rolePeerBusiness = "peer_business"
