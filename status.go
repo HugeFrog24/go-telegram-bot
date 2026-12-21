@@ -151,8 +151,9 @@ func (s *statusLine) dropWaiting() {
 
 // freeze ends notes for the turn: the waiting note is dropped and later
 // notes are ignored, but a shown message stays until answerSent or close
-// removes it. Draft mode calls it once the first block of answer text is
-// final; the sender calls it after a failed call or a Business refusal.
+// removes it. Draft mode calls it once the first answer text is final (a
+// run of it committed); the sender calls it after a failed call or a
+// Business refusal.
 func (s *statusLine) freeze() {
 	s.withLock(func() {
 		s.pending = ""
