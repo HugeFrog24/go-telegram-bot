@@ -15,11 +15,9 @@ import (
 	"unicode"
 )
 
-// The gate's version check (Ruling 12 item 6; Task 8 and its rounds 2 and
-// 3, the user's decision "Judge builds, opt-in for distros"): before video
-// comes on, each of the two tools, ffmpeg and ffprobe (ffprobe reads every
-// untrusted video first), prints its version through the sandboxed runner,
-// and each must pass on its own.
+// The gate's version check: before video comes on, each of the two tools,
+// ffmpeg and ffprobe (ffprobe reads every untrusted video first), prints
+// its version through the sandboxed runner, and each must pass on its own.
 //
 //   - A release's own version (upstream's "8.1.3", a tag build's "n8.1.3")
 //     is judged against its branch's floor (branchFloors); so is one a
@@ -87,17 +85,16 @@ var versionTimeout = 5 * time.Second
 // openBranchMajor.openBranchMinor on passes; a branch this table does not
 // name, and older than that (8.0, 7.x and older), never passes: the gate
 // judges it below. REVIEW THIS TABLE AND openBranch WHENEVER THE FLOOR
-// CHANGES (the controller's ruling for Task 8 round 3); floorText, the
-// floor in words, is made from them. Each entry is a branch below
-// openBranchMajor.openBranchMinor, and no branch has two:
-// belowFFmpegFloor passes the open branch before it reads the table, and
-// reads a branch's first entry alone, so an entry at or above it, or a
-// second for a branch, would be named by floorText and never read. A test
-// holds the table to both.
+// CHANGES; floorText, the floor in words, is made from them. Each entry
+// is a branch below openBranchMajor.openBranchMinor, and no branch has
+// two: belowFFmpegFloor passes the open branch before it reads the table,
+// and reads a branch's first entry alone, so an entry at or above it, or
+// a second for a branch, would be named by floorText and never read. A
+// test holds the table to both.
 //
 // The table is about the memory-safety fixes the bot's inputs can reach,
-// and only those. As known on 2026-12-02 (cve-ffmpeg-8.1.3-r0.md, checked
-// against the 8.1.3 source; NVD; Debian's tracker):
+// and only those. As known on 2026-12-02 (checked against the 8.1.3
+// source; NVD; Debian's tracker):
 //   - 8.1.3 is the lowest 8.1 release with the fixes for the memory-safety
 //     CVEs the bot's inputs can reach: CVE-2026-40962, the MOV demuxer's
 //     out-of-bounds write on a CENC subsample (mov is one of the formats the
@@ -115,14 +112,14 @@ var versionTimeout = 5 * time.Second
 //     denial-of-service CVEs the bot's inputs can reach: -107678, MOV's
 //     pssh (release/8.1 cf5842c8, a cherry-pick of master 969c7eb0), and
 //     -125183 (696b9f94) and -125185 (d42dd1bc), HEVC, each commit first
-//     in n8.1.4 (cve-ffmpeg-8.1.3-r0.md). The sandbox, RLIMIT_CPU and the
-//     timeouts contain them; the floor does not require them. The Docker
-//     image's ffmpeg, Alpine 3.24's, is 8.1.4 as of 2026-12-03, so an image
-//     built since with --no-cache carries them. Whether any 9.x release
-//     carries them is unknown: NVD's "through 9.0.2" names the newest
-//     release when it published them, before 9.0.3 existed, so it says
-//     nothing of 9.0.3, and Debian's tracker lists its 9.1 package as open
-//     to all three. Treat 9.x as lacking them.
+//     in n8.1.4. The sandbox, RLIMIT_CPU and the timeouts contain them; the
+//     floor does not require them. The Docker image's ffmpeg, Alpine
+//     3.24's, is 8.1.4 as of 2026-12-03, so an image built since with
+//     --no-cache carries them. Whether any 9.x release carries them is
+//     unknown: NVD's "through 9.0.2" names the newest release when it
+//     published them, before 9.0.3 existed, so it says nothing of 9.0.3,
+//     and Debian's tracker lists its 9.1 package as open to all three.
+//     Treat 9.x as lacking them.
 //   - 9.0.2: NVD lists fixes for "FFmpeg before 8.1.3 and 9.x before 9.0.2"
 //     (CVE-2026-125244, a VVC out-of-bounds write; -125267, an APAC heap
 //     out-of-bounds write; -125174, -125209, -125228, -107660), so 9.0 and
@@ -170,13 +167,12 @@ func floorText() string {
 // inside the h264 and hevc decoders the allowlist lets run, so no
 // allowlist keeps a video's enhancement data from it, and CVE-2026-125262,
 // a heap overflow in libavcodec/lcevcdec.c, reaches it. Upstream fixed it
-// on the 8.1 branch in 8.1.4 (release/8.1 d7a5ea2026, first in n8.1.4:
-// cve-ffmpeg-8.1.3-r0.md), but the gate does not track which builds carry
-// the fix: a build whose configuration line enables the decoder
-// (builtWithLCEVC) is off, whatever its version, and no opt-in accepts it:
-// the opt-in vouches for the floor's fixes, which do not cover it (the
-// controller's ruling for Task 9; revisit when the floor moves to 8.1.4).
-// The Docker image's Alpine build has no LCEVC decoder.
+// on the 8.1 branch in 8.1.4 (release/8.1 d7a5ea2026, first in n8.1.4),
+// but the gate does not track which builds carry the fix: a build whose
+// configuration line enables the decoder (builtWithLCEVC) is off, whatever
+// its version, and no opt-in accepts it: the opt-in vouches for the
+// floor's fixes, which do not cover it (revisit when the floor moves
+// to 8.1.4). The Docker image's Alpine build has no LCEVC decoder.
 //
 // The check reads the tool's own configuration line: a shared libavcodec
 // built with the decoder, under a tool built without it, shows nothing
@@ -235,16 +231,15 @@ var upstreamVersion = regexp.MustCompile(`^n?(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{
 // script ("x264-8.1.2", "８.1.3"), since a number after it need not be the
 // release's, and a master build's "N-119000-g…". The gate never lets a
 // build run on it: it only finds a release below its branch's floor, which
-// is then below, as the plain release is (blind r3 #1, blind t9 #2); a
-// number that would pass leaves the token unread.
+// is then below, as the plain release is; a number that would pass
+// leaves the token unread.
 var looseVersion = regexp.MustCompile(`^(?:\d+:)?\P{Nd}*0*(\d+)\.0*(\d+)(?:\.0*(\d+))?`)
 
 // looseRelease is the release looseVersion reads in token, and whether it
 // reads one. A part too large for an int reads as the largest int, so the
 // read never fails on a number's size: a readable major below the floor's
 // branches is below ("v7.99999999999999999999.1"), and a number that would
-// pass still leaves the token unread ("v9.99999999999999999999"; blind
-// t9r2 #4).
+// pass still leaves the token unread ("v9.99999999999999999999").
 func looseRelease(token string) (toolRelease, bool) {
 	var r toolRelease
 	m := looseVersion.FindStringSubmatch(token)
@@ -357,7 +352,7 @@ func judgeToolVersion(tool, out string) toolRelease {
 	switch {
 	case belowFFmpegFloor(r):
 		// A pre-release of a release below its floor is older still, and a
-		// suffix the gate cannot read leaves the number below (scoped r3 F1).
+		// suffix the gate cannot read leaves the number below.
 		r.verdict = versionBelow
 		return r
 	case !pre && suffix != "" && !strings.ContainsRune(builderSeparators, rune(suffix[0])):
@@ -536,7 +531,7 @@ func (r toolRelease) keyable() bool {
 // toolVersion runs `<tool> -hide_banner -version` once through runTool,
 // within versionTimeout (its wait for a tool slot included) and in a fresh
 // directory holding one empty file (the shape every run's input directory
-// must have, Ruling 16 item 4), and returns what it printed.
+// must have), and returns what it printed.
 func toolVersion(ctx context.Context, tool string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, versionTimeout)
 	defer cancel()

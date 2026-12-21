@@ -38,24 +38,23 @@ func ownedVideoJobsDir(info fs.FileInfo) error {
 const videoTempLinks = 40
 
 // videoTempRefused says why tmp, the temp directory the video jobs'
-// directories lie in (videoJobsTemp), is refused, or returns nil (HC2-26,
-// D1 round 2's R2-2): every component of its path, from / to tmp itself,
-// must be owned by root or the bot's user, and one that is a directory its
-// group or others may write must be sticky. A link is a component too,
-// owned by root or the bot's user, and every component of its target is
-// checked the same way, as the path's lookup resolves it (a relative
-// target from the link's directory, ".." from the directory resolved): so
-// macOS's /var/folders/…, through the root-owned link /var, is accepted,
-// as /tmp of root's (1777), Docker's tmpfs /tmp, systemd's PrivateTmp and a
-// 0700 directory of the bot's own are. More than videoTempLinks links, a
-// loop among them, is refused. On any other path a user other than root
-// and the bot's could rename or replace a directory on it, or what the bot
-// makes there, between the bot's check of a file and the tools' opening of
-// it by path (blind review hc2d1's ZZ1, ZZ2, ZZ3); on one accepted, only
-// root or the bot's user can change what the path names. The refusal names
-// the component and why: its owner, that it is writable and not sticky,
-// that it is no directory, or that the path holds more than videoTempLinks
-// links (an os.Lstat that fails names its path too).
+// directories lie in (videoJobsTemp), is refused, or returns nil: every
+// component of its path, from / to tmp itself, must be owned by root or the
+// bot's user, and one that is a directory its group or others may write
+// must be sticky. A link is a component too, owned by root or the bot's
+// user, and every component of its target is checked the same way, as the
+// path's lookup resolves it (a relative target from the link's directory,
+// ".." from the directory resolved): so macOS's /var/folders/…, through the
+// root-owned link /var, is accepted, as /tmp of root's (1777), Docker's
+// tmpfs /tmp, systemd's PrivateTmp and a 0700 directory of the bot's own
+// are. More than videoTempLinks links, a loop among them, is refused. On
+// any other path a user other than root and the bot's could rename or
+// replace a directory on it, or what the bot makes there, between the bot's
+// check of a file and the tools' opening of it by path; on one accepted,
+// only root or the bot's user can change what the path names. The refusal
+// names the component and why: its owner, that it is writable and not
+// sticky, that it is no directory, or that the path holds more than
+// videoTempLinks links (an os.Lstat that fails names its path too).
 func videoTempRefused(tmp string) error {
 	if err := videoTempPathRefused(tmp); err != nil {
 		return fmt.Errorf("the temp directory %s: %w", tmp, err)

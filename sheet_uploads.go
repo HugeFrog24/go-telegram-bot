@@ -8,32 +8,29 @@ import (
 )
 
 // maxSheetUploads is how many uploads of its videos' sheets each bot has in
-// flight at once, across its chats (HC2-23, batch C3's rulings 1 to 3; a
-// pool per bot since batch D2, its rulings 1 and 2): a video's or a video
+// flight at once, across its chats (a pool per bot): a video's or a video
 // sticker's sheet (sheetOf). One more waits for one of them to end
 // (uploadLimited). It is above the most sheets the job slots turn out at
 // once (maxVideoJobsCap and maxStickerJobs), so a sheet waits while its
 // bot's Files API is slow to take them. An album video's not-watched
-// picture is uploaded outside it, as a photo is (notWatchedPicture; batch
-// D2's ruling 3), so no sheet waits behind one. A bot's waiters are bounded
-// by its conversations with a video job in flight: one each, as each holds
-// its conversation's video job through its wait (uploadLimited). A photo's
-// upload (uploadPhotoFromItem) never waits for it, on any bot, video on or
-// off.
+// picture is uploaded outside it, as a photo is (notWatchedPicture), so no
+// sheet waits behind one. A bot's waiters are bounded by its conversations
+// with a video job in flight: one each, as each holds its conversation's
+// video job through its wait (uploadLimited). A photo's upload
+// (uploadPhotoFromItem) never waits for it, on any bot, video on or off.
 //
-// Each limit is shared at the scope of what it protects (batch D2's ruling
-// 1, its premise corrected in its round 2). The CPU is the process's, so
-// the video job slots, the places in the video line and in the video
-// sticker line, and the frame lookups' slot and shares are the process's,
-// shared by its bots (videoJobSlots, stickerJobSlots, videoPlaces,
-// stickerPlaces, lookupSlots, lookupShares). The Files API's limit is the
-// organization's (about 500 requests a minute, its uploads, lists and
-// deletes together), and the process cannot tell which of its bots' keys
-// are of one organization: so its deletes, and the reconcile's lists, are
-// paced for the whole process (inlineFilesPace, backgroundFilesPace; ruling
-// 9.2), and its sheet uploads in flight are bounded per bot, by these
-// tokens (sheetUploadPool), as each bot's uploads are its own: a process of
-// N bots has up to 4 × N such uploads in flight.
+// Each limit is shared at the scope of what it protects. The CPU is the
+// process's, so the video job slots, the places in the video line and in
+// the video sticker line, and the frame lookups' slot and shares are the
+// process's, shared by its bots (videoJobSlots, stickerJobSlots,
+// videoPlaces, stickerPlaces, lookupSlots, lookupShares). The Files API's
+// limit is the organization's (about 500 requests a minute, its uploads,
+// lists and deletes together), and the process cannot tell which of its
+// bots' keys are of one organization: so its deletes, and the reconcile's
+// lists, are paced for the whole process (inlineFilesPace,
+// backgroundFilesPace), and its sheet uploads in flight are bounded per
+// bot, by these tokens (sheetUploadPool), as each bot's uploads are its
+// own: a process of N bots has up to 4 × N such uploads in flight.
 //
 // The residual: bots whose keys are of one organization, or that share a
 // key (a bot with no anthropic_api_key uses the environment's), share that
@@ -54,10 +51,10 @@ import (
 // a photo's would, if it fails too. An album's sheets wait out
 // sheetUploadWait once at most: once one of its sheets' waits ran out, its
 // later video items' sheets only try for a token, with no wait
-// (prepareAlbumVideo; batch D2's ruling 4). Each such item still takes its
-// job slot and is downloaded and rendered first, and while other sheets of
-// the bot wait, a token given back goes to them first (a full channel hands
-// the freed place to a waiting send), so its try seldom finds one free then.
+// (prepareAlbumVideo). Each such item still takes its job slot and is
+// downloaded and rendered first, and while other sheets of the bot wait, a
+// token given back goes to them first (a full channel hands the freed place
+// to a waiting send), so its try seldom finds one free then.
 const maxSheetUploads = 4
 
 // sheetUploadPool is the bot's sheet upload tokens (maxSheetUploads), made
@@ -75,25 +72,25 @@ var sheetUploadWait = photoUploadTimeout
 
 // errSheetUploadWait is a wait for a sheet upload token that ran out
 // (sheetUploadWait), or, for an album video item's sheet that only tries
-// for one (noWait: an earlier item's wait ran out; batch D2's ruling 4),
-// no token free at once. It fails as a failed upload does: a video's or a
-// video sticker's note, or an album video's label, says "could not be
-// processed" (sheetFailed), and an album video then gets its not-watched
-// picture (notWatchedPicture), which waits for no token.
+// for one (noWait: an earlier item's wait ran out), no token free at
+// once. It fails as a failed upload does: a video's or a video sticker's
+// note, or an album video's label, says "could not be processed"
+// (sheetFailed), and an album video then gets its not-watched picture
+// (notWatchedPicture), which waits for no token.
 var errSheetUploadWait = errors.New("no upload of a video's picture ended in time to make room for this one")
 
 // uploadLimited uploads data, the JPEG of item itemID of media row row (a
 // video's or a video sticker's sheet), as uploadItemImage does, holding one
 // of the bot's sheet upload tokens (sheetUploadPool) from before the upload
 // until it returns, however it returns. With noWait (an album video item's
-// sheet once an earlier item's wait ran out, prepareAlbumVideo; batch D2's
-// ruling 4) it only tries for a token: with none free it uploads nothing
-// (errSheetUploadWait), at once. live is the check made before the
-// upload (videoStopped): it and ctx are asked first, again once a wait
-// for a token ends with one, and once more as the upload's journal entry is
-// written (uploadItemImage), so an item deleted or cleared, or whose update
-// ended, while it waited or while that entry was written is not uploaded,
-// and its token goes back at once.
+// sheet once an earlier item's wait ran out, prepareAlbumVideo) it only
+// tries for a token: with none free it uploads nothing
+// (errSheetUploadWait), at once. live is the check made before the upload
+// (videoStopped): it and ctx are asked first, again once a wait for a token
+// ends with one, and once more as the upload's journal entry is written
+// (uploadItemImage), so an item deleted or cleared, or whose update ended,
+// while it waited or while that entry was written is not uploaded, and its
+// token goes back at once.
 //
 // The wait ends with ctx, or once sheetUploadWait has run out
 // (errSheetUploadWait): either way no token was taken, and none goes back.

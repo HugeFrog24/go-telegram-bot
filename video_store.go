@@ -18,29 +18,28 @@ import (
 	"gorm.io/gorm"
 )
 
-// The video store (Task 3) keeps the videos a conversation sent for lookups
-// (view_frames, Task 7): each one's record (Video) and its file, in a
-// directory of its own, <videoRoot>/<bot>/<conversation>/<ref>/video.<ext>,
-// which holds that file alone, as the sandbox wants a tool's input
-// directory (Ruling 16 item 4, Ruling 17). Every path component is the
-// bot's own making: integers, a digest and the ref (videoRelDir), each
-// directory made 0700 and the file 0600, and none is followed if it turns
-// out to be a link (videoDirs, A2).
+// The video store keeps the videos a conversation sent for lookups
+// (view_frames): each one's record (Video) and its file, in a directory of
+// its own, <videoRoot>/<bot>/<conversation>/<ref>/video.<ext>, which holds
+// that file alone, as the sandbox wants a tool's input directory. Every
+// path component is the bot's own making: integers, a digest and the ref
+// (videoRelDir), each directory made 0700 and the file 0600, and none is
+// followed if it turns out to be a link (videoDirs).
 //
-// A video is found by its conversation and ref alone (findVideo; Ruling 11,
-// A1): the conversation from the update, never from the model; the ref
-// checked as a string before anything is read.
+// A video is found by its conversation and ref alone (findVideo): the
+// conversation from the update, never from the model; the ref checked as a
+// string before anything is read.
 
 // defaultVideoRoot is the video store's directory as the bot runs, beneath
 // data/ with the database (Bot.videoRoot).
 const defaultVideoRoot = "data/videos"
 
 // maxVideoFileBytes is the largest video the store keeps (20 MiB, the Bot
-// API's getFile limit, which the download enforces first: Task 5).
+// API's getFile limit, which the download enforces first).
 const maxVideoFileBytes = 20 << 20
 
 // maxVideoStoreBytes is the store's cap: the most each bot keeps of video
-// files, across its conversations (Ruling 9). A save past it evicts the
+// files, across its conversations. A save past it evicts the
 // bot's oldest videos first (evictForLocked).
 const maxVideoStoreBytes int64 = 2 << 30
 
@@ -51,8 +50,7 @@ func (b *Bot) videoStoreCap() int64 { return cmp.Or(b.videoCap, maxVideoStoreByt
 const videoSweepInterval = time.Hour
 
 // videoUnlinkedAge is how long a video may stay linked to no row before the
-// sweep deletes it: longer than any prepare takes, from its save to the
-// link (A4).
+// sweep deletes it: longer than any prepare takes, from its save to the link.
 const videoUnlinkedAge = time.Hour
 
 // videoSweepChunks bounds how many chunks (deletionChunk videos each) one
@@ -77,12 +75,12 @@ var (
 	// ref is no ref at all.
 	errVideoNotFound = errors.New("video not found")
 	// errVideoExpired: the ref was a video of the conversation's, which no
-	// lookup may read any more (findVideo, A5).
+	// lookup may read any more (findVideo).
 	errVideoExpired = errors.New("video expired")
 	// errVideoTooLarge: a video the store does not keep for its size.
 	errVideoTooLarge = errors.New("video too large to keep")
 	// errVideoPathRefused: a component of a video's path that is not a
-	// directory the store made: a link, or something else (A2).
+	// directory the store made: a link, or something else.
 	errVideoPathRefused = errors.New("not a directory of the video store's")
 	// errRowLacksItem: a link refused because the row does not stand for
 	// the video's item (linkVideoToMessage, standsForItem).
@@ -91,14 +89,14 @@ var (
 
 // videoRefPattern is every ref the store gives: v1 to v999999999, with no
 // leading zero. A ref the model gives is checked against it before anything
-// is read (Ruling 11).
+// is read.
 var videoRefPattern = regexp.MustCompile(`^v[1-9][0-9]{0,8}$`)
 
 // videoBotDirPattern and videoConvDirPattern are the names videoRelDir
 // gives a video's bot directory and its conversation's (videoConvDir): a
 // bot ID, an integer above 0; and the chat's and the topic's integers, with
 // the hex SHA-256 of a Business connection's ID. The sandbox's guard
-// allows an input directory beneath data/ only so named (E7).
+// allows an input directory beneath data/ only so named.
 var (
 	videoBotDirPattern  = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
 	videoConvDirPattern = regexp.MustCompile(`^(0|-?[1-9][0-9]{0,18})_(0|-?[1-9][0-9]{0,18})(_[0-9a-f]{64})?$`)
@@ -119,7 +117,7 @@ func (v Video) conv() convKey {
 
 // videoConvDir is the directory name of conversation k's videos: its chat
 // and topic, and, for a Business chat, the hex SHA-256 of its connection's
-// ID, never the ID itself (A2).
+// ID, never the ID itself.
 func videoConvDir(k convKey) string {
 	name := strconv.FormatInt(k.chatID, 10) + "_" + strconv.Itoa(k.threadID)
 	if k.businessConnectionID != "" {
@@ -159,23 +157,22 @@ func (b *Bot) videoRootDir() string { return cmp.Or(b.videoRoot, defaultVideoRoo
 // path just before the open (os.SameFile), as openVideoJobsDir's must be
 // what it checked. On Linux that is the directory an os.Lstat found; on
 // Windows too, but for a junction, where it is the directory the junction
-// led to then (os.Stat), as os.OpenRoot follows it (blind F1); on both,
-// with its file ID read before the open (scoped L1). So a directory renamed
-// into the root's place between the check and the open, or a link put
-// there (which os.OpenRoot follows), or on Windows a junction root led
-// elsewhere then, is refused with errVideoStoreChanged, which each caller
-// treats as a store that will not open (a save fails, a sweep or a removal
-// is left to the next) and logs once, with the bot's prefix (HC2-42). A
-// root whose Stat fails once open (on Linux one its user may read but not
-// search) is refused with that Stat's own error, not as changed (scoped
-// L2, blind F2). What the check leaves open is the time between the resolve
-// and the check: a directory renamed into the root's place then, or on
-// Windows a junction put there, is taken as the root, as an operator's
-// would be; a symbolic link put there is refused, as the check's os.Lstat
-// sees the link itself. Only a writer of the resolved root's parent, or of
-// a directory above it, can do either: data/ and the directories above it,
-// the operator's own, or, where the root is a link, those above the
-// directory it leads to.
+// led to then (os.Stat), as os.OpenRoot follows it; on both, with its file
+// ID read before the open. So a directory renamed into the root's place
+// between the check and the open, or a link put there (which os.OpenRoot
+// follows), or on Windows a junction root led elsewhere then, is refused
+// with errVideoStoreChanged, which each caller treats as a store that will
+// not open (a save fails, a sweep or a removal is left to the next) and
+// logs once, with the bot's prefix. A root whose Stat fails once open (on
+// Linux one its user may read but not search) is refused with that Stat's
+// own error, not as changed. What the check leaves open is the time between
+// the resolve and the check: a directory renamed into the root's place
+// then, or on Windows a junction put there, is taken as the root, as an
+// operator's would be; a symbolic link put there is refused, as the check's
+// os.Lstat sees the link itself. Only a writer of the resolved root's
+// parent, or of a directory above it, can do either: data/ and the
+// directories above it, the operator's own, or, where the root is a link,
+// those above the directory it leads to.
 func (b *Bot) openVideoStore(create bool) (*os.Root, string, error) {
 	dir := b.videoRootDir()
 	if create {
@@ -220,7 +217,7 @@ func (b *Bot) openVideoStore(create bool) (*os.Root, string, error) {
 // (fileStat.loadFileId, os/types_windows.go): so the os.SameFile below,
 // which compares info with itself, reads it now; left to the compare after
 // the open, it would read whatever lay at the path by then, a directory
-// renamed into place among others (scoped L1). An os.Stat that follows a
+// renamed into place among others. An os.Stat that follows a
 // junction has its ID from the handle it opened, and on Linux an os.Lstat
 // has its own at once: there the line does nothing. Should that read fail
 // (the root gone from its path just after the os.Lstat), nothing is kept,
@@ -262,14 +259,13 @@ var resolveVideoStoreRoot = filepath.EvalSymlinks
 // openVideoStoreRoot opens the video store's root, once resolved and
 // checked (os.OpenRoot): a variable, so a test can open another directory
 // in its place, or put one there, as a swap between the check and the open
-// would, and show that the check after the open (os.SameFile) refuses it
-// (HC2-42).
+// would, and show that the check after the open (os.SameFile) refuses it.
 var openVideoStoreRoot = os.OpenRoot
 
 // videoDirs opens, beneath the store's root, the directories parts (at
 // least one), one by one, each looked at with Lstat first and never
-// followed: a link, or anything but a directory, is errVideoPathRefused
-// (A2). With create a missing one is made, mode 0700; without, it is
+// followed: a link, or anything but a directory, is errVideoPathRefused.
+// With create a missing one is made, mode 0700; without, it is
 // fs.ErrNotExist. The caller closes what it returns.
 func videoDirs(root *os.Root, parts []string, create bool) (*os.Root, error) {
 	cur := root
@@ -329,35 +325,34 @@ func finiteVideo(p mediaProbe) bool {
 // saveVideo keeps data, a video of kind from Telegram message tgMessageID
 // of conversation k, which probeMedia probed: its record, with the next ref
 // of k's (reserveVideo), and its file, named by the probed format
-// (extForFormat), never by Telegram's file name or type (Ruling 2). It
-// expires the video block's retention_hours on, from the later of the bot's
-// clock and Telegram's (G1: a stamp that protects data). It is linked to no
-// row until linkVideoToMessage; a video left unlinked goes with the sweep
-// (A4). The file is written outside every lock. Once it reserves, its error
-// names the video's ref ("saving video v3 of chat ..."), but for a reserve
-// that failed before it gave one (the store would not open, its
-// conversation's highest ref could not be read, or every ref is used),
-// where the ref is empty. Its refusals before the reserve name none:
-// "saving a video: ..." (video watching off, no stored extension, a kind
-// the store does not keep, no data, numbers not finite), errVideoTooLarge's
-// own text, or "saving a video of chat ..." for a message deleted already.
+// (extForFormat), never by Telegram's file name or type. It expires the
+// video block's retention_hours on, from the later of the bot's clock and
+// Telegram's (a stamp that protects data). It is linked to no row until
+// linkVideoToMessage; a video left unlinked goes with the sweep. The file
+// is written outside every lock. Once it reserves, its error names the
+// video's ref ("saving video v3 of chat ..."), but for a reserve that
+// failed before it gave one (the store would not open, its conversation's
+// highest ref could not be read, or every ref is used), where the ref is
+// empty. Its refusals before the reserve name none: "saving a video: ..."
+// (video watching off, no stored extension, a kind the store does not keep,
+// no data, numbers not finite), errVideoTooLarge's own text, or "saving a
+// video of chat ..." for a message deleted already.
 //
-// A video of a message deleted is refused (E2), with an error wrapping
+// A video of a message deleted is refused, with an error wrapping
 // errItemDeleted: one deleted already, before anything is reserved, so at
-// the cap no other video is evicted for it (scoped r2 m-2); and one
-// deleted meanwhile, once its record is stored, when the save looks again
-// whether a deletion left the message's tombstone or owes its deletion
-// (itemDeleted, the photo path's test of an item), and drops the video and
-// its record if one did. It looks again whatever followed the record: its
-// file written, or a step after the record failed, as the write does when
-// the deletion removed the video's directory just before it (HC2-44: on
-// Windows the directory, which the save holds open, is pending deletion,
-// "Access is denied"; on Linux it is gone), so the error is the
-// deletion's, never a failed save's alone: a failure that came first, the
-// save's own (a full disk, an eviction's, a directory's) or the deletion's
-// doing (that write's), is carried with it (blind F5), and keepVideo logs
-// the video as deleted as it was saved, with the error's text
-// (deletedAsSaved). Its record comes first, and a deletion lays its
+// the cap no other video is evicted for it; and one deleted meanwhile, once
+// its record is stored, when the save looks again whether a deletion left
+// the message's tombstone or owes its deletion (itemDeleted, the photo
+// path's test of an item), and drops the video and its record if one did.
+// It looks again whatever followed the record: its file written, or a step
+// after the record failed, as the write does when the deletion removed the
+// video's directory just before it (on Windows the directory, which the
+// save holds open, is pending deletion, "Access is denied"; on Linux it is
+// gone), so the error is the deletion's, never a failed save's alone: a
+// failure that came first, the save's own (a full disk, an eviction's, a
+// directory's) or the deletion's doing (that write's), is carried with it,
+// and keepVideo logs the video as deleted as it was saved, with the error's
+// text (deletedAsSaved). Its record comes first, and a deletion lays its
 // tombstones (and owes what it could not apply) before its drop of the
 // messages' videos reads the store (dropVideosOfItems): so either that drop
 // reads the record, and deletes the video, or the second look sees the
@@ -382,7 +377,7 @@ func (b *Bot) saveVideo(k convKey, tgMessageID int, kind string, data []byte, pr
 		return Video{}, errors.New("saving a video: its probed numbers are not finite")
 	case b.itemDeleted(k, tgMessageID):
 		// Deleted already: refused before it reserves anything, so at the
-		// cap it evicts no other video for one it would drop (scoped r2 m-2).
+		// cap it evicts no other video for one it would drop.
 		return Video{}, fmt.Errorf("saving a video of chat %v: %w", k, errItemDeleted)
 	}
 	now, _ := b.laterNow()
@@ -439,7 +434,7 @@ func writeVideoFile(dir *os.Root, name string, data []byte) error {
 
 // writeStoredVideo is saveVideo's write of a video's file: writeVideoFile,
 // a variable that the save alone calls, so a test can land a deletion just
-// before the write (HC2-44); the video job's own write (videoJobDir.write)
+// before the write; the video job's own write (videoJobDir.write)
 // calls writeVideoFile.
 var writeStoredVideo = writeVideoFile
 
@@ -449,7 +444,7 @@ var writeStoredVideo = writeVideoFile
 // that directory, open, and the videos evicted, whose directories the
 // caller removes (evicted) once the lock is released. reserved reports that
 // v's record was stored, which the caller deletes again if anything after
-// fails. All of it under videoRefMu, a leaf (A3): the ref is one past the
+// fails. All of it under videoRefMu, a leaf: the ref is one past the
 // highest its conversation was given, tombstones counted, so none is given
 // twice and no deleted video's directory is ever made again; and the cap
 // counts every video being saved meanwhile, as each holds its size from its
@@ -486,35 +481,33 @@ func (b *Bot) reserveVideo(v *Video, ext string) (dir *os.Root, evicted []Video,
 const videoEvictChunk = 256
 
 // evictForLocked evicts, for the video just reserved (id), the oldest of
-// b's other videos that have a file, until the bot's videos fit its cap
-// (Ruling 9): no other bot's. An evicted video's record loses its path, so
-// a lookup reads it as expired (findVideo), as one past retention; its
-// record stays, linked to its row. It returns those evicted, whose
-// directories the caller removes once videoRefMu is released; those whose
-// eviction failed are not among them, and the error is returned. The caller
-// holds videoRefMu.
+// b's other videos that have a file, until the bot's videos fit its cap: no
+// other bot's. An evicted video's record loses its path, so a lookup reads
+// it as expired (findVideo), as one past retention; its record stays,
+// linked to its row. It returns those evicted, whose directories the caller
+// removes once videoRefMu is released; those whose eviction failed are not
+// among them, and the error is returned. The caller holds videoRefMu.
 //
-// Its cost under that lock (HC2-40, measured at 9c807ec with SQLite
-// 3.54.1), among 100,000 live videos of the bot: 1 eviction 8-18 ms (8 in
-// memory, 18 on a WAL file), 1,000 evictions 12-24 ms, 20,000 evictions
-// 114-141 ms; among 1,000 to 5,000, 1 eviction 2-5 ms, so most of the 8-18
-// ms is the SUM, which reads every live video. A save's evictions are
-// bounded by bytes, not by count: the store is within its cap before a
-// save, as each one evicts down to it or fails and drops its video, unless
-// a drop failed too or a save was cut short between its record and its
-// eviction (the process stopped or crashed then), either of which leaves an
-// excess for the next save to evict besides its own. Short of those, the
-// excess is at most the save's own size, at most maxVideoFileBytes
-// (20 MiB), and the last victim may take the eviction past it by less than
-// its own size: a save evicts less than its size plus one video, under
-// 40 MiB. Their count is what that holds: 20,000 evictions take a 20 MiB
-// save after about 20,000 videos of about 1 KiB each, the oldest (the blind
-// review's probe evicted 20,002 so, in 126 ms under videoRefMu), and 1,000
-// take videos of about 21 KiB; 100,000 live videos within the cap means
-// about 21 KiB each on average. Only a flood of tiny clips reaches either,
-// and then a save of that size costs what is measured above (20,000
-// evictions, 114-141 ms). So the reads stay as they are: no index, no
-// running total.
+// Its cost under that lock (measured with SQLite 3.54.1), among 100,000
+// live videos of the bot: 1 eviction 8-18 ms (8 in memory, 18 on a WAL
+// file), 1,000 evictions 12-24 ms, 20,000 evictions 114-141 ms; among 1,000
+// to 5,000, 1 eviction 2-5 ms, so most of the 8-18 ms is the SUM, which
+// reads every live video. A save's evictions are bounded by bytes, not by
+// count: the store is within its cap before a save, as each one evicts down
+// to it or fails and drops its video, unless a drop failed too or a save
+// was cut short between its record and its eviction (the process stopped or
+// crashed then), either of which leaves an excess for the next save to
+// evict besides its own. Short of those, the excess is at most the save's
+// own size, at most maxVideoFileBytes (20 MiB), and the last victim may
+// take the eviction past it by less than its own size: a save evicts less
+// than its size plus one video, under 40 MiB. Their count is what that
+// holds: 20,000 evictions take a 20 MiB save after about 20,000 videos of
+// about 1 KiB each, the oldest (a probe evicted 20,002 so, in 126 ms under
+// videoRefMu), and 1,000 take videos of about 21 KiB; 100,000 live videos
+// within the cap means about 21 KiB each on average. Only a flood of tiny
+// clips reaches either, and then a save of that size costs what is measured
+// above (20,000 evictions, 114-141 ms). So the reads stay as they are: no
+// index, no running total.
 func (b *Bot) evictForLocked(id uint) ([]Video, error) {
 	var total int64
 	if err := b.db.Model(&Video{}).Where("bot_id = ? AND path != ''", b.botID).
@@ -555,7 +548,7 @@ func (b *Bot) evictForLocked(id uint) ([]Video, error) {
 }
 
 // evicted removes the directories of the videos the cap evicted, logged;
-// one that stays is the sweep's (A4).
+// one that stays is the sweep's.
 func (b *Bot) evicted(videos []Video) {
 	if len(videos) == 0 {
 		return
@@ -609,7 +602,7 @@ func (b *Bot) highestVideoRef(k convKey) (int, error) {
 // changes nothing; one refused because the row does not stand for the
 // video's item says so (errRowLacksItem): a writer that broke the contract
 // standsForItem rests on fails here, rather than having the sweep delete
-// the video later (blind r3 #1).
+// the video later.
 func (b *Bot) linkVideoToMessage(videoID, messageID uint) error {
 	result := b.db.Exec(`UPDATE videos SET message_id = ? WHERE `+linkableVideo+` AND EXISTS (SELECT 1 FROM messages WHERE `+linkableRow+`
 		AND (videos.telegram_message_id = 0 OR NOT (`+rowLeavesItem+`)))`, messageID, videoID, b.botID, messageID, messageID)
@@ -642,14 +635,14 @@ const linkableRow = `messages.id = ? AND messages.bot_id = videos.bot_id AND mes
 // findVideo is conversation k's video ref, of b's, for a lookup. A ref no
 // video of k's has, or no ref at all (videoRefPattern, checked before
 // anything is read), is errVideoNotFound; one no lookup may read is
-// errVideoExpired (A5): deleted (a tombstone), its file gone (expired, or
+// errVideoExpired: deleted (a tombstone), its file gone (expired, or
 // evicted for the cap), never linked, its row soft-deleted (a /clear) or
 // gone, or past its expiry by the later of the bot's clock and Telegram's:
 // a refusal deletes nothing, so the clock that protects the video is the
-// later one (blind #6), while the sweep, which deletes, goes by the earlier
-// (G1). A row that no longer stands for the video's item (standsForItem)
-// refuses it too: an album video item whose sheet a strip took (m-1,
-// accepted: Task 6's decision 2) is refused from that strip on.
+// later one, while the sweep, which deletes, goes by the earlier. A row
+// that no longer stands for the video's item (standsForItem) refuses it
+// too: an album video item whose sheet a strip took is refused from that
+// strip on.
 func (b *Bot) findVideo(k convKey, ref string) (Video, error) {
 	if !videoRefPattern.MatchString(ref) {
 		return Video{}, errVideoNotFound
@@ -681,7 +674,7 @@ func (b *Bot) findVideo(k convKey, ref string) (Video, error) {
 }
 
 // standsForItem reports whether row, the row a video is linked to, still
-// stands for the video's item, Telegram message item (E2). A row that names
+// stands for the video's item, Telegram message item. A row that names
 // items (TelegramMessageIDs) goes by them alone; its own message
 // (TelegramMessageID) decides only for a row that names none. That rests
 // on a contract the list's writers keep, not on anything the store checks
@@ -693,23 +686,20 @@ func (b *Bot) findVideo(k convKey, ref string) (Video, error) {
 // There is one known exception, the sheet strips (withoutImages): a strip
 // takes its item out of the list though nothing deleted that message, the
 // captioned one's too, so that item's video goes: a lookup refuses it at
-// once, and the hourly sweep removes it (scoped r2 m-1, accepted by the
-// user as video Task 6's decision 2: a strip comes of a lost or expired
+// once, and the hourly sweep removes it (a strip comes of a lost or expired
 // upload, and the label goes with the sheet, so the model no longer sees
 // that video either), and its note too (noteCounts). A mixed album keeps
-// every video item in the list, each with its picture (blind r3 #1, Task
-// 6's decision 1);
-// linkVideoToMessage refuses a link by this same rule, so a writer that
-// breaks the contract fails at the link, rather than losing the video to
-// the sweep. So an album row trimmed of the item, once a delete of its
-// video failed (scoped F2, blind #1), no longer stands for it, the
-// captioned item too, which the trim keeps as the row's own message while
-// it drops its caption and its photo (cutRow; blind r2 #1). A video with no
-// item (0), or a row that names no message, tells nothing, and stands.
-// rowLeavesItem is its SQL, for the sweep and the link. A media note counts
-// on a row by this same rule (noteCounts, J1 for notes), without those two
-// cases: a note names an item, and a row that names no message stands for
-// none.
+// every video item in the list, each with its picture; linkVideoToMessage
+// refuses a link by this same rule, so a writer that breaks the contract
+// fails at the link, rather than losing the video to the sweep. So an album
+// row trimmed of the item, once a delete of its video failed, no longer
+// stands for it, the captioned item too, which the trim keeps as the row's
+// own message while it drops its caption and its photo (cutRow). A video
+// with no item (0), or a row that names no message, tells nothing, and
+// stands. rowLeavesItem is its SQL, for the sweep and the link. A media
+// note counts on a row by this same rule (noteCounts), without those two
+// cases: a note names an item, and a row that names no message stands
+// for none.
 func standsForItem(row Message, item int) bool {
 	switch {
 	case item == 0:
@@ -721,9 +711,9 @@ func standsForItem(row Message, item int) bool {
 }
 
 // holdsVideos reports whether b may hold videos the store keeps a file or a
-// directory of (E4): its directory in the store is there (an Lstat, which
-// follows no link at its place), as a database reset or restore leaves it
-// with no record, or it has a video record, a tombstone among them, whose
+// directory of: its directory in the store is there (an Lstat, which follows
+// no link at its place), as a database reset or restore leaves it with no
+// record, or it has a video record, a tombstone among them, whose
 // directory's removal may have failed. A failed read counts as holding some.
 // It reads one row at most.
 func (b *Bot) holdsVideos() bool {
@@ -740,7 +730,7 @@ func (b *Bot) holdsVideos() bool {
 
 // videoHolders is what the steward reads once a run (readVideoHolders) to
 // tell which bots it does not run may hold videos, where each stand-in
-// once read its own (holdsVideos: an Lstat and a query each; HC2-46): the
+// once read its own (holdsVideos: an Lstat and a query each): the
 // bot IDs the videos table names (botIDsIn: tombstones, and records whose
 // file is gone, among them) and the names in the store's root
 // (videoStoreNames), each with why it could not be read.
@@ -792,13 +782,13 @@ func (b *Bot) mayHoldVideos() bool {
 	return b.videoOn() || b.videosKept.Load()
 }
 
-// sweepVideos is one run of the video sweep (A4), each step on its own so
+// sweepVideos is one run of the video sweep, each step on its own so
 // one that panics skips none of the others: the videos past their expiry
 // (sweepExpiredVideos), then, as a backstop for any delete that missed one,
 // those whose row is deleted for good (sweepGoneVideos), those never linked
 // to a row (sweepUnlinkedVideos), and the directories of the bot's beneath
 // the store's root that no live video holds (sweepVideoDirs); and the stale
-// directories of its install's video jobs (sweepStaleVideoJobs, E2).
+// directories of its install's video jobs (sweepStaleVideoJobs).
 func (b *Bot) sweepVideos() {
 	b.maintenanceStep("expired videos", func() {
 		if _, err := b.sweepExpiredVideos(); err != nil {
@@ -820,19 +810,18 @@ var videoTombstoneChunk = deletionChunk
 // sweepVideoTombstones deletes for good the tombstones of b's
 // conversations that have no message row left in any state (a row a
 // /clear soft-deleted, or one kept for its uploads, counts) and no video
-// record but tombstones (E3, ruling R2): with no row left, nothing can
-// name an old ref of theirs, so Ruling 11 still holds where it matters,
-// and a conversation that starts again starts at v1. It walks b's
-// tombstones by rowid (scoped r2 m-3), videoTombstoneChunk at a time,
-// each read taking those after the last one it read off
-// idx_videos_bot_message (a tombstone links to no row: message_id 0), so
-// no read scans or sorts the bot's other videos; videoSweepChunks chunks
-// a pass at most, the next pass going on after them
-// (videoTombstoneAfter), and once the walk passes b's last tombstone the
-// next pass starts again from its first. Each chunk's delete reads by
-// index too, the conversation's videos by idx_video_ref, its rows by
-// idx_messages_reload, under videoRefMu, so no save in such a
-// conversation reads its highest ref between the check and the delete,
+// record but tombstones: with no row left, nothing can name an old ref
+// of theirs, so a ref given again can mislead no lookup, and a
+// conversation that starts again starts at v1. It walks b's tombstones
+// by rowid, videoTombstoneChunk at a time, each read taking those after
+// the last one it read off idx_videos_bot_message (a tombstone links to
+// no row: message_id 0), so no read scans or sorts the bot's other
+// videos; videoSweepChunks chunks a pass at most, the next pass going on
+// after them (videoTombstoneAfter), and once the walk passes b's last
+// tombstone the next pass starts again from its first. Each chunk's
+// delete reads by index too, the conversation's videos by idx_video_ref,
+// its rows by idx_messages_reload, under videoRefMu, so no save in such
+// a conversation reads its highest ref between the check and the delete,
 // and no hold covers more than a chunk. A read or a delete that fails
 // leaves the walk where it was, for the next pass.
 func (b *Bot) sweepVideoTombstones() {
@@ -886,16 +875,16 @@ func (b *Bot) deleteVideoTombstonesLocked(ids []uint) (int64, error) {
 // many: each record loses its path first, so no lookup reads it from then
 // on (errVideoExpired), then its directory goes. The record stays, linked to
 // its row, holding its ref. Expiry goes by the earlier of the bot's clock and
-// Telegram's, and waits for Telegram's (G1).
+// Telegram's, and waits for Telegram's.
 //
 // Its read has no index on the expiry (none has julianday(expires_at) in
 // its key): with 100,000 records, all the bot's, SQLite 3.54.1 plans it as
 // a search of idx_videos_deleted_at with no statistics, and a scan of the
 // table after ANALYZE (which nothing here runs), either way reading the
-// records in id order until it has deletionChunk expired. Measured so at
-// 9c807ec (HC2-41): 1.6-2.7 ms when the oldest 500 have expired, 12-25 ms
-// when the newest have, 10-44 ms when none has (it reads to the end; 34-44
-// ms on a WAL file); a whole run of 500, their paths cleared too, 26-77 ms.
+// records in id order until it has deletionChunk expired. Measured so:
+// 1.6-2.7 ms when the oldest 500 have expired, 12-25 ms when the newest
+// have, 10-44 ms when none has (it reads to the end; 34-44 ms on a WAL
+// file); a whole run of 500, their paths cleared too, 26-77 ms.
 // It runs hourly, and the read holds no lock. julianday stays: it compares
 // the instants, whatever zone each was written in, where the text would
 // not; an index on (bot_id, julianday(expires_at)) is left for a store far
@@ -960,7 +949,7 @@ const rowLeavesItem = `CASE WHEN EXISTS (SELECT 1 FROM json_each(` + rowItemsJSO
 			THEN NOT EXISTS (SELECT 1 FROM json_each(` + rowItemsJSON + `) WHERE json_each.value = videos.telegram_message_id)
 			ELSE COALESCE(messages.telegram_message_id, 0) NOT IN (0, videos.telegram_message_id) END`
 
-// rowListsItem is the J1 guard of an edit's write (editRow, editHeldRow),
+// rowListsItem is the guard of an edit's write (editRow, editHeldRow),
 // rowLeavesItem's twin for a message row (messages) whose own message is
 // the edited one, Telegram message ?, its one argument: standsForItem in
 // SQL, the row listing no items, or listing that one.
@@ -977,10 +966,10 @@ const rowListsItem = `(NOT EXISTS (SELECT 1 FROM json_each(` + rowItemsJSON + `)
 // too: a read that takes it apart finds none of its items, and
 // recordAlbumItem's append keeps none of them, so they are lost. Every read
 // that takes the list apart, and the write that appends to it
-// (recordAlbumItem), goes through it or its twin (rowUploadsJSON; HC2-31's
-// ruling 2). It is no lenient serializer: a value gorm's json serializer
-// cannot parse still fails the read of its row, as it always has (the empty
-// text it reads as none); no writer here makes one (ruling 3).
+// (recordAlbumItem), goes through it or its twin (rowUploadsJSON). It is no
+// lenient serializer: a value gorm's json serializer cannot parse still
+// fails the read of its row, as it always has (the empty text it reads as
+// none); no writer here makes one.
 const rowItemsJSON = `CASE WHEN json_valid(messages.telegram_message_ids) AND json_type(messages.telegram_message_ids) = 'array'
 		THEN messages.telegram_message_ids ELSE '[]' END`
 
@@ -989,15 +978,15 @@ const rowUploadsJSON = `CASE WHEN json_valid(messages.image_file_ids) AND json_t
 		THEN messages.image_file_ids ELSE '[]' END`
 
 // sweepGoneVideos deletes for good b's videos whose row is deleted for good
-// (goneVideoRow): the backstop of every path that deletes a row for good
-// (A3, A4), whose own delete of them failed or missed them.
+// (goneVideoRow): the backstop of every path that deletes a row for
+// good, whose own delete of them failed or missed them.
 func (b *Bot) sweepGoneVideos() {
 	b.sweepVideosWhere("of deleted rows", goneVideoRow)
 }
 
 // sweepUnlinkedVideos deletes for good b's videos linked to no row
 // videoUnlinkedAge after their save, by the earlier of the bot's clock and
-// Telegram's, once Telegram's is known (G1): a prepare that failed, or a
+// Telegram's, once Telegram's is known: a prepare that failed, or a
 // crash, before the link.
 func (b *Bot) sweepUnlinkedVideos() {
 	now, known := b.earlierNow()
@@ -1038,11 +1027,11 @@ func (b *Bot) sweepVideosWhere(what, query string, args ...any) {
 // store's root that no live video of b's holds: a video's directory left
 // by a crash between its file and its record, or by a delete, an expiry or
 // an eviction whose removal failed; and anything there the store did not
-// make, a link going as a link (removeVideoEntry), never followed (A2).
-// Each conversation's directory left empty goes too. The directories are
+// make, a link going as a link (removeVideoEntry), never followed. Each
+// conversation's directory left empty goes too. The directories are
 // listed before the live videos are read; then each conversation with
 // something to remove is dealt with under videoRefMu, its own hold, which
-// looks again at what it removes (sweepConvDir, E5).
+// looks again at what it removes (sweepConvDir).
 func (b *Bot) sweepVideoDirs() {
 	root := b.openSweptVideoStore()
 	if root == nil {
@@ -1141,12 +1130,11 @@ func (b *Bot) readKeptVideoDirs(kept *keptVideoDirs, since bool) error {
 // it was listed as no directory (refs nil), and conv once it holds nothing;
 // it returns how many entries it removed (sweepVideoDirs). A conversation
 // whose every entry a live video holds is left without a lock. Otherwise
-// it takes videoRefMu for this conversation alone (E5): it reads the
-// records stored since kept was, then looks at each entry again (Lstat)
-// and removes it only while it is what it was listed as and no live record
+// it takes videoRefMu for this conversation alone: it reads the records
+// stored since kept was, then looks at each entry again (Lstat) and
+// removes it only while it is what it was listed as and no live record
 // holds it, skipping it on any doubt; so it never removes a directory a
-// save made meanwhile, nor one a live record holds (no RemoveAll of
-// one).
+// save made meanwhile, nor one a live record holds (no RemoveAll of one).
 func (b *Bot) sweepConvDir(botDir *os.Root, conv string, refs []string, kept *keptVideoDirs) int {
 	stale := staleVideoRefs(botDir, conv, refs, kept.dirs[conv])
 	if len(refs) > 0 && len(stale) == 0 {
@@ -1218,7 +1206,7 @@ func (b *Bot) removeStrayVideoEntry(botDir *os.Root, conv string, kept *keptVide
 // lock while it runs (as makeVideoDir's of one a database reset left does),
 // unlike a deletion's, which runs outside it (removeVideoDirs); stale
 // directories are rare, and the sweep takes them one conversation at a
-// time, so that hold is left as it is (HC2-44's tail, closed as moot).
+// time, so that hold is left as it is.
 func (b *Bot) removeStaleVideoRefs(botDir *os.Root, conv string, stale []string, kept *keptVideoDirs) int {
 	dir, err := videoDirs(botDir, []string{conv}, false)
 	if err != nil {
@@ -1324,7 +1312,7 @@ func storeBotIDs(names map[string]bool) []uint {
 
 // removeUnownedVideoDir removes b's directory in the store, with all it
 // holds, b standing in for a bot no bot record names, whose directory a
-// database reset left (E1): once no live video of b's holds it (its sweep
+// database reset left: once no live video of b's holds it (its sweep
 // has run: sweepOrphanVideos), and while still no record names b. It never
 // follows a link at the directory's place: a link goes as itself
 // (removeVideoEntry).
@@ -1385,7 +1373,7 @@ func (b *Bot) deleteVideosForMessages(ids []uint) error {
 }
 
 // videosOfRows is the query of b's videos linked to the message rows ids,
-// which idx_videos_bot_message serves (E10).
+// which idx_videos_bot_message serves.
 func (b *Bot) videosOfRows(ids []uint) *gorm.DB {
 	return b.db.Where("bot_id = ? AND message_id IN ?", b.botID, ids)
 }
@@ -1395,9 +1383,9 @@ func (b *Bot) videosOfRows(ids []uint) *gorm.DB {
 // on, then their directories (removeVideoDirs), each step whatever became
 // of the other. Its error joins both steps': a record left is deleted by
 // the sweep once its row is gone, a directory left once it has no live
-// record (A4). It logs how many records it made tombstones, and no line
-// for none: a video an earlier drop deleted already, as the N-b path's
-// second drop finds it (recordWatched), is not counted again (HC2-29).
+// record. It logs how many records it made tombstones, and no line for
+// none: a video an earlier drop deleted already, as recordWatched's drop
+// after a record that was not written finds it, is not counted again.
 func (b *Bot) deleteVideos(videos []Video) error {
 	if len(videos) == 0 {
 		return nil
@@ -1411,10 +1399,10 @@ func (b *Bot) deleteVideos(videos []Video) error {
 }
 
 // dropVideosOf deletes for good the videos of the message rows ids, as a
-// path that deletes those rows for good does (A3): best effort, its failure
-// logged (why: what deleted them) and left to the sweep (A4), never failing
-// what deleted them. A bot that may hold no video (mayHoldVideos) has none
-// to look for.
+// path that deletes those rows for good does: best effort, its failure
+// logged (why: what deleted them) and left to the sweep, never failing what
+// deleted them. A bot that may hold no video (mayHoldVideos) has none to
+// look for.
 func (b *Bot) dropVideosOf(ids []uint, why string) {
 	if len(ids) == 0 || !b.mayHoldVideos() {
 		return
@@ -1425,7 +1413,7 @@ func (b *Bot) dropVideosOf(ids []uint, why string) {
 }
 
 // dropVideosOfItems deletes for good conversation k's videos that came in
-// the Telegram messages gone, linked to a row or not (A3): best effort, as
+// the Telegram messages gone, linked to a row or not: best effort, as
 // dropVideosOf. A Telegram message ID names one message of a chat, so these
 // are those messages' videos and no others.
 func (b *Bot) dropVideosOfItems(k convKey, gone map[int]bool, why string) {
@@ -1467,7 +1455,7 @@ func idsOfRows(rows []Message) []uint {
 }
 
 // dropVideos is deleteVideos, its failure logged (why: what deleted them)
-// and left to the sweep (A4): it never fails what deleted them.
+// and left to the sweep: it never fails what deleted them.
 func (b *Bot) dropVideos(videos []Video, why string) {
 	if err := b.deleteVideos(videos); err != nil {
 		ErrorLogger.Printf("[%s] deleting %d video(s) (%s), left to the sweep: %v", b.config.ID, len(videos), why, err)

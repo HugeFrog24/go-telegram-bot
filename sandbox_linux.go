@@ -27,9 +27,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// The media sandbox (Task 2b; Rulings 13 and 14 of
-// docs/superpowers/research/2026-11-16-untrusted-video-parsing-decisions.md).
-// On Linux every ffprobe/ffmpeg run is
+// The media sandbox. On Linux every ffprobe/ffmpeg run is
 //
 //	/proc/self/exe __media_sandbox <spec> -- <tool> <args…>
 //
@@ -37,8 +35,7 @@ import (
 // limits itself, restricts itself with Landlock and then execs the tool in
 // place: the same PID and process group, so Pdeathsig and the group kill reach
 // the tool as they reached the helper. The tool can drop Pdeathsig by exec
-// from a thread of its own, but not the group kill (Ruling 19 item 1; see
-// setToolProcAttr).
+// from a thread of its own, but not the group kill (see setToolProcAttr).
 
 // sandboxExe is how the bot runs itself again: the binary it is running from,
 // even if the file on disk has been replaced since.
@@ -51,51 +48,49 @@ const sandboxHelper = true
 // toolOpenFiles is RLIMIT_NOFILE inside the sandbox.
 const toolOpenFiles = 64
 
-// toolPendingSignals is RLIMIT_SIGPENDING inside the sandbox (Ruling 21 item
-// 1). The count is per kernel uid, shared with the bot, the host and other
-// containers (root's, under the root opt-out), and the kernel compares the
-// user's count of queued signals with the receiver's limit, so a tool that
-// queues real-time signals to itself stops once the count reaches 64,
-// instead of filling the user's whole quota, which once full fails
-// timer_create and sigqueue in every other process of the user. The limit
-// does not bound the count, though: a legacy signal sent with kill(), or by
-// the kernel, is queued past it and counted, at most one of each at a time
-// for the process and for each thread (sigq.c in probes/task9: 64, then 92
-// after one kill() of each legacy signal; task-2b-review-r5.md measured
-// 89); one sent past it with tgkill or tkill is delivered without its
-// siginfo and not counted. Signals the tool sends another process are
-// counted against that process's limit: the filter, or Landlock from ABI 6,
-// keeps the tool from sending any (sandboxGapList). Nothing the tools run
-// queues real-time signals.
+// toolPendingSignals is RLIMIT_SIGPENDING inside the sandbox. The count is
+// per kernel uid, shared with the bot, the host and other containers
+// (root's, under the root opt-out), and the kernel compares the user's count
+// of queued signals with the receiver's limit, so a tool that queues
+// real-time signals to itself stops once the count reaches 64, instead of
+// filling the user's whole quota, which once full fails timer_create and
+// sigqueue in every other process of the user. The limit does not bound the
+// count, though: a legacy signal sent with kill(), or by the kernel, is
+// queued past it and counted, at most one of each at a time for the process
+// and for each thread (measured: 64, then 92 after one kill() of each legacy
+// signal; 89 in another measurement); one sent past it with tgkill or tkill
+// is delivered without its siginfo and not counted. Signals the tool sends
+// another process are counted against that process's limit: the filter, or
+// Landlock from ABI 6, keeps the tool from sending any (sandboxGapList).
+// Nothing the tools run queues real-time signals.
 const toolPendingSignals = 64
 
-// toolLockedMemory is RLIMIT_MEMLOCK inside the sandbox, in bytes (Ruling 19
-// item 3): the only mlock the traces saw is libgcrypt's 16 KiB of secure
-// memory on Ubuntu, and the rest of the 1.5 GiB a tool may map stays
-// swappable.
+// toolLockedMemory is RLIMIT_MEMLOCK inside the sandbox, in bytes: the only
+// mlock the traces saw is libgcrypt's 16 KiB of secure memory on Ubuntu, and
+// the rest of the 1.5 GiB a tool may map stays swappable.
 const toolLockedMemory = 64 << 10
 
-// perRunBudget is the tasks one legitimate run may need at once (Ruling 19
-// item 2): the worst peak measured on the production arguments, plus 4,
-// and at least 12. Measured with strace -f, counting every thread a run
-// started and ended, on Alpine 3.24 (ffmpeg 8.1.3) and Ubuntu 24.04 (ffmpeg
-// 6.1.1), for probe and render (a 20-frame sheet and one frame) of a
-// 31-stream H.264 file (the most the probe accepts), 4K HEVC 10-bit and AV1
-// at 1080p and 4K: every probe peaked at 1 task, as ffprobe gets -threads 1
-// (probeThreads; with -threads 2 its decoder for each stream took the
-// 31-stream probe past 38 and it failed), and every render at 8 tasks on
-// 8.1.3 and 6 on 6.1.1, whatever the input. So the budget is 12.
+// perRunBudget is the tasks one legitimate run may need at once: the worst
+// peak measured on the production arguments, plus 4, and at least 12.
+// Measured with strace -f, counting every thread a run started and ended,
+// on Alpine 3.24 (ffmpeg 8.1.3) and Ubuntu 24.04 (ffmpeg 6.1.1), for probe
+// and render (a 20-frame sheet and one frame) of a 31-stream H.264 file
+// (the most the probe accepts), 4K HEVC 10-bit and AV1 at 1080p and 4K:
+// every probe peaked at 1 task, as ffprobe gets -threads 1 (probeThreads;
+// with -threads 2 its decoder for each stream took the 31-stream probe past
+// 38 and it failed), and every render at 8 tasks on 8.1.3 and 6 on 6.1.1,
+// whatever the input. So the budget is 12.
 const perRunBudget = 12
 
 // toolThreadHeadroom is how many tasks a tool may add to its user's count
-// (RLIMIT_NPROC, Ruling 18 item 2): no thread bomb, but room for
-// maxToolConcurrency runs at their worst plus 8 for the bot's own new
-// threads, as the count is the user's, and so a pool every concurrent run
-// shares (Ruling 19 item 2). A compromised tool can still take the whole
-// pool while other runs are going, on any host, as every host runs two or
-// more at once, and make them fail while it runs (sandboxGaps). Task 8
-// sets compose's pids_limit and systemd's TasksMax to 64 + 4 ×
-// toolThreadHeadroom + 64, rounded up to a multiple of 64: 384 for 56.
+// (RLIMIT_NPROC): no thread bomb, but room for maxToolConcurrency runs at
+// their worst plus 8 for the bot's own new threads, as the count is the
+// user's, and so a pool every concurrent run shares. A compromised tool
+// can still take the whole pool while other runs are going, on any host,
+// as every host runs two or more at once, and make them fail while it
+// runs (sandboxGaps). Compose's pids_limit and systemd's TasksMax are
+// 64 + 4 × toolThreadHeadroom + 64, rounded up to a multiple of 64:
+// 384 for 56.
 const toolThreadHeadroom = maxToolConcurrency*perRunBudget + 8
 
 // A spec's memory limit and CPU seconds must be within these bounds.
@@ -113,7 +108,7 @@ type sandboxSpec struct {
 	Tool             string `json:"tool,omitempty"`              // read and execute: the tool ("" for a check)
 	MemoryLimit      uint64 `json:"memory_limit"`                // RLIMIT_AS, soft and hard
 	CPUSeconds       uint64 `json:"cpu_seconds"`                 // RLIMIT_CPU, soft and hard: twice the call's timeout
-	Nice             int    `json:"nice"`                        // the nice level: toolNice, or a frame lookup's lookupNice (HC2-6)
+	Nice             int    `json:"nice"`                        // the nice level: toolNice, or a frame lookup's lookupNice
 	AllowUnsandboxed bool   `json:"allow_unsandboxed,omitempty"` // a kernel without Landlock is not an error
 }
 
@@ -181,16 +176,15 @@ func newSandboxSpec(dir, font, tool string, cpu, nice int, memory uint64) (sandb
 }
 
 // inputDirSafe says why dir cannot be a run's input directory, which the
-// sandbox lets the tool read, or returns nil (Ruling 16 item 4, Ruling 17):
-// where it lies (inputDirPlaced); it must hold exactly one entry, the
-// input; and that entry, looked at by os.Lstat, must be a regular file
-// owned by the bot's user (D1 round 2's R2-3): no link, which would lead
-// the tool to a file outside, nor a directory, a named pipe, a device or a
-// socket. Every input the bot gives a tool is a file it wrote itself: a
-// video job's download (writeVideoFile, through the job's os.Root), a
-// stored video (writeVideoFile), the self-test's clip and the version
-// check's empty file (os.WriteFile). Every refusal wraps
-// errInputDirRefused.
+// sandbox lets the tool read, or returns nil: where it lies
+// (inputDirPlaced); it must hold exactly one entry, the input; and that
+// entry, looked at by os.Lstat, must be a regular file owned by the bot's
+// user: no link, which would lead the tool to a file outside, nor a
+// directory, a named pipe, a device or a socket. Every input the bot gives
+// a tool is a file it wrote itself: a video job's download (writeVideoFile,
+// through the job's os.Root), a stored video (writeVideoFile), the
+// self-test's clip and the version check's empty file (os.WriteFile). Every
+// refusal wraps errInputDirRefused.
 func inputDirSafe(dir string) error {
 	if err := inputDirPlaced(dir); err != nil {
 		return err
@@ -336,7 +330,7 @@ func runMediaSandbox(args []string) int {
 // helper's steps and the exec on a new thread instead of this one. The main
 // thread keeps the Pdeathsig it inherited, so a helper that stays on it would
 // pass the parent-death test without its re-arm; on a new thread only the
-// re-arm keeps the signal (review Minor 3).
+// re-arm keeps the signal.
 var sandboxFreshThread bool
 
 // onSandboxThread runs f on the calling locked thread, or with
@@ -416,7 +410,7 @@ func mediaSandbox(args []string, ppid int) error {
 // the kernel has (see sandboxABI), and the seccomp filter (see
 // sandboxSeccomp), all on this thread, which then execs the tool. A task cap
 // that binds no user fails a real run (check false) unless the spec allows
-// running without a whole sandbox (Ruling 19 item 4).
+// running without a whole sandbox.
 func applySandbox(spec sandboxSpec, ppid int, v sandboxVariant, check bool) (sandboxReport, lastLimits, error) {
 	var report sandboxReport
 	empty, err := dropCapabilities()
@@ -442,7 +436,7 @@ func applySandbox(spec sandboxSpec, ppid int, v sandboxVariant, check bool) (san
 	report.Nice = setNice(spec.Nice) == nil
 	// Pdeathsig belongs to the thread that inherited it, and a new thread
 	// starts without it. Exec from another thread would drop it, so this one
-	// takes it again, and a parent already gone means no run (Ruling 14 note 2).
+	// takes it again, and a parent already gone means no run.
 	if err := unix.Prctl(unix.PR_SET_PDEATHSIG, uintptr(unix.SIGKILL), 0, 0, 0); err != nil {
 		return report, limits, fmt.Errorf("PR_SET_PDEATHSIG: %w", err)
 	}
@@ -479,8 +473,8 @@ func applySandbox(spec sandboxSpec, ppid int, v sandboxVariant, check bool) (san
 }
 
 // sandboxSeccomp installs the seccomp filter for this process, which becomes
-// the tool (Ruling 16 item 1), and reports whether it did. Without one it
-// fails unless the spec allows running without a sandbox.
+// the tool, and reports whether it did. Without one it fails unless the
+// spec allows running without a sandbox.
 func sandboxSeccomp(allowUnsandboxed bool) (bool, error) {
 	if err := seccompAvailable(); err != nil {
 		if allowUnsandboxed && errors.Is(err, errNoSeccomp) {
@@ -494,8 +488,8 @@ func sandboxSeccomp(allowUnsandboxed bool) (bool, error) {
 // sandboxABI is the Landlock ABI the helper applies, from the kernel's
 // answer: its own ABI, or 0 for none. No Landlock at all, or an ABI before
 // minSandboxABI, is no sandbox and fails unless the spec allows running
-// without one; with that allowance a weak ABI still applies what it can deny
-// (Ruling 15). A Landlock that fails in any other way is never skipped.
+// without one; with that allowance a weak ABI still applies what it can
+// deny. A Landlock that fails in any other way is never skipped.
 func sandboxABI(kernel int, err error, allowUnsandboxed bool) (int, error) {
 	switch {
 	case err != nil && allowUnsandboxed && errors.Is(err, errNoLandlock):
@@ -521,13 +515,12 @@ type lastLimits struct {
 
 // setToolLimits sets core and file size to 0, open files to toolOpenFiles,
 // locked memory to toolLockedMemory, pending signals to toolPendingSignals
-// and CPU time to cpu seconds (Ruling 16 item 2: ffprobe has no
-// -timelimit), and works out the last limits: the
-// address space, memory, where a hard limit already below it is an error,
-// never clamped (Ruling 14 note 3), and the user's tasks, its count now plus
-// toolThreadHeadroom (Ruling 18 item 2), counted here, before Landlock takes
-// /proc away. A lower inherited open-files, locked-memory, pending-signal,
-// CPU or task hard limit is kept: it is only stricter.
+// and CPU time to cpu seconds (ffprobe has no -timelimit), and works out the
+// last limits: the address space, memory, where a hard limit already below
+// it is an error, never clamped, and the user's tasks, its count now plus
+// toolThreadHeadroom, counted here, before Landlock takes /proc away. A
+// lower inherited open-files, locked-memory, pending-signal, CPU or task
+// hard limit is kept: it is only stricter.
 func setToolLimits(memory, cpu uint64) (lastLimits, error) {
 	var as, files, locked, pending, cpuTime, tasks syscall.Rlimit
 	if err := syscall.Getrlimit(syscall.RLIMIT_AS, &as); err != nil {
@@ -626,18 +619,18 @@ const maxTaskProbes = 64
 // host and other containers: in Docker, uid 1000 with 1 visible task could
 // not fork under a limit of 40. So the count is found by trying: forks
 // reports whether a probe can fork under a soft limit (forksUnder), by
-// doubling and then a binary search. The search ends whatever the answers
-// (Ruling 19 item 5): a limit that never lets a fork through, up to the
-// hard limit or to maxUserTasks, and a search over maxTaskProbes forks are
-// errors, and so fail closed.
+// doubling and then a binary search. The search ends whatever the answers:
+// a limit that never lets a fork through, up to the hard limit or to
+// maxUserTasks, and a search over maxTaskProbes forks are errors, and so
+// fail closed.
 //
 // enforced is false where the limit binds no one (uid 0 in the initial user
 // namespace, or CAP_SYS_RESOURCE): a probe forks even under a limit of 1,
 // which a user the limit binds never can, as the probe and its child are 2
 // tasks. The probe finds that whatever the uid, so root in a user namespace
-// still counts as bound (Ruling 19 item 4). A fork at the visible count
-// alone proves nothing: concurrent runs' threads may have ended since /proc
-// was read, and the search then goes on below it.
+// still counts as bound. A fork at the visible count alone proves nothing:
+// concurrent runs' threads may have ended since /proc was read, and the
+// search then goes on below it.
 func kernelUIDTasks(visible int, hard uint64, forks func(limit uint64) (bool, error)) (count int, enforced bool, err error) {
 	probes := 0
 	try := func(limit uint64) (bool, error) {
@@ -817,7 +810,7 @@ func rawFork() (uintptr, syscall.Errno) {
 // dies if one cannot start. The tool gets the limits all the same: execve
 // keeps them. If a limit fails the helper may still allocate, but if last
 // fails nothing may any more: failUnderLimit reports failMsg, made before
-// the limits, and the errno, and ends the helper (review Minor 7).
+// the limits, and the errno, and ends the helper.
 func underLastLimits(l lastLimits, failMsg []byte, last func() unix.Errno) error {
 	tasks := unix.Rlimit{Cur: l.tasks, Max: l.tasks}
 	if _, _, errno := unix.RawSyscall6(unix.SYS_PRLIMIT64, 0, unix.RLIMIT_NPROC,
@@ -898,12 +891,12 @@ func execTool(spec sandboxSpec, limits lastLimits, argv, env []string) error {
 
 // dropCapabilities empties this thread's effective, permitted and
 // inheritable capability sets and its ambient set, and reports whether all
-// read back empty (Ruling 19 item 4). The helper does it first, so that the
-// task probe sees the user as the tool will be, and no_new_privs then keeps
-// the exec from granting any back, root included. That closes what
-// CAP_SYS_RESOURCE would allow through the filter (prlimit64(0) raising a
-// hard limit) and CAP_SYS_ADMIN (madvise taking host pages offline).
-// Capabilities are per thread: this is the one that probes and execs.
+// read back empty. The helper does it first, so that the task probe sees
+// the user as the tool will be, and no_new_privs then keeps the exec from
+// granting any back, root included. That closes what CAP_SYS_RESOURCE would
+// allow through the filter (prlimit64(0) raising a hard limit) and
+// CAP_SYS_ADMIN (madvise taking host pages offline). Capabilities are per
+// thread: this is the one that probes and execs.
 func dropCapabilities() (bool, error) {
 	hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
 	var sets [2]unix.CapUserData
@@ -922,7 +915,7 @@ func dropCapabilities() (bool, error) {
 }
 
 // setOOMScoreAdj makes this process, and the tool after the exec, the OOM
-// killer's first choice. It is a preference, not a control (Ruling 14 note 4).
+// killer's first choice. It is a preference, not a control.
 func setOOMScoreAdj() error {
 	f, err := os.OpenFile("/proc/self/oom_score_adj", os.O_WRONLY, 0)
 	if err != nil {
@@ -936,7 +929,7 @@ func setOOMScoreAdj() error {
 }
 
 // setNice gives this thread, and so the tool it then execs, the nice level
-// n (HC2-6: toolNice, or a frame lookup's lookupNice): on Linux
+// n (toolNice, or a frame lookup's lookupNice): on Linux
 // setpriority(PRIO_PROCESS, 0) sets the calling thread's, and
 // applySandbox runs on the thread that execs. It comes before the seccomp
 // filter, which refuses setpriority and every sched_set* call, so the tool
@@ -955,7 +948,7 @@ var landlockProbe = sync.OnceValues(landlockABI)
 var seccompProbe = sync.OnceValue(seccompAvailable)
 
 // sandboxAvailable reports the kernel's Landlock ABI, or why there is no
-// sandbox: no Landlock, or no seccomp filter (Ruling 16 item 1).
+// sandbox: no Landlock, or no seccomp filter.
 func sandboxAvailable() (int, error) {
 	abi, err := landlockProbe()
 	if err != nil {
@@ -970,15 +963,15 @@ func sandboxAvailable() (int, error) {
 // sandboxSystemRules are what ffprobe and ffmpeg read of the system, as
 // traced on Alpine 3.24 (ffmpeg 8.1.3) and Ubuntu 24.04 (6.1.1): the library
 // directories, the font and fontconfig directories and the loaders' two
-// files, all read only (Ruling 16 item 6). Nothing here may be executed:
-// only the tool and its ELF interpreter can be (sandboxRules). The rest of
-// what the tools try at start-up (/proc/self/status, /proc/mounts,
-// /proc/filesystems, /sys/devices/system/*, /etc/gnutls/config: library
-// probes) is denied, and they cope: renders are byte for byte the same.
-// /usr/local/lib is where a locally built ffmpeg keeps its libraries; musl's
-// loader looks there first. ffmpeg never opened /dev/null in the traces (the
-// bot opens the tool's stdin before the sandbox), but reading it is harmless
-// and ordinary code needs it: a shell gives a background job /dev/null.
+// files, all read only. Nothing here may be executed: only the tool and its
+// ELF interpreter can be (sandboxRules). The rest of what the tools try at
+// start-up (/proc/self/status, /proc/mounts, /proc/filesystems,
+// /sys/devices/system/*, /etc/gnutls/config: library probes) is denied, and
+// they cope: renders are byte for byte the same. /usr/local/lib is where a
+// locally built ffmpeg keeps its libraries; musl's loader looks there first.
+// ffmpeg never opened /dev/null in the traces (the bot opens the tool's
+// stdin before the sandbox), but reading it is harmless and ordinary code
+// needs it: a shell gives a background job /dev/null.
 //
 // Landlock cannot hide metadata: a tool can still stat any path it names,
 // learning whether it exists and its size and times (the database's,
@@ -1052,10 +1045,10 @@ func sandboxProbeName() string {
 }
 
 // checkSandboxed is the check run's test of the sandbox it is in, layer by
-// layer as the report says it is (Ruling 18 item 3). With Landlock: inside
-// (in the input directory) reads, outside does not, no file can be created
-// in either directory, and from ABI 4 no TCP socket can bind. With the
-// seccomp filter: the seccompDenies probes. It returns every failure at once.
+// layer as the report says it is. With Landlock: inside (in the input
+// directory) reads, outside does not, no file can be created in either
+// directory, and from ABI 4 no TCP socket can bind. With the seccomp filter:
+// the seccompDenies probes. It returns every failure at once.
 func checkSandboxed(inputDir, inside, outside string, report sandboxReport) error {
 	var failed []string
 	if report.ABI > 0 {
@@ -1071,8 +1064,8 @@ func checkSandboxed(inputDir, inside, outside string, report sandboxReport) erro
 }
 
 // landlockDenies checks what Landlock at abi must refuse; checkSandboxed
-// runs it only when Landlock is there (Ruling 18 item 3), so a host without
-// Landlock under video.allow_unsandboxed passes on the filter alone.
+// runs it only when Landlock is there, so a host without Landlock under
+// video.allow_unsandboxed passes on the filter alone.
 func landlockDenies(inputDir, inside, outside string, abi int) []string {
 	var failed []string
 	if _, err := os.ReadFile(inside); err != nil { // #nosec G304 -- the bot's own self-test file
@@ -1102,13 +1095,13 @@ func landlockDenies(inputDir, inside, outside string, abi int) []string {
 }
 
 // seccompDenies checks what only the seccomp filter refuses at any Landlock
-// ABI (Ruling 18 item 3): making a socket, signalling the bot (the parent),
-// reading the bot's resource limits, taking ownership of a pipe (F_SETOWN,
-// a way to signal below ABI 6), SysV shared memory, a mode change outside
-// the input directory and an inotify instance. Each must fail with EPERM
-// (an argument check) or ENOSYS (a call off the allowlist). None would
-// change anything if it worked: the owner would be the helper itself, the
-// mode the outside file's own, and a segment is removed again.
+// ABI: making a socket, signalling the bot (the parent), reading the bot's
+// resource limits, taking ownership of a pipe (F_SETOWN, a way to signal
+// below ABI 6), SysV shared memory, a mode change outside the input
+// directory and an inotify instance. Each must fail with EPERM (an argument
+// check) or ENOSYS (a call off the allowlist). None would change anything
+// if it worked: the owner would be the helper itself, the mode the outside
+// file's own, and a segment is removed again.
 func seccompDenies(outside string) []string {
 	var failed []string
 	refused := func(what string, err error) {
@@ -1237,9 +1230,9 @@ var botPathsOf = func() (botPaths, error) {
 // library, font and fontconfig directories: /lib, /lib64, /usr/lib,
 // /usr/lib64, /usr/local/lib, /usr/share/fonts, /usr/share/fontconfig,
 // /etc/fonts) would be open to all of them, the tokens, the chat database
-// and every chat's videos included (review Minor 5, Ruling 17). Links are
-// followed on both sides, so /lib on a merged-/usr system counts as
-// /usr/lib, and a data/videos that links into /usr counts where it points.
+// and every chat's videos included. Links are followed on both sides, so
+// /lib on a merged-/usr system counts as /usr/lib, and a data/videos that
+// links into /usr counts where it points.
 func sandboxSparesBot() error {
 	places, err := botPathsOf()
 	if err != nil {
@@ -1270,7 +1263,7 @@ func realPath(p string) string {
 
 // toolLimitsUsable says why the tools' limits cannot be set, or returns nil:
 // a hard address-space limit below toolMemoryLimit turns video off rather
-// than being clamped (Ruling 14 note 3).
+// than being clamped.
 func toolLimitsUsable() error {
 	hard, err := addressSpaceHardLimit()
 	if err != nil {

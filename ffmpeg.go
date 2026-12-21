@@ -38,19 +38,19 @@ const (
 // test can shorten it.
 var keyframeTimeout = 10 * time.Second
 
-// Limits on every ffprobe/ffmpeg run. They implement the binding Task 2
+// Limits on every ffprobe/ffmpeg run. They implement the binding ffmpeg layer
 // section of docs/superpowers/research/2026-11-16-untrusted-video-parsing-decisions.md
 // ("item N" below refers to it).
 const (
-	toolMaxAlloc    = 134217728  // -max_alloc on both tools: the largest single allocation (Ruling 12 item 1)
-	toolMemoryLimit = 1536 << 20 // address space of each child, on Linux only (Ruling 12 item 2; sandbox_linux.go)
+	toolMaxAlloc    = 134217728  // -max_alloc on both tools: the largest single allocation
+	toolMemoryLimit = 1536 << 20 // address space of each child, on Linux only (sandbox_linux.go)
 	toolMaxPixels   = 16777216   // -max_pixels on both tools (item 5)
 	probeMaxSide    = 8192       // the probe refuses a wider or taller stream (item 5)
 	probeMaxArea    = 16777216   // ... or one with more pixels (item 5)
 	toolMaxStreams  = 32         // -max_streams on both tools (item 6)
 	toolThreads     = 2          // -threads as an input option of a render (item 6)
 	lookupThreads   = 1          // -threads as an input option of a lookup's render (sheetSpec.Threads)
-	probeThreads    = 1          // -threads of a probe: ffprobe opens a decoder for every stream (Ruling 19 item 2)
+	probeThreads    = 1          // -threads of a probe: ffprobe opens a decoder for every stream
 	encoderThreads  = 1          // -threads as an output option: the mjpeg encoder (see renderArgs)
 	toolOutputLimit = 8 << 20    // stdout bytes a run may write; one more kills it (item 7)
 	toolStderrTail  = 64 << 10   // stderr bytes kept for the log (item 7)
@@ -58,13 +58,13 @@ const (
 )
 
 // lookupOutputLimit is toolOutputLimit for a frame lookup's runs
-// (outputLimit; HC2-9): the most its image may weigh, as the JPEG ffmpeg
+// (outputLimit): the most its image may weigh, as the JPEG ffmpeg
 // writes. A lookup's image goes to the model inline, in base64, with every
-// later request of its turn, so its bytes are sent again and again (blind
-// Task 7 r1 #3: a frame of noise weighed 863 KB).
+// later request of its turn, so its bytes are sent again and again (a
+// frame of noise weighed 863 KB).
 const lookupOutputLimit = 512 << 10
 
-// The nice level of a tool's run (HC2-6), which the sandbox helper sets on
+// The nice level of a tool's run, which the sandbox helper sets on
 // Linux before it execs the tool (setNice): toolNice for every run but a
 // frame lookup's, lookupNice, the highest there is, for a lookup's probe
 // and render (lookupRun). The kernel weighs nice levels among the tasks it
@@ -100,10 +100,10 @@ const stickerArenas = "MALLOC_ARENA_MAX=1"
 // the chosen video stream, so it never needs an audio or subtitle decoder.
 // libaom-av1 is left off: like libvpx it checks a frame's size only after
 // decoding it, so AV1 decodes through libdav1d, which -max_pixels bounds, or
-// not at all (Ruling 12 item 3). libvpx and libvpx-vp9 are not on it either:
-// renderArgs adds the one a sticker's alpha plan forces, and nothing else may
-// open them, so a build without the native vp8/vp9 decoders cannot fall back
-// to libvpx for an ordinary file (Ruling 16 item 5).
+// not at all. libvpx and libvpx-vp9 are not on it either: renderArgs adds the
+// one a sticker's alpha plan forces, and nothing else may open them, so a
+// build without the native vp8/vp9 decoders cannot fall back to libvpx for an
+// ordinary file.
 const renderCodecs = "h264,hevc,vp8,vp9,libdav1d,gif"
 
 // probeCodecs is the research's §6.1 probe list without mjpeg and png, so
@@ -123,10 +123,10 @@ var videoCodecs = []string{"h264", "hevc", "vp8", "vp9", "av1", "gif"}
 
 // alphaDecoders keep a WebM stream's alpha channel; the native vp8/vp9 decoders
 // drop it. libvpx checks a frame's size only after decoding it, so -max_pixels
-// does not bound it: it decodes stickers alone, and only sticker-sized ones
-// (Ruling 12 item 3), and only where the tools run under a memory cap
-// (alphaDecoder: toolMemoryCapped, Linux). A size change mid-stream is left
-// to the sticker's memory cap (stickerToolMemoryLimit).
+// does not bound it: it decodes stickers alone, and only sticker-sized
+// ones, and only where the tools run under a memory cap (alphaDecoder:
+// toolMemoryCapped, Linux). A size change mid-stream is left to the
+// sticker's memory cap (stickerToolMemoryLimit).
 var alphaDecoders = map[string]string{"vp8": "libvpx", "vp9": "libvpx-vp9"}
 
 // A video sticker must probe at most this large and this long, or it is refused.
@@ -172,17 +172,17 @@ var (
 	// errToolFailed means ffprobe or ffmpeg itself failed: a non-zero exit or
 	// a signal. That may be the file (a whitelist refusal, a broken stream)
 	// or the run, which a retry can get past: a thread it could not start
-	// while other runs held the user's shared task cap (Ruling 19 item 2).
+	// while other runs held the user's shared task cap.
 	// The exit status alone cannot tell them apart, and stderr is never
 	// parsed. So callers must never cache it as the file being unsupported,
 	// since a good file fails the same way when a run is starved, and must
-	// never retry it unboundedly, since a file can make every run fail
-	// (Ruling 21 item 5). The helper's own refusal is errSandboxRefused.
+	// never retry it unboundedly, since a file can make every run fail.
+	// The helper's own refusal is errSandboxRefused.
 	errToolFailed = errors.New("the tool failed")
 	// errMediaUnreadable means the probe could not stat, open or read its
 	// own input (a missing download, EMFILE, EIO), or the path is not a
-	// regular file: a bot-side condition, never the media's (Ruling 21 item
-	// 5). It wraps the cause.
+	// regular file: a bot-side condition, never the media's. It wraps
+	// the cause.
 	errMediaUnreadable = errors.New("cannot read the media file")
 	// errToolOutputTooLarge means a run wrote more to stdout than it may
 	// (outputLimit): toolOutputLimit, or a lookup's lookupOutputLimit.
@@ -284,7 +284,7 @@ var errNoKeyframe = errors.New("the scan found no keyframe")
 
 // keyframeGap is the longest keyframe gap, in seconds, of the video at
 // path, which probeMedia probed as probe (longestKeyframeGap): the scan of
-// a video's intake (HC2-9). It is one ffprobe run of its own, within
+// a video's intake. It is one ffprobe run of its own, within
 // keyframeTimeout, apart from the probe's, so that its failure is its own
 // and never the probe's: in the sandbox as every run is, at every run's
 // nice level (toolNice: its context is no lookup's), in the directory that
@@ -375,14 +375,14 @@ func longestKeyframeGap(out []byte, start, duration float64) (gap float64, ok bo
 // probeDemuxer reads.
 const probeMagicLen = 12
 
-// magicDemuxer is the demuxer the first probeMagicLen bytes of a file name
-// (Ruling 20 item 2), or "" for none or a shorter head: an ISO BMFF or
-// QuickTime box type at offset 4 is mov, the EBML magic 1A 45 DF A3
-// matroska, and GIF87a or GIF89a gif. The box types are those a file may
-// start with: ftyp, moov, mdat, free, skip and wide; uuid and junk before
-// any of them; legacy QuickTime's pnot and PICT preview; and fragmented
-// MP4's moof, styp and sidx (Ruling 21 item 4). All of them pin mov, so no
-// other demuxer becomes reachable.
+// magicDemuxer is the demuxer the first probeMagicLen bytes of a file
+// name, or "" for none or a shorter head: an ISO BMFF or QuickTime box
+// type at offset 4 is mov, the EBML magic 1A 45 DF A3 matroska, and GIF87a
+// or GIF89a gif. The box types are those a file may start with: ftyp,
+// moov, mdat, free, skip and wide; uuid and junk before any of them;
+// legacy QuickTime's pnot and PICT preview; and fragmented MP4's moof,
+// styp and sidx. All of them pin mov, so no other demuxer
+// becomes reachable.
 func magicDemuxer(head []byte) string {
 	if len(head) < probeMagicLen {
 		return ""
@@ -404,12 +404,12 @@ func magicDemuxer(head []byte) string {
 // abs, the path probeMedia gives ffprobe: the one its first probeMagicLen
 // bytes name (magicDemuxer), which must be on formats, the kind's
 // whitelist. Without -f, ffprobe would run every compiled-in demuxer's
-// read_probe on the untrusted bytes before the whitelist applies (Ruling 20
-// item 2). No tool runs when it fails. A file shorter than probeMagicLen,
-// or whose bytes name no demuxer the kind accepts, is errUnsupportedMedia.
-// A path that is not a regular file, refused by Lstat before any open so a
-// FIFO cannot hang it, and any failure to stat, open or read it, are
-// errMediaUnreadable (Ruling 21 item 5).
+// read_probe on the untrusted bytes before the whitelist applies. No tool
+// runs when it fails. A file shorter than probeMagicLen, or whose bytes
+// name no demuxer the kind accepts, is errUnsupportedMedia. A path that is
+// not a regular file, refused by Lstat before any open so a FIFO cannot
+// hang it, and any failure to stat, open or read it,
+// are errMediaUnreadable.
 func probeDemuxer(abs string, formats []string) (string, error) {
 	info, err := os.Lstat(abs)
 	if err != nil {
@@ -449,8 +449,8 @@ func probeDemuxer(abs string, formats []string) (string, error) {
 // openedAsStated checks the file probeDemuxer opened, whose Stat gave opened
 // and err, against what Lstat stated of its path, info: errMediaUnreadable
 // when the Stat failed (wrapping its error) or the file is another one,
-// swapped in between (blind Task 2b r5 #4: that message once wrapped the
-// nil error, "%!w(<nil>)").
+// swapped in between (that message once wrapped the nil error,
+// "%!w(<nil>)").
 func openedAsStated(info, opened os.FileInfo, err error) error {
 	switch {
 	case err != nil:
@@ -630,8 +630,8 @@ func tagDuration(tag string) (float64, bool) {
 
 // toolFailure turns a run that failed in the tool into errToolFailed, and
 // one the sandbox helper refused, its exit status sandboxExitCode wherever a
-// helper runs, into errSandboxRefused (Ruling 21 item 5). Timeouts,
-// cancellation, the output bound and a missing tool stay what they are.
+// helper runs, into errSandboxRefused. Timeouts, cancellation, the
+// output bound and a missing tool stay what they are.
 func toolFailure(err error) error {
 	var te *toolError
 	if !errors.As(err, &te) {
@@ -665,10 +665,10 @@ type toolRun struct {
 // only off Linux, where no helper sets RLIMIT_CPU (toolTimeLimitFlag).
 //
 // There is no -fflags +noparse+nofillin, which would stop the codec parsers
-// running on streams the decoder lists then refuse. It was tried (Ruling 12
-// item 4) and broke ffmpeg 6.1.1, 8.1.3 and 9.0.2 alike: every GIF render
-// failed (exit -22; +noparse alone does that, seen on 9.0.2), and Matroska
-// stream durations and start times were lost.
+// running on streams the decoder lists then refuse. It was tried and broke
+// ffmpeg 6.1.1, 8.1.3 and 9.0.2 alike: every GIF render failed (exit -22;
+// +noparse alone does that, seen on 9.0.2), and Matroska stream durations
+// and start times were lost.
 func toolArgs(r toolRun) []string {
 	ffmpeg := r.tool == "ffmpeg"
 	threads := probeThreads
@@ -713,7 +713,7 @@ func formatSeconds(s float64) string {
 }
 
 // signedSeconds formats a checked time as a term to add: "+1.500000" or
-// "-1.500000", and "+0.000000" for a zero of either sign (I-8: -0, as
+// "-1.500000", and "+0.000000" for a zero of either sign (-0, as
 // sheetFilter's -(origin+start) gives for a video that starts at 0 and a
 // sheet from 0, would read "+-0.000000").
 func signedSeconds(s float64) string {
@@ -733,7 +733,7 @@ const (
 	maxSheetSeconds   = maxVideoMaxDurationSeconds // no watchable video is longer
 	maxSheetRate      = 1000.0                     // frames per second of source time a sheet may sample
 	singleFrameWindow = 1.0                        // W for one frame: seconds decoded after Start
-	lookback          = 10.0                       // L: seconds decoded before Start (Ruling 10)
+	lookback          = 10.0                       // L: seconds decoded before Start
 	endMargin         = 0.001                      // a single frame is taken at least this far before the end
 )
 
@@ -761,7 +761,7 @@ type sheetSpec struct {
 // The JPEG encoder's quantiser scale (-q:v), the lower the finer:
 // sheetQuality for every image the bot renders, and lookupRetryQuality for
 // the one more render of a lookup whose image came out over
-// lookupOutputLimit (renderLookup; HC2-9).
+// lookupOutputLimit (renderLookup).
 const (
 	sheetQuality       = 3
 	lookupRetryQuality = 24
@@ -775,7 +775,7 @@ type sheetPlan struct {
 	threads          int       // input -threads: the spec's (0: toolThreads, as toolArgs gives)
 	quality          int       // -q:v of the JPEG: the spec's, or sheetQuality for 0
 	start            float64   // S: tile times count from here
-	seek, window     float64   // max(0, S−L) and W+L: the decode window (Ruling 10), relative like S
+	seek, window     float64   // max(0, S−L) and W+L: the decode window, relative like S
 	origin           float64   // the video's first timestamp: relative times are measured from it
 	inputSeek        float64   // input -ss: the window's start on the clock -ss uses (the file's start time)
 	rate             float64   // frames per second sampled; 0 for an unknown duration
@@ -882,8 +882,7 @@ func planSheetFor(probe mediaProbe, spec sheetSpec, capped bool) (sheetPlan, err
 // run under a memory cap (capped: toolMemoryCapped, Linux), whose sticker cap
 // (stickerToolMemoryLimit) bounds it instead. Elsewhere, and for every other
 // probe, "": the native decoder, bounded by -max_pixels, which drops the
-// alpha, so a sticker there is still watched, without its transparency
-// (HC2-18a, batch C3's ruling 4).
+// alpha, so a sticker there is still watched, without its transparency.
 func alphaDecoder(probe mediaProbe, capped bool) string {
 	if !probe.HasAlpha || !capped {
 		return ""
@@ -896,7 +895,7 @@ func alphaDecoder(probe mediaProbe, capped bool) string {
 // taken at least endMargin before the end, since the last frame stays on
 // screen until then and nothing is on screen at the end itself. The window W
 // is End−Start plus one step, or singleFrameWindow for one frame; decoding
-// starts lookback seconds early (Ruling 10).
+// starts lookback seconds early.
 func (p *sheetPlan) sample(start, end, duration float64) error {
 	start, end = min(start, duration), min(end, duration)
 	width := singleFrameWindow
@@ -976,7 +975,7 @@ func finiteIn(v, lo, hi float64) bool {
 // to 16), and with glibc each thread reserves a malloc arena and a stack, so
 // on a 32-CPU host they alone took ~0.5 GiB of the address space that
 // toolMemoryLimit caps. The decoder a sticker's alpha forces is the only
-// libvpx the whitelist ever holds (Ruling 16 item 5).
+// libvpx the whitelist ever holds.
 func renderArgs(input string, p sheetPlan, font string, timeLimit int) []string {
 	codecs := renderCodecs
 	if p.decoder != "" {
@@ -1039,7 +1038,7 @@ func sheetFilter(p sheetPlan, font string) string {
 	default:
 		// Unknown duration, one frame: the first, at t=0, so its burned-in
 		// time is the 0:00.0 the lookup's text gives, whatever the file's
-		// own clock says (U-2).
+		// own clock says.
 		f = append(f, "setpts=0")
 	}
 	if p.frames > 1 {
@@ -1209,31 +1208,30 @@ func toolPath(name string) (string, error) {
 // and the frame lookups' (lookupSlots). Each job runs one tool at a time
 // (its probe, then its render), so no job's run waits on another job's for
 // a slot, and none spends its run's timeout, which counts the wait
-// (runToolCmd), behind another's render (blind Task 6 r2 #1). Besides the
-// jobs only a bot's start-up checks run tools (toolSelfTest, toolVersion:
-// as each bot is made, each bounded by its own timeout), so a job may wait
-// on them for that while. It is sized once, as the process starts, for the
-// CPUs it may use (hostCPUs), as the video jobs' slots are.
+// (runToolCmd), behind another's render. Besides the jobs only a bot's
+// start-up checks run tools (toolSelfTest, toolVersion: as each bot is
+// made, each bounded by its own timeout), so a job may wait on them for
+// that while. It is sized once, as the process starts, for the CPUs it may
+// use (hostCPUs), as the video jobs' slots are.
 //
 // The invariant: every run that can be wanted at once is counted in
 // toolConcurrency's floor and in jobRunsAtMost (a pool of its own for each
 // kind of job: the video jobs', the stickers', the lookups'), and that
 // count stays within maxToolConcurrency, or the task cap
-// (toolThreadHeadroom; Task 8's pids_limit and TasksMax) rises with it. A
-// frame lookup (video Task 7) runs its tools outside every video job, so
-// it has a pool of its own, lookupSlots, counted in both: a lookup's runs
-// never wait on a video's or a sticker's render for a tool slot, and theirs
-// never wait on a lookup's.
+// (toolThreadHeadroom; pids_limit and TasksMax) rises with it. A frame
+// lookup runs its tools outside every video job, so it has a pool of its
+// own, lookupSlots, counted in both: a lookup's runs never wait on a
+// video's or a sticker's render for a tool slot, and theirs never wait on
+// a lookup's.
 var toolSlots = make(chan struct{}, toolConcurrency(hostCPUs()))
 
 // maxLookupJobs is how many frame lookups (view_frames, video_tool.go) run
-// their tools at once in the process, across every chat and every bot: one
-// (the user's decision of 2026-12-01). A lookup takes a slot of this pool
-// of its own (lookupSlots), beside the video jobs' (videoJobSlots) and the
-// video stickers' (stickerJobSlots), and never a person's place in the
-// video line, a video job slot or its conversation's video job. So on a
-// host of 2 CPUs up to three ffmpeg runs overlap: a video's, a sticker's
-// and a lookup's.
+// their tools at once in the process, across every chat and every bot:
+// one. A lookup takes a slot of this pool of its own (lookupSlots), beside
+// the video jobs' (videoJobSlots) and the video stickers'
+// (stickerJobSlots), and never a person's place in the video line, a video
+// job slot or its conversation's video job. So on a host of 2 CPUs up to
+// three ffmpeg runs overlap: a video's, a sticker's and a lookup's.
 const maxLookupJobs = 1
 
 // lookupSlots are the process's frame lookup slots (maxLookupJobs). A
@@ -1323,13 +1321,12 @@ func runToolWithin(ctx context.Context, name, dir, font string, memory uint64, a
 // (stickerArenas, toolEnvFor), every other run toolMemoryLimit.
 // A sticker's alpha decodes through libvpx, which -max_pixels does not
 // bound (alphaDecoders), so a crafted one whose frames grow past its
-// header's 512 px holds about 1 GiB with no cap (batch C3's crafted
-// 8192 px one: 994 to 1003 MiB resident), beside the videos' runs (blind
-// Task 6 r3 #1). The cap is address space, not memory in use: most of a
-// run's is its libraries' and, on glibc, its threads' malloc arenas,
-// reserved and never touched; hence the one arena. Measured on 2 CPUs,
-// and on 8 for glibc, with stickers made to Telegram's shape (batch C3,
-// probes/hc2-C3/evidence.md): Alpine 3.24's ffmpeg 8.1.4 (musl, the
+// header's 512 px holds about 1 GiB with no cap (a crafted 8192 px one:
+// 994 to 1003 MiB resident), beside the videos' runs. The cap is address
+// space, not memory in use: most of a run's is its libraries' and, on
+// glibc, its threads' malloc arenas, reserved and never touched; hence
+// the one arena. Measured on 2 CPUs, and on 8 for glibc, with stickers
+// made to Telegram's shape: Alpine 3.24's ffmpeg 8.1.4 (musl, the
 // Docker image's) needs 160 MiB for a sticker's probe and render (139 and
 // 159 at most); Ubuntu 24.04's ffmpeg 6.1.1 (glibc 2.39) needs 352 MiB
 // with one arena (its probe 269 MiB, nearly all its libraries; its render
@@ -1353,7 +1350,7 @@ func runToolWithin(ctx context.Context, name, dir, font string, memory uint64, a
 // processed") or rendering the frames it could decode. On Linux only:
 // elsewhere a tool runs directly, with no address-space cap at all
 // (toolMemoryCapped), so there a sticker's alpha is not decoded, and
-// libvpx never runs (alphaDecoder, HC2-18a).
+// libvpx never runs (alphaDecoder).
 func toolMemoryFor(sticker bool) uint64 {
 	if sticker {
 		return stickerToolMemoryLimit
@@ -1386,7 +1383,7 @@ func runToolCmd(ctx context.Context, name string, build func(context.Context) (*
 	stderr := &tailBuffer{max: toolStderrTail}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err = cmd.Start(); err == nil {
-		endToolGroup(cmd) // on Linux: whatever the tool started dies with it (Ruling 16 item 3)
+		endToolGroup(cmd) // on Linux: whatever the tool started dies with it
 		err = cmd.Wait()
 	}
 	switch {
@@ -1404,9 +1401,8 @@ func runToolCmd(ctx context.Context, name string, build func(context.Context) (*
 // the sandbox helper (ffmpeg_linux.go, sandbox_linux.go); elsewhere directly,
 // once a bot allowed that. It fails with errNoSandbox when neither can be.
 // On Linux the run's CPU time is capped at twice ctx's timeout, as
-// RLIMIT_CPU (cpuTimeLimit; Ruling 16 item 2, Ruling 19 item 7), its
-// address space at memory bytes, as RLIMIT_AS (toolMemoryFor), and its
-// nice level is ctx's (niceOf).
+// RLIMIT_CPU (cpuTimeLimit), its address space at memory bytes, as
+// RLIMIT_AS (toolMemoryFor), and its nice level is ctx's (niceOf).
 func newToolCmd(ctx context.Context, bin, dir, font string, memory uint64, args []string) (*exec.Cmd, error) {
 	path, argv, err := toolCommand(bin, dir, font, cpuTimeLimit(ctx), niceOf(ctx), memory, args)
 	if err != nil {
@@ -1425,7 +1421,7 @@ func lookupRun(ctx context.Context) context.Context {
 	return context.WithValue(ctx, lookupRunKey{}, true)
 }
 
-// outputLimit is the stdout bytes a tool run under ctx may write (HC2-9):
+// outputLimit is the stdout bytes a tool run under ctx may write:
 // lookupOutputLimit for a frame lookup's (lookupRun), its probe's as its
 // render's, toolOutputLimit for every other run. One byte more kills the
 // run (boundedBuffer), which is then errToolOutputTooLarge.
@@ -1433,7 +1429,7 @@ func outputLimit(ctx context.Context) int {
 	return ofRun(ctx, lookupOutputLimit, toolOutputLimit)
 }
 
-// niceOf is the nice level of a tool run under ctx (HC2-6): lookupNice for
+// niceOf is the nice level of a tool run under ctx: lookupNice for
 // a frame lookup's (lookupRun), toolNice for every other.
 func niceOf(ctx context.Context) int {
 	return ofRun(ctx, lookupNice, toolNice)
@@ -1507,9 +1503,9 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 
 // tailBuffer keeps the last max bytes written to it. A write appends, and
 // only once the buffer holds twice max does it drop all but the last max,
-// so each byte is copied a bounded number of times however small the writes
-// (Ruling 21 item 3): trimming on every write moved the whole tail each
-// time, and a tool writing stderr a byte at a time cost the bot a core.
+// so each byte is copied a bounded number of times however small the
+// writes: trimming on every write moved the whole tail each time, and a
+// tool writing stderr a byte at a time cost the bot a core.
 type tailBuffer struct {
 	buf []byte
 	max int

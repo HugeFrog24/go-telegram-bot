@@ -18,11 +18,11 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/v2/packages/param"
 )
 
-// Frame lookups (video Task 7). A bot whose video feature is on (videoOn)
-// offers the model one client tool, view_frames, on every request of the
-// bot (buildMessageParams), sticker turns included: a closer look at a
-// video of the conversation's, by the ref its sheet's label gives (v3), as
-// one sharp frame at a time or a timestamped sheet of a stretch of it. The
+// Frame lookups. A bot whose video feature is on (videoOn) offers the
+// model one client tool, view_frames, on every request of the bot
+// (buildMessageParams), sticker turns included: a closer look at a video
+// of the conversation's, by the ref its sheet's label gives (v3), as one
+// sharp frame at a time or a timestamped sheet of a stretch of it. The
 // model's call stops its response (stop_reason tool_use); the turn's loop
 // (getAnthropicResponse) answers every call in order (runClientTools),
 // each with a text and, on success, the image, inline in base64, and asks
@@ -37,27 +37,27 @@ import (
 // and looks again to see them.
 //
 // A lookup reads only conversation k's videos, k from the update, never
-// from the model, which gives only the ref (findVideo; Ruling 11), and
+// from the model, which gives only the ref (findVideo), and
 // only one still live (lookupLive). Every text it gives the model is one
 // of the fixed texts below, with a ref, a time or a count Go formatted:
-// never an error's text, a path, a key or tool output (R7-3).
+// never an error's text, a path, a key or tool output.
 
 const (
 	// viewFramesToolName is the lookup tool's name.
 	viewFramesToolName = "view_frames"
-	// maxToolSteps caps the tool round trips of one call of the model
-	// (R7-7): past it the calls go unanswered and the model is asked to
-	// answer without tools.
+	// maxToolSteps caps the tool round trips of one call of the model:
+	// past it the calls go unanswered and the model is asked to answer
+	// without tools.
 	maxToolSteps = 8
 	// maxLookupSpan is the most seconds from start to end of a sheet of
-	// more than one frame (the user's decision of 2026-12-01: bound each
-	// lookup's cost): a wider one is refused before the lookup takes its
-	// slot. The video's own sheet already covers the whole video.
+	// more than one frame, which bounds each lookup's cost: a wider one
+	// is refused before the lookup takes its slot. The video's own sheet
+	// already covers the whole video.
 	maxLookupSpan = 60
 )
 
-// The texts a lookup gives the model (the plan's Global Constraints, and
-// R7-6): bot-made English, never shown to users.
+// The texts a lookup gives the model: bot-made English, never shown to
+// users.
 const (
 	lookupNotFound    = "video %s not found in this chat"
 	lookupGone        = "video %s is no longer available"
@@ -74,20 +74,17 @@ const (
 	lookupFrames      = "frames at %s–%s, lookups left: %d"
 )
 
-// The record of a call's lookups (the user's decision of 2026-12-01, "save a
-// short lookup record"): bot-made English, which the turn's reply's row
-// carries and only the model is shown (LookupNote). It names each lookup
+// The record of a call's lookups: bot-made English, which the turn's reply's
+// row carries and only the model is shown (LookupNote). It names each lookup
 // whose frames a request of the call the API accepted carried to the model,
 // in order: its ref, its frames' real times, as its result gave them, and
 // how many frames; never a path, an ID, an error or an image. The row holds
 // the entries alone (lookupRecordSheet, lookupRecordFrame, joined by "; "),
 // and a request wraps them where it shows them (placeRecords): to a model
 // that takes a role:"system" message, in one right before the reply, the
-// operator's channel no user can write to (lookupRecordSystem, the user's
-// decision of 2026-12-01, "move the record now"), where the place allows
-// one, and nowhere else ("leave it out", 2026-12-01); to any other model,
-// after the reply's text, a block of its own (lookupRecord, round 2's
-// rendering).
+// operator's channel no user can write to (lookupRecordSystem), where the
+// place allows one, and nowhere else; to any other model, after the reply's
+// text, a block of its own (lookupRecord).
 const (
 	lookupRecordSystem = "Frames you looked at while writing the reply that follows (not kept): %s"
 	lookupRecord       = "[frames you looked at this turn, not kept: %s]"
@@ -99,7 +96,7 @@ const (
 	maxLookupRecord = maxVideoMaxLookups
 )
 
-// The outcomes of a lookup, as its log line names them (R7-14).
+// The outcomes of a lookup, as its log line names them.
 const (
 	outcomeOK        = "ok"
 	outcomeNotFound  = "not found"
@@ -111,14 +108,14 @@ const (
 	outcomeBudget    = "budget"
 	outcomeShare     = "share used"
 	// outcomeSenderShare: the videos' share of the video's sender is used
-	// up, and the video is another bucket's than the asker's (R2-1; R3-1).
+	// up, and the video is another bucket's than the asker's.
 	// The model reads lookupCouldNot, as after a failed render; the log
 	// tells the two apart.
 	outcomeSenderShare = "video sender's share used"
 	outcomeInvalid     = "invalid"
 )
 
-// The details of an invalid input (R7-2).
+// The details of an invalid input.
 const (
 	invalidMalformed = "video, start, end and count are all required"
 	invalidRef       = "video must be a ref like v3"
@@ -129,14 +126,14 @@ const (
 	invalidRate      = "count must be at most %g frames a second of the range"
 )
 
-// lookupDeadline is the one deadline of a lookup (R7-5): its wait for a
+// lookupDeadline is the one deadline of a lookup: its wait for a
 // slot of the lookups' pool, its probe (whose own probeTimeout is within
 // it) and its render. A variable, so tests can shorten it.
 var lookupDeadline = lookupTimeout
 
-// viewFramesTool is the lookup tool, for a bot whose video config is cfg
-// (R7-1): strict, its four fields required and no other allowed. Strict
-// mode takes no numeric bounds (minimum, maximum), so count's, 1 to
+// viewFramesTool is the lookup tool, for a bot whose video config is cfg:
+// strict, its four fields required and no other allowed. Strict mode takes
+// no numeric bounds (minimum, maximum), so count's, 1 to
 // cfg.MaxFramesPerLookup, is in its description, and viewFrames checks it.
 // The same on every request of the bot: built from cfg alone, its schema a
 // map, which marshals with its keys sorted.
@@ -161,7 +158,7 @@ func viewFramesTool(cfg VideoConfig) anthropic.BetaToolUnionParam {
 }
 
 // viewFramesDescription is the lookup tool's description, for a bot that
-// allows maxFrames frames a lookup (the plan's Task 7, R7-1, R7-5).
+// allows maxFrames frames a lookup.
 func viewFramesDescription(maxFrames int) string {
 	return "Look closer at a video of this chat: one sharp frame, or a timestamped sheet of frames from a stretch of it. " +
 		"video is the ref in the video's label, such as v3. start and end are seconds from the video's start. " +
@@ -182,15 +179,14 @@ func viewFramesDescription(maxFrames int) string {
 // max of them at most, used so far, every view_frames call counted,
 // whether it succeeds or fails, those in one response too; and the probes
 // of the videos it looked at (probes, by video ID), so a video is probed
-// once a call (R7-11); and its successful lookups, as its record names them
-// and as dropDeadFrames checks them again (seen, record). A redo or a
-// restart of the turn calls the model again, with a budget of its own (Q14,
-// accepted); a call that restarts itself after a self-heal, or rolls back
-// after a dead frame ahead of a thinking block (lastThinking), keeps its
-// own (HC2-12, B1R2-B). refused: a client call of the call was refused
-// for good (refuse): a lookup past the budget, or a call of an unknown
-// tool once it is used up; that turns the call's tools off
-// (clientToolStep).
+// once a call; and its successful lookups, as its record names them and as
+// dropDeadFrames checks them again (seen, record). A redo or a restart of
+// the turn calls the model again, with a budget of its own; a call that
+// restarts itself after a self-heal, or rolls back after a dead frame ahead
+// of a thinking block (lastThinking), keeps its own. refused: a client call
+// of the call was refused for good (refuse): a lookup past the budget, or a
+// call of an unknown tool once it is used up; that turns the call's tools
+// off (clientToolStep).
 type lookupBudget struct {
 	max, used int
 	frames    int // max_frames_per_lookup
@@ -235,13 +231,12 @@ func (l *lookupBudget) take() bool {
 
 // refuse notes a client call of the call refused for good: a lookup past
 // the budget (lookup, outcomeBudget), or a call of an unknown tool once the
-// budget is used up (runClientTools, R2-1). The request after the step it
-// was refused in has the call's tools off, and is its last
-// (clientToolStep, HC2-8). These are the only refusals that turn the
-// tools off: a lookup refused for a share of the lookup slot (HC2-7) uses
-// one of the call's lookups, as every call does (an unknown tool's made
-// before the budget is used up among them, I-27), and leaves them on
-// (batch B2b round 2, R2-2), so the call still has its web search and its
+// budget is used up (runClientTools). The request after the step it was
+// refused in has the call's tools off, and is its last (clientToolStep).
+// These are the only refusals that turn the tools off: a lookup refused
+// for a share of the lookup slot uses one of the call's lookups, as every
+// call does (an unknown tool's made before the budget is used up among
+// them), and leaves them on, so the call still has its web search and its
 // MCP tools.
 func (l *lookupBudget) refuse() {
 	l.refused = true
@@ -281,7 +276,7 @@ func (l *lookupBudget) forget(sent int) {
 	}
 }
 
-// lookupScope is what a turn's lookups may name (HC2-13, Q10's option b2):
+// lookupScope is what a turn's lookups may name:
 // the videos of the history the turn read (markContext), by the rows it
 // read, not by any text in them, which a user could write. rows: the IDs
 // of those rows; records: for each ref a record among them names (the
@@ -297,7 +292,7 @@ type lookupScope struct {
 // left out of what the model is shown (recordsInSystem leaves out the
 // record of a reply first in the window, after another reply or the
 // owner's message, or with no text) still lets the turn look at the video
-// it names, that video alone (HC2-13's residual, accepted).
+// it names, that video alone.
 func lookupScopeOf(messages []Message) *lookupScope {
 	s := &lookupScope{rows: make(map[uint]bool, len(messages)), records: map[string]uint{}}
 	for _, m := range messages {
@@ -356,10 +351,10 @@ func decodeViewFrames(raw json.RawMessage) viewFramesInput {
 	return out
 }
 
-// check is the input's first checks (R7-2, steps 1 to 3), before anything
-// is read: the ref (videoRefPattern, so no other string is ever echoed),
-// the times finite and 0 or more, and count a whole number from 1 to
-// maxFrames. It returns what is wrong, or "".
+// check is the input's first checks, before anything is read: the ref
+// (videoRefPattern, so no other string is ever echoed), the times finite
+// and 0 or more, and count a whole number from 1 to maxFrames. It returns
+// what is wrong, or "".
 func (in viewFramesInput) check(maxFrames int) string {
 	notTime := func(v float64) bool { return math.IsNaN(v) || math.IsInf(v, 0) || v < 0 }
 	switch {
@@ -375,16 +370,16 @@ func (in viewFramesInput) check(maxFrames int) string {
 	return ""
 }
 
-// sheet is what the checked input asks of a video duration seconds long
-// (R7-2, step 4): count 1, one frame at start, clamped to [0, duration],
-// end ignored; more, count frames over [start, end], a reversed range
-// swapped and both times clamped to [0, duration], which must not be empty
-// then, nor span more than maxLookupSpan seconds, nor ask more than
-// maxSheetRate frames a second of it. A video of no known duration (0: a
-// one-frame GIF) gives one frame at 0, whatever the count. It returns what
-// is wrong instead, or "", before the lookup takes its slot. renderSheet
-// checks the rate again, as the backstop: it clamps to the duration the
-// re-probe finds, which can differ from the stored one.
+// sheet is what the checked input asks of a video duration seconds long:
+// count 1, one frame at start, clamped to [0, duration], end ignored;
+// more, count frames over [start, end], a reversed range swapped and both
+// times clamped to [0, duration], which must not be empty then, nor span
+// more than maxLookupSpan seconds, nor ask more than maxSheetRate frames a
+// second of it. A video of no known duration (0: a one-frame GIF) gives
+// one frame at 0, whatever the count. It returns what is wrong instead, or
+// "", before the lookup takes its slot. renderSheet checks the rate again,
+// as the backstop: it clamps to the duration the re-probe finds, which can
+// differ from the stored one.
 func (in viewFramesInput) sheet(duration float64) (sheetSpec, string) {
 	switch {
 	case duration <= 0:
@@ -406,7 +401,7 @@ func (in viewFramesInput) sheet(duration float64) (sheetSpec, string) {
 }
 
 // lookupResult is what a lookup came to: the text for the model and, on
-// success, the JPEG; its outcome for the log (R7-14: outcomeOK and the
+// success, the JPEG; its outcome for the log (outcomeOK and the
 // rest); and the internal error behind a failure, for the error log
 // alone.
 type lookupResult struct {
@@ -420,9 +415,9 @@ type lookupResult struct {
 // budget, and returns the text for the model, the JPEG on success, and
 // whether it failed (an is_error result). The text is always one of the
 // fixed texts (lookupNotFound and the rest), so no error's text, path,
-// key or connection ID reaches the model, by construction (R7-3): an
-// internal error is logged here. Each call logs one "[video] lookup" line
-// (R7-14), with the ref only when it is a ref, never the image.
+// key or connection ID reaches the model, by construction: an internal
+// error is logged here. Each call logs one "[video] lookup" line, with
+// the ref only when it is a ref, never the image.
 func (b *Bot) viewFrames(ctx context.Context, k convKey, in viewFramesInput, budget *lookupBudget) (text string, jpeg []byte, isErr bool) {
 	began := time.Now()
 	r := b.lookup(ctx, k, in, budget)
@@ -439,28 +434,26 @@ func (b *Bot) viewFrames(ctx context.Context, k convKey, in viewFramesInput, bud
 	return r.text, r.jpeg, r.jpeg == nil
 }
 
-// lookup is viewFrames' work: the budget, the input's checks (R7-2), the
-// video (findVideo; then the turn's history, which must hold it, HC2-13:
-// lookupScope, none held outside a turn's context; then lookupLive; then
-// its longest keyframe gap, HC2-9: a video whose gap is over
-// maxLookupKeyframeGap is refused here, before the slot, whatever frames
-// are asked of it, and one whose record holds none, stored before the
-// column was or by an older binary after a rollback, is let through),
-// the frames asked of it, the render
+// lookup is viewFrames' work: the budget, the input's checks, the video
+// (findVideo; then the turn's history, which must hold it: lookupScope,
+// none held outside a turn's context; then lookupLive; then its longest
+// keyframe gap: a video whose gap is over maxLookupKeyframeGap is refused
+// here, before the slot, whatever frames are asked of it, and one whose
+// record holds none, stored before the column was or by an older binary
+// after a rollback, is let through), the frames asked of it, the render
 // (renderLookup, which first refuses a lookup whose asker's share of the
 // lookup slot is used up, errLookupShareUsed: the model reads
 // lookupShareUsed, or, when the video is another bucket's, whose video's
 // sender's videos' share is, errSenderShareUsed: it reads lookupCouldNot,
 // as after a failed render, and the log names the outcome,
 // outcomeSenderShare; neither text names a person, and the call's tools
-// stay on, as after every refusal here but the budget's; R2-1, R2-2,
-// R3-1), and lookupLive again: a
-// video whose message was deleted, cleared or set aside, or whose record
-// expired, was deleted or lost its file, while the lookup waited for its
-// slot or rendered is no longer available, and its frames are dropped
-// (nothing is deleted). Every call uses one of the call's lookups, refused
-// or not: take comes first. A success is noted for the call's record, with
-// the times its text gives, and for dropDeadFrames (saw).
+// stay on, as after every refusal here but the budget's), and lookupLive
+// again: a video whose message was deleted, cleared or set aside, or whose
+// record expired, was deleted or lost its file, while the lookup waited
+// for its slot or rendered is no longer available, and its frames are
+// dropped (nothing is deleted). Every call uses one of the call's lookups,
+// refused or not: take comes first. A success is noted for the call's
+// record, with the times its text gives, and for dropDeadFrames (saw).
 func (b *Bot) lookup(ctx context.Context, k convKey, in viewFramesInput, budget *lookupBudget) lookupResult {
 	if !budget.take() {
 		budget.refuse()
@@ -498,7 +491,7 @@ func (b *Bot) lookup(ctx context.Context, k convKey, in viewFramesInput, budget 
 	shot, times, err := b.renderLookup(ctx, v, spec, budget)
 	switch {
 	case errors.Is(err, errLookupShareUsed):
-		return lookupResult{text: lookupShareUsed, outcome: outcomeShare} // no refuse: the tools stay on (R2-2)
+		return lookupResult{text: lookupShareUsed, outcome: outcomeShare} // no refuse: the tools stay on
 	case errors.Is(err, errSenderShareUsed):
 		return lookupResult{text: fmt.Sprintf(lookupCouldNot, ref), outcome: outcomeSenderShare} // nor here
 	case err != nil:
@@ -527,32 +520,31 @@ func (b *Bot) lookup(ctx context.Context, k convKey, in viewFramesInput, budget 
 // probe (once a call for each video: budget.probes; the record keeps no
 // format, codec or start time) and the render, through the same steps as a
 // video job's (videoProbe, videoSheet), in the video's own directory of the
-// store, which holds that file alone, as the sandbox wants (Ruling 16 item
-// 4). It takes no person's place, no video job slot and not its
-// conversation's video job (R7-4, C14): a lookup never waits behind a
-// video's or a sticker's render, nor they behind it. Its render decodes
-// with lookupThreads (one thread), so on 2 CPUs a video's render beside it
-// keeps a core. Its probe and its render run at the lookups' nice level
-// (lookupRun: lookupNice, above every other run's toolNice; HC2-6), so on
-// a busy host they yield the CPU to a video's render.
+// store, which holds that file alone, as the sandbox wants. It takes no
+// person's place, no video job slot and not its conversation's video job:
+// a lookup never waits behind a video's or a sticker's render, nor they
+// behind it. Its render decodes with lookupThreads (one thread), so on 2
+// CPUs a video's render beside it keeps a core. Its probe and its render
+// run at the lookups' nice level (lookupRun: lookupNice, above every other
+// run's toolNice), so on a busy host they yield the CPU to a
+// video's render.
 //
-// A lookup draws on two shares of the slot (R2-1; batch B2b round 3,
-// R3-1): the asker's share (lookupShares) of its asker, the person whose
-// turn asks for it (turnLookupPerson), and, when the video is another
-// bucket's (shareKey), the videos' share (lookupVideoShares) of its
-// video's sender (videoSender, read here from the video's message's row,
-// before the slot). Before it asks for the slot it refuses a lookup
-// whose asker's share is used up (errLookupShareUsed), then one of
-// another bucket's video whose sender's videos' share is
-// (errSenderShareUsed); a failed read of the sender fails the lookup
-// there too, so none runs uncharged. As it frees the slot it charges the
-// time it held it, by the process's monotonic clock (lookupShareClock):
-// the probe and the render, never the wait (HC2-7); in full to the
-// asker's share and, for another bucket's video, in full to its sender's
-// videos' share too. A lookup of one's own video is charged to the
-// asker's share alone: it neither reads nor charges the videos' share,
-// so a person whose videos' share other people's lookups have used up
-// still looks at their own videos.
+// A lookup draws on two shares of the slot: the asker's share
+// (lookupShares) of its asker, the person whose turn asks for it
+// (turnLookupPerson), and, when the video is another bucket's
+// (shareKey), the videos' share (lookupVideoShares) of its video's
+// sender (videoSender, read here from the video's message's row, before
+// the slot). Before it asks for the slot it refuses a lookup whose
+// asker's share is used up (errLookupShareUsed), then one of another
+// bucket's video whose sender's videos' share is (errSenderShareUsed); a
+// failed read of the sender fails the lookup there too, so none runs
+// uncharged. As it frees the slot it charges the time it held it, by the
+// process's monotonic clock (lookupShareClock): the probe and the
+// render, never the wait; in full to the asker's share and, for another
+// bucket's video, in full to its sender's videos' share too. A lookup of
+// one's own video is charged to the asker's share alone: it neither
+// reads nor charges the videos' share, so a person whose videos' share
+// other people's lookups have used up still looks at their own videos.
 //
 // Its runs may write lookupOutputLimit at most (outputLimit), so a render
 // whose image comes out heavier is killed (errToolOutputTooLarge). It is
@@ -560,15 +552,14 @@ func (b *Bot) lookup(ctx context.Context, k convKey, in viewFramesInput, budget 
 // otherwise the same: in the same hold of the slot and within the same
 // deadline, so its time is charged to the shares with the rest. An image
 // over the limit again leaves the lookup "could not be looked at just
-// now" (lookupFailure), as any other failure of either render does
-// (HC2-9).
+// now" (lookupFailure), as any other failure of either render does.
 //
 // The slot is held across the probe and the render alone, both
 // synchronous: each returns once its tool has exited (on Linux its process
 // group killed), so the slot is never free while a lookup's tool still
-// runs, and none is freed from elsewhere (no context.AfterFunc: F9 does
-// not arise). The turn's context's end (a restart, a Stop, a Business
-// stand-down) kills a running tool, as any run's context does.
+// runs, and none is freed from elsewhere (no context.AfterFunc). The
+// turn's context's end (a restart, a Stop, a Business stand-down) kills
+// a running tool, as any run's context does.
 func (b *Bot) renderLookup(ctx context.Context, v Video, spec sheetSpec, budget *lookupBudget) ([]byte, []float64, error) {
 	asker := b.turnLookupPerson(ctx)
 	if !lookupShares.has(asker, lookupShareClock()) {
@@ -614,7 +605,7 @@ func (b *Bot) renderLookup(ctx context.Context, v Video, spec sheetSpec, budget 
 	}
 	shot, times, err := videoSheet(ctx, v.Path, probe, spec)
 	if errors.Is(err, errToolOutputTooLarge) {
-		// Over lookupOutputLimit: once more, coarser (HC2-9).
+		// Over lookupOutputLimit: once more, coarser.
 		InfoLogger.Printf("[%s] [video] lookup of %s: its image was over %d KiB; rendered once more at a lower quality", b.config.ID, v.Ref, lookupOutputLimit>>10)
 		spec.Quality = lookupRetryQuality
 		shot, times, err = videoSheet(ctx, v.Path, probe, spec)
@@ -623,24 +614,23 @@ func (b *Bot) renderLookup(ctx context.Context, v Video, spec sheetSpec, budget 
 }
 
 // maxLookupKeyframeGap is the longest keyframe gap, in seconds, of a video
-// a frame lookup may look into (HC2-9; the controller's ruling), by the
-// gap the video's intake recorded (Video.KeyframeGap). It is a screen, not
-// a bound (batch B2b round 2, R2-3; blind hc2b2b #1).
+// a frame lookup may look into, by the gap the video's intake recorded
+// (Video.KeyframeGap). It is a screen, not a bound.
 //
 // What it is for: a render decodes from the keyframe its seek lands on,
 // so a lookup into an ordinary video with few keyframes has to decode a
-// long stretch of it, on one thread, before it reaches the one it reads
-// (blind Task 7 r1 #1). Such a video is refused at once, so its lookups
-// do not each run out their deadline.
+// long stretch of it, on one thread, before it reaches the one it
+// reads. Such a video is refused at once, so its lookups do not each
+// run out their deadline.
 //
 // What it does not do: the recorded gap is what the file's own packet
 // flags and timestamps say (keyframeGap), and the render's seek goes by
 // the file's index and its default stream, not by them. A file made for
-// it passes the check and still decodes from far back. The reviewer
-// measured three such files, each with a recorded gap of about 15 s or
-// less and a lookup of about 9 s in the sandbox: a Matroska file with its
-// cue points voided, a file with a second video stream, and one with
-// many frames squeezed into few seconds of timestamps.
+// it passes the check and still decodes from far back. Three such files
+// were measured, each with a recorded gap of about 15 s or less and a
+// lookup of about 9 s in the sandbox: a Matroska file with its cue points
+// voided, a file with a second video stream, and one with many frames
+// squeezed into few seconds of timestamps.
 //
 // What bounds every lookup, such a file's included: lookupDeadline, its
 // one decode thread (lookupThreads), its CPU priority (lookupNice), the
@@ -655,8 +645,8 @@ var errLookupShareUsed = errors.New("the asker's share of the lookup slot is use
 
 // errSenderShareUsed is a lookup refused before it asked for the slot: the
 // video is another bucket's than its asker's, and the videos' share of the
-// lookup slot of that video's sender is used up for now (lookupVideoShares;
-// R2-1, R3-1). The sender's own turns are never refused for it.
+// lookup slot of that video's sender is used up for now
+// (lookupVideoShares). The sender's own turns are never refused for it.
 var errSenderShareUsed = errors.New("the video's sender's share of the lookup slot is used up")
 
 // errNoVideoSender is a video whose message's row was not there to read
@@ -664,18 +654,17 @@ var errSenderShareUsed = errors.New("the video's sender's share of the lookup sl
 var errNoVideoSender = errors.New("its message's row is gone")
 
 // videoSender is whose videos' share a lookup of video v is charged to
-// beside its asker's own share, unless they are one bucket (R2-1; R3-1):
-// the sender of the message v came in. It is read here,
-// from the database: the user_id of the stored row of that message
-// (Video.MessageID; Message.UserID is senderOf's id, a sender chat's own
-// for a post made as a group or channel), keyed as a turn's sender is
-// (lookupPerson), so every sender chat's videos are the sender chats' one
-// bucket's (shareKey). Not from the turn: its scope keeps the IDs
-// of the rows it read, not the rows, and need not hold the video's own row
-// at all, which a reply's record can stand in for (lookupScope.records).
-// A read that fails, or finds no row (the message deleted since
-// lookupLive read it), is an error: the lookup then could not be looked
-// at (lookupFailure), and none runs uncharged.
+// beside its asker's own share, unless they are one bucket: the sender of
+// the message v came in. It is read here, from the database: the user_id
+// of the stored row of that message (Video.MessageID; Message.UserID is
+// senderOf's id, a sender chat's own for a post made as a group or
+// channel), keyed as a turn's sender is (lookupPerson), so every sender
+// chat's videos are the sender chats' one bucket's (shareKey). Not from
+// the turn: its scope keeps the IDs of the rows it read, not the rows, and
+// need not hold the video's own row at all, which a reply's record can
+// stand in for (lookupScope.records). A read that fails, or finds no row
+// (the message deleted since lookupLive read it), is an error: the lookup
+// then could not be looked at (lookupFailure), and none runs uncharged.
 func (b *Bot) videoSender(v Video) (videoPerson, error) {
 	var rows []Message
 	if err := b.db.Select("user_id").Where("id = ?", v.MessageID).Limit(1).Find(&rows).Error; err != nil {
@@ -688,7 +677,7 @@ func (b *Bot) videoSender(v Video) (videoPerson, error) {
 }
 
 // lookupFailure is the text and outcome of a lookup of ref at time at that
-// failed with err in its render (renderLookup), by R7-6: no frame near that
+// failed with err in its render (renderLookup): no frame near that
 // time (errNoFrame, tested first, as it is errUnsupportedMedia too); the
 // video no longer available (its file missing or unreadable, refused as it
 // is now, or its directory refused by the sandbox's input-directory guard,
@@ -698,7 +687,7 @@ func (b *Bot) videoSender(v Video) (videoPerson, error) {
 // video's sender: videoSender). An error nothing
 // classifies (a tool path that is empty, "no tool", among them) could not be
 // looked at either: it never claims the video is gone. errToolFailed is
-// never held against the video: the next lookup runs it again, once (C20).
+// never held against the video: the next lookup runs it again, once.
 func lookupFailure(ref string, at float64, err error) (text, outcome string) {
 	switch {
 	case errors.Is(err, errNoFrame):
@@ -715,7 +704,7 @@ func lookupFailure(ref string, at float64, err error) (text, outcome string) {
 }
 
 // lookupTime formats seconds to the tenth, as m:ss.s, or h:mm:ss.s from one
-// hour (Q23): videoDuration's form with the tenths it rounds away.
+// hour: videoDuration's form with the tenths it rounds away.
 func lookupTime(seconds float64) string {
 	tenths := int64(math.Round(math.Max(seconds, 0) * 10))
 	s := tenths / 10
@@ -726,19 +715,19 @@ func lookupTime(seconds float64) string {
 }
 
 // lookupLive reports whether video v, which findVideo found in conversation
-// k, may still be looked at (R7-10, C7): its connection not stopped, its
-// item's message not deleted (a tombstone, or a deletion owed: itemDeleted);
-// its record, read again, still there and still v's (HC2-5): not deleted
-// for good (its tombstone gone with it), not a tombstone (unlinked from its
-// row: message_id 0), not deleted (deleted_at), its file kept (a path: an
-// eviction or the expiry sweep clears it), and not expired by the later of
-// the bot's clock and Telegram's (findVideo's clock); and its row in the
-// database, not set aside, not cleared (a /clear's mark in memory not yet
-// written, or one that covers it as its sibling) and its deletion not owed
-// (rowWanted, mediaRowKept's checks). It writes nothing and deletes
-// nothing: a row a clear covers as its sibling is the intake's to delete
-// (mediaRowKept), never a lookup's. A failed read is an error, which the
-// lookup counts as no longer available.
+// k, may still be looked at: its connection not stopped, its item's message
+// not deleted (a tombstone, or a deletion owed: itemDeleted); its record,
+// read again, still there and still v's: not deleted for good (its tombstone
+// gone with it), not a tombstone (unlinked from its row: message_id 0), not
+// deleted (deleted_at), its file kept (a path: an eviction or the expiry
+// sweep clears it), and not expired by the later of the bot's clock and
+// Telegram's (findVideo's clock); and its row in the database, not set
+// aside, not cleared (a /clear's mark in memory not yet written, or one that
+// covers it as its sibling) and its deletion not owed (rowWanted,
+// mediaRowKept's checks). It writes nothing and deletes nothing: a row a
+// clear covers as its sibling is the intake's to delete (mediaRowKept),
+// never a lookup's. A failed read is an error, which the lookup counts as no
+// longer available.
 func (b *Bot) lookupLive(k convKey, v Video) (bool, error) {
 	if b.connectionStopped(k.businessConnectionID) || b.itemDeleted(k, v.TelegramMessageID) {
 		return false, nil
@@ -770,17 +759,17 @@ func (b *Bot) lookupLive(k convKey, v Video) (bool, error) {
 // conversation k: a view_frames call's success holds its text and its
 // image, a failure is is_error with its text alone, and a call of any other
 // tool is is_error "unknown tool <name>", and uses one of the budget, as a
-// failed lookup does (I-27): one made once the budget is used up is refused
-// for good, as a lookup past it is (refuse), which turns the call's tools
-// off (clientToolStep); one made before leaves them on. The calls run one
-// after another; once ctx has ended (a restart, a Stop, a Business
-// stand-down) none runs: each left is is_error, and the loop sends nothing
-// more (getAnthropicResponse). Once the last has run, each of the
-// response's successful lookups is checked again (dropDeadFrames): one
-// whose video died while a later call of it waited or rendered loses its
-// frames, before any request carries them. Its results become the newest
-// user message, after every thinking block, so they are edited in place,
-// thinking or not (lastThinking).
+// failed lookup does: one made once the budget is used up is refused for
+// good, as a lookup past it is (refuse), which turns the call's tools off
+// (clientToolStep); one made before leaves them on. The calls run one after
+// another; once ctx has ended (a restart, a Stop, a Business stand-down)
+// none runs: each left is is_error, and the loop sends nothing more
+// (getAnthropicResponse). Once the last has run, each of the response's
+// successful lookups is checked again (dropDeadFrames): one whose video
+// died while a later call of it waited or rendered loses its frames, before
+// any request carries them. Its results become the newest user message,
+// after every thinking block, so they are edited in place, thinking or
+// not (lastThinking).
 func (b *Bot) runClientTools(ctx context.Context, k convKey, msg anthropic.BetaMessage, budget *lookupBudget) []anthropic.BetaContentBlockParamUnion {
 	var results []anthropic.BetaContentBlockParamUnion
 	step := len(budget.seen) // the step's lookups are those from here on
@@ -791,7 +780,7 @@ func (b *Bot) runClientTools(ctx context.Context, k convKey, msg anthropic.BetaM
 		if block.Name != viewFramesToolName {
 			InfoLogger.Printf("[%s] [video] a call of the unknown tool %q in chat %v", b.config.ID, clipName(block.Name), k)
 			if !budget.take() {
-				budget.refuse() // a client call past the budget, whatever its name (R2-1)
+				budget.refuse() // a client call past the budget, whatever its name
 			}
 			results = append(results, toolResult(block.ID, fmt.Sprintf(lookupUnknownTool, block.Name), nil, true))
 			continue
@@ -816,16 +805,16 @@ func (b *Bot) runClientTools(ctx context.Context, k convKey, msg anthropic.BetaM
 // (toolResultBlocks, lastThinking). A dead one's frames come out of its
 // result in place (dropFrame, lookupGone's text in the image's place), a
 // metadata line logged. One among the first fixed, where an edit would
-// void the thinking blocks after it, rolls the call back instead
-// (B1R2-B): the earliest step that holds one is returned (rollBack, with
-// that frame's video's ref; -1 and "" when none does), for the call to be
-// cut right after it (getAnthropicResponse, rollBackTo), which leaves that
-// step's tool results after every thinking block kept. Only that step's
-// dead frames come out then, in place, as the cut will leave them; those
-// of the later steps go with their steps, and nothing is logged of them.
-// sent is how many of the lookups a request the API accepted carried: a
-// lookup at or past it whose frames come out loses its place in the call's
-// record too (unsent).
+// void the thinking blocks after it, rolls the call back instead: the
+// earliest step that holds one is returned (rollBack, with that frame's
+// video's ref; -1 and "" when none does), for the call to be cut right
+// after it (getAnthropicResponse, rollBackTo), which leaves that step's
+// tool results after every thinking block kept. Only that step's dead
+// frames come out then, in place, as the cut will leave them; those of the
+// later steps go with their steps, and nothing is logged of them. sent is
+// how many of the lookups a request the API accepted carried: a lookup at
+// or past it whose frames come out loses its place in the call's record
+// too (unsent).
 func (b *Bot) dropDeadFrames(k convKey, budget *lookupBudget, sent, fixed int, steps ...[]anthropic.BetaContentBlockParamUnion) (rollBack int, ref string) {
 	dead := b.deadLookups(k, budget, steps)
 	rollBack = -1
@@ -961,7 +950,7 @@ func toolResult(id, text string, jpeg []byte, isErr bool) anthropic.BetaContentB
 }
 
 // capResults answers every client tool call of response msg, at the step
-// cap (R7-7), with lookupNoMore: none of them runs.
+// cap, with lookupNoMore: none of them runs.
 func capResults(msg anthropic.BetaMessage) []anthropic.BetaContentBlockParamUnion {
 	var results []anthropic.BetaContentBlockParamUnion
 	for _, block := range msg.Content {
@@ -974,21 +963,20 @@ func capResults(msg anthropic.BetaMessage) []anthropic.BetaContentBlockParamUnio
 
 // clientToolStep answers the client tool calls of response msg, the
 // step'th tool round trip of conversation k's call of the model, and
-// reports whether the call goes on with the results (R7-7). Up to
-// maxToolSteps they run (runClientTools); at maxToolSteps+1 none runs:
-// each is answered "no more lookups this turn", and the next request, the
-// last, has tool_choice none, so the model answers from what it has. So
-// does the request after a step in which a client call was refused for
-// good (HC2-8, the user's "Both", which replaced K; lookupBudget.refuse):
-// a lookup past the budget, or a call of an unknown tool once the budget
-// is used up (R2-1). The tools stay, but tool_choice is none, so no web
-// search either. A step that only uses the budget up, by lookups or calls
-// of an unknown tool, each of which uses one of it (I-27), leaves them on:
-// the next request keeps tool_choice as it was, and so reads the history's
-// cache, and a lookup or a call of an unknown tool the model asks for then
-// is refused, which turns them off. A response that still asks for tools
-// after a request with tool_choice none, whichever rule set it, ends the
-// call with what it has, so one request at most follows the step that
+// reports whether the call goes on with the results. Up to maxToolSteps
+// they run (runClientTools); at maxToolSteps+1 none runs: each is answered
+// "no more lookups this turn", and the next request, the last, has
+// tool_choice none, so the model answers from what it has. So does the
+// request after a step in which a client call was refused for good
+// (lookupBudget.refuse): a lookup past the budget, or a call of an unknown
+// tool once the budget is used up. The tools stay, but tool_choice is none,
+// so no web search either. A step that only uses the budget up, by lookups
+// or calls of an unknown tool, each of which uses one of it, leaves them
+// on: the next request keeps tool_choice as it was, and so reads the
+// history's cache, and a lookup or a call of an unknown tool the model asks
+// for then is refused, which turns them off. A response that still asks for
+// tools after a request with tool_choice none, whichever rule set it, ends
+// the call with what it has, so one request at most follows the step that
 // turned them off (its own pause continuations, self-heals, records retry
 // and a request built again after a stopped resend aside), and a model that
 // never stops asking still makes maxToolSteps+2 requests at most. A
@@ -1026,11 +1014,11 @@ func withToolResults(resumed []anthropic.BetaMessageParam, results []anthropic.B
 }
 
 // withBreakpoint is resumed with the call's moving cache breakpoint on its
-// newest tool_result, the last one of its last step, and on no earlier one
-// (R7-12), so each later request reads the turn so far from cache and
-// holds at most three breakpoints in all: the system prompt's, the
-// history's last block's and this one. A rollback (rollBackTo) puts it
-// back on the step it keeps last.
+// newest tool_result, the last one of its last step, and on no earlier
+// one, so each later request reads the turn so far from cache and holds at
+// most three breakpoints in all: the system prompt's, the history's last
+// block's and this one. A rollback (rollBackTo) puts it back on the step
+// it keeps last.
 func withBreakpoint(resumed []anthropic.BetaMessageParam) []anthropic.BetaMessageParam {
 	var newest *anthropic.BetaToolResultBlockParam
 	for _, m := range resumed {

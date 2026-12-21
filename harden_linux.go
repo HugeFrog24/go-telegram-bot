@@ -36,14 +36,13 @@ const processUmask = 0o077
 //     (an ffmpeg run under video.allow_unsandboxed, where nothing sandboxes
 //     it, among them) reads its /proc/<pid>/environ (any token in its
 //     environment) or its memory (/proc/<pid>/mem, ptrace) any more: only a
-//     process with CAP_SYS_PTRACE can (the decisions doc, Task 8; Ruling 6),
-//     so not a container's root under the compose file's cap_drop: ALL
-//     either. That covers the bot's own process alone: under Docker's init
-//     (the compose file's init: true), PID 1, docker-init, runs as the bot's
-//     user, stays dumpable and holds the same environment, so a process of
-//     that user still reads it there (Task 8 round 2); the README keeps
-//     secrets in the config files for that. What anyone may read of a
-//     process stays readable:
+//     process with CAP_SYS_PTRACE can, so not a container's root under the
+//     compose file's cap_drop: ALL either. That covers the bot's own process
+//     alone: under Docker's init (the compose file's init: true), PID 1,
+//     docker-init, runs as the bot's user, stays dumpable and holds the same
+//     environment, so a process of that user still reads it there; the
+//     README keeps secrets in the config files for that. What anyone may
+//     read of a process stays readable:
 //     /proc/<pid>/status, stat and cmdline, which pgrep (the compose file's
 //     health check) and the helper's count of its user's tasks (uidTasks)
 //     read. Nothing the bot does needs it dumpable: it reads none of its own

@@ -10,15 +10,15 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// The media sandbox's seccomp filter (Ruling 18 item 1, which replaced Ruling
-// 16's deny list). Landlock decides which files a tool may open; this filter
-// decides which system calls it may make at all. It is an allowlist, made by
-// tracing ffprobe and ffmpeg (strace -f) on Alpine (musl) and Ubuntu (glibc)
-// across Ruling 18's fixture matrix: H.264, HEVC 10-bit, VP8, VP9, VP9 alpha
-// through libvpx, AV1 through dav1d and GIF, in MP4, MOV, MKV and WebM;
-// probe and render, with a font and with the fontconfig fallback; -version;
-// a refused format, a timeout and the output bound. To that come the libc
-// and Go runtime baseline and the helper's own calls after the filter.
+// The media sandbox's seccomp filter. Landlock decides which files a tool may
+// open; this filter decides which system calls it may make at all. It is an
+// allowlist, made by tracing ffprobe and ffmpeg (strace -f) on Alpine (musl)
+// and Ubuntu (glibc) across a fixture matrix: H.264, HEVC 10-bit, VP8, VP9,
+// VP9 alpha through libvpx, AV1 through dav1d and GIF, in MP4, MOV, MKV and
+// WebM; probe and render, with a font and with the fontconfig fallback;
+// -version; a refused format, a timeout and the output bound. To that come
+// the libc and Go runtime baseline and the helper's own calls after
+// the filter.
 //
 // Any other call fails with ENOSYS, as a call the kernel lacks does, so libc
 // falls back where it can; an allowed call whose arguments fail its check
@@ -62,9 +62,9 @@ var seccompAllowed = [][]string{
 	// filter, and so are the tests' stand-in tools, whose runtime starts
 	// its poller under it and dies if epoll_create1 or eventfd2 is refused
 	// ("netpollinit failed"). No real tool and nothing the helper does
-	// between the filter and its exec makes these calls (Task 9's trace
-	// matrix, T9-8.3); keeping them out of a real tool's filter would take a
-	// filter of the tests' own for the stand-ins, so they stay.
+	// between the filter and its exec makes these calls; keeping them out of
+	// a real tool's filter would take a filter of the tests' own for the
+	// stand-ins, so they stay.
 	{"epoll_create1", "epoll_ctl", "epoll_pwait", "eventfd2"},
 	// The helper's last calls: the exec of the tool, which Landlock lets run
 	// only the tool and its ELF interpreter, and the exit after the check
@@ -80,8 +80,8 @@ var seccompAllowed = [][]string{
 // is refused: nothing needs it. rt_sigqueueinfo and rt_tgsigqueueinfo,
 // which queue a signal with siginfo of the caller's choosing, are not
 // allowed at all: no trace of the matrix, the stand-ins or the check run
-// ever made either (Ruling 21 item 1). Queueing to itself, whatever the
-// call, stops at toolPendingSignals.
+// ever made either. Queueing to itself, whatever the call, stops
+// at toolPendingSignals.
 var seccompSelfTargets = []string{"kill", "tkill", "tgkill"}
 
 // seccompSelfOrZero may name the tool by its PID or by 0, "this process": no
@@ -101,12 +101,12 @@ var seccompFcntlCommands = []uint32{unix.F_DUPFD, unix.F_DUPFD_CLOEXEC, unix.F_G
 // (libcap, on Ubuntu) and naming a mapping (the Go runtime). Every other
 // option, PR_SET_PDEATHSIG among them, is refused. That does not keep the
 // parent-death signal: a thread the tool starts has none, and can exec the
-// tool again without it (Ruling 19 item 1; see setToolProcAttr).
+// tool again without it (see setToolProcAttr).
 var seccompPrctlOptions = []uint32{unix.PR_SET_NAME, unix.PR_GET_NAME, unix.PR_CAPBSET_READ, unix.PR_SET_VMA}
 
 // seccompFutexOps are the futex(2) operations allowed once seccompFutexFlags
 // are masked off: waiting and waking, plainly, by bitset or by operation, and
-// requeueing (Ruling 19 item 6, as Chromium's RestrictFutex). Every other
+// requeueing (as Chromium's RestrictFutex). Every other
 // operation gets EPERM: the priority-inheriting ones (LOCK_PI, LOCK_PI2,
 // UNLOCK_PI, TRYLOCK_PI, WAIT_REQUEUE_PI, CMP_REQUEUE_PI), a kernel path
 // with a history of bugs (CVE-2014-3153, CVE-2021-3347) that neither libc
@@ -125,22 +125,22 @@ var seccompFutexOps = []uint32{
 // than how it waits: FUTEX_PRIVATE_FLAG and FUTEX_CLOCK_REALTIME.
 const seccompFutexFlags = 128 | 256
 
-// seccompMadviseAdvice are the madvise(2) advice values allowed (Ruling 21
-// item 6; Task 9, T9-8.3): MADV_DONTNEED alone, the one advice a real tool
-// gives. The trace matrix of Task 9 (probes/task9/trace: strace -f over the
-// real-tool and stand-in tests, Alpine 8.1.3 and Ubuntu 6.1.1) saw Ubuntu's
-// ffmpeg give it (glibc returning thread stacks) and no other, Alpine's
-// tools (musl) give none, and the helper give none between the filter and
-// its exec. Go code under the filter (the check run, the tests' stand-ins)
-// also gives MADV_NOHUGEPAGE, and could give MADV_HUGEPAGE or MADV_FREE: the
-// go1.27.4 runtime ignores a refused MADV_NOHUGEPAGE or MADV_HUGEPAGE, and
-// gives MADV_FREE only under GODEBUG=madvdontneed=0, falling back to
-// MADV_DONTNEED when refused. Every other advice gets EPERM: MADV_HUGEPAGE,
-// with which a tool could put up to its 1.5 GiB in transparent huge pages
-// on a host whose THP mode is madvise; MADV_MERGEABLE, which would put the
-// tool's pages up for KSM's merging and its timing side channels;
-// MADV_HWPOISON and MADV_SOFT_OFFLINE (already refused without
-// capabilities); and the runtime's unused MADV_COLLAPSE among them.
+// seccompMadviseAdvice are the madvise(2) advice values allowed:
+// MADV_DONTNEED alone, the one advice a real tool gives. The trace matrix
+// (strace -f over the real-tool and stand-in tests, Alpine 8.1.3 and Ubuntu
+// 6.1.1) saw Ubuntu's ffmpeg give it (glibc returning thread stacks) and no
+// other, Alpine's tools (musl) give none, and the helper give none between
+// the filter and its exec. Go code under the filter (the check run, the
+// tests' stand-ins) also gives MADV_NOHUGEPAGE, and could give MADV_HUGEPAGE
+// or MADV_FREE: the go1.27.4 runtime ignores a refused MADV_NOHUGEPAGE or
+// MADV_HUGEPAGE, and gives MADV_FREE only under GODEBUG=madvdontneed=0,
+// falling back to MADV_DONTNEED when refused. Every other advice gets EPERM:
+// MADV_HUGEPAGE, with which a tool could put up to its 1.5 GiB in
+// transparent huge pages on a host whose THP mode is madvise;
+// MADV_MERGEABLE, which would put the tool's pages up for KSM's merging and
+// its timing side channels; MADV_HWPOISON and MADV_SOFT_OFFLINE (already
+// refused without capabilities); and the runtime's unused MADV_COLLAPSE
+// among them.
 var seccompMadviseAdvice = []uint32{unix.MADV_DONTNEED}
 
 // seccompIoctlRequests are the only ioctl(2) requests allowed: isatty(3) on

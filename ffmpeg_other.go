@@ -9,8 +9,7 @@ import (
 
 // toolMemoryCapped is false: there is no per-child memory cap here. The
 // rlimits, oom_score_adj, Pdeathsig and Landlock are Linux's, and the bot is
-// deployed on Linux; other OSes are for development (Ruling 12 item 2,
-// Ruling 13).
+// deployed on Linux; other OSes are for development.
 const toolMemoryCapped = false
 
 // toolTimeLimitFlag is true: with no helper to set RLIMIT_CPU here, ffmpeg's
@@ -23,8 +22,8 @@ const toolTimeLimitFlag = true
 // unset, as every rlimit does off Linux, so a video sticker's run here is
 // bounded as a video's is, by -max_alloc and -max_pixels: its alpha is not
 // decoded here, so libvpx, which -max_pixels does not bound, never runs
-// (alphaDecoder, HC2-18a). Nor a nice level: the run's (niceOf) is
-// ignored, and the tool keeps the bot's own.
+// (alphaDecoder). Nor a nice level: the run's (niceOf) is ignored,
+// and the tool keeps the bot's own.
 func toolCommand(bin, _, _ string, _, _ int, _ uint64, args []string) (string, []string, error) {
 	if !unsandboxedAllowed() {
 		_, err := sandboxAvailable()
@@ -38,8 +37,7 @@ func toolCommand(bin, _, _ string, _, _ int, _ uint64, args []string) (string, [
 // On Windows that can be a launcher shim (Chocolatey's ffmpeg.exe is one), and
 // the real ffmpeg it started keeps running, orphaned, until it finishes on
 // its own; runTool still returns within toolWaitDelay. A Job Object would
-// close this, but it is declined, as Windows is dev-only (Ruling 12 items 5
-// and 10).
+// close this, but none is used, as Windows is dev-only.
 func setToolProcAttr(*exec.Cmd) {
 	// Nothing to set off Linux, as explained above.
 }

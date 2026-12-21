@@ -24,7 +24,7 @@ type mediaWaiter struct {
 	gone    chan struct{}  // closed when its Business connection is stopped (giveUp)
 	// goneOnce closes gone once: a waiter given up can queue itself again for
 	// its chat before it sees the signal, if the connection was enabled again
-	// meanwhile, and a second disable then finds it queued once more (S13).
+	// meanwhile, and a second disable then finds it queued once more.
 	goneOnce sync.Once
 }
 
@@ -36,7 +36,7 @@ func (w *mediaWaiter) giveUp() {
 
 // folds reports whether the media turn takes over the waiting batch p: only
 // text from its own sender, in its own thread and connection, and no one
-// else's (controller decision F2: one turn, one reply that read both).
+// else's (one turn, one reply that read both).
 func (w *mediaWaiter) folds(p *pendingIntake) bool {
 	return !p.mixed && p.from == w.from
 }
@@ -57,7 +57,7 @@ type mediaTurn struct {
 // ticket, the sequence its message joins with: so every message the load
 // brings is below the ticket, and the media joins after an unanswered
 // question history ends with, not before it, stamped as the message before
-// its slot (scoped H-B1 F1). Then it loops:
+// its slot. Then it loops:
 //
 //  1. A waiting batch that holds text from before the ticket, which the media
 //     may not take over, runs first, as a text turn of its own, registered or
@@ -77,7 +77,7 @@ type mediaTurn struct {
 // its way (joinText, landText), and the media turn waits for it; a batch
 // leaves the buffer and its turn is registered in one step (flushIntake).
 //
-// Every wait watches parent (H2): when it ends, the media turn gives up,
+// Every wait watches parent: when it ends, the media turn gives up,
 // owning nothing, and its waiter is dropped (abandonMediaWaiter), a turn
 // handed to it meanwhile ended, which hands the chat on. Giving up never
 // registers a turn, so it cannot put two on one chat. Its message is not
@@ -354,20 +354,19 @@ func (b *Bot) reserveSeq() uint64 {
 //
 // The batch it took over folds only when no unanswered message from anyone
 // else, or from another thread, lies between the ticket and the batch's
-// newest message (G3): such a message, collected behind a turn, waiting or
-// on its way, would otherwise sit inside the media turn's context. Then the
-// media joins at its ticket alone, and the batch goes back to its quiet
-// window (rebuffer), to run as its own text turn in F6 order. A batch whose
+// newest message: such a message, collected behind a turn, waiting or on its
+// way, would otherwise sit inside the media turn's context. Then the media
+// joins at its ticket alone, and the batch goes back to its quiet window
+// (rebuffer), to run as its own text turn after the media turn. A batch whose
 // media did not join goes back too. When a clear refused the media, the batch
 // goes back only if a message of it is still in memory: text its sender sent
-// after the clear (blind r5 #5); a batch the clear covered whole is dropped
-// (K5).
+// after the clear; a batch the clear covered whole is dropped.
 //
 // The message joins as its row is now (asStored), not as the turn held it
 // since its arrival: a deletion of the album's photos or caption while the
 // turn waited trimmed the row, and the tombstone that would also cut the
-// turn's copy may have expired by now (S9). A row deleted meanwhile does not
-// join.
+// turn's copy may have expired by now. A row deleted meanwhile does
+// not join.
 func (b *Bot) joinMedia(message Message, media *mediaTurn) (Message, joinOutcome) {
 	folded := media.folded
 	declined := false

@@ -11,7 +11,7 @@ import (
 
 // The bot's media HTTP: the downloads of the files users send (Telegram) and
 // the calls to ElevenLabs. Each call is bounded end to end, and so is what it
-// may bring back (H2, EXT-9): a stalled or flooding server can hold neither
+// may bring back: a stalled or flooding server can hold neither
 // a turn nor the bot's memory.
 
 const (
@@ -57,10 +57,10 @@ type mediaBudgets struct {
 	// errorBytes is how much of an error response's body is kept, for the
 	// log: ElevenLabs' validation errors are a short JSON list.
 	errorBytes int64
-	// voiceChars and voiceTimeout bound one voice reply as a whole (blind
-	// H-A #4): what of it is spoken, and how long its speech and audio sends
-	// may take in all, a redo's being a reply of its own. Past either, the
-	// rest goes out as text (speakReply).
+	// voiceChars and voiceTimeout bound one voice reply as a whole: what of
+	// it is spoken, and how long its speech and audio sends may take in all,
+	// a redo's being a reply of its own. Past either, the rest goes out as
+	// text (speakReply).
 	//
 	// 10,000 characters is one request of the default model
 	// (eleven_multilingual_v2) and at most two of any model ElevenLabs lists
@@ -133,7 +133,7 @@ func errorBody(resp *http.Response, limit int64) string {
 // transcription) says of its body, errorBody's media.errorBytes of it: the
 // body only with debug_screening, its size otherwise (shown), since a
 // provider's error can quote what it was sent, the text to speak or the
-// words it heard, and the error goes to the log (HC2-3, round 2).
+// words it heard, and the error goes to the log.
 func (b *Bot) errorBodyShown(resp *http.Response) string {
 	return shown(b.config.DebugScreening, errorBody(resp, b.media.errorBytes), 0)
 }

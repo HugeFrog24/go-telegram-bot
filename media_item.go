@@ -57,10 +57,10 @@ const (
 // one call (transcribeVoice; a video's or a sticker's sheet, rendered
 // between) takes the second check as its live func() error, asked once the
 // item is fetched and processed, just before any of it leaves the bot. An
-// upload asks it once more as its journal entry is written (uploadItemImage,
-// HC2-60), and a voice note's speech request as each attempt of it, three
-// at most (speechAttempts), starts to send the audio (transcribeVoice's
-// liveBody, HC2-61).
+// upload asks it once more as its journal entry is written
+// (uploadItemImage), and a voice note's speech request as each attempt of
+// it, three at most (speechAttempts), starts to send the audio
+// (transcribeVoice's liveBody).
 //
 // The caller holds none of the bot's locks (the speech request's body holds
 // only its own check's: liveBody): it takes chatMemoriesMu (read), then
@@ -166,9 +166,8 @@ func (b *Bot) itemDeleted(k convKey, id int) bool {
 // is for a row of no images (an arrival row, or none at all: itemDeleted):
 // its copy holds no images and no labels, which against its one-item list
 // would be misaligned, so a cut of it would go whole and owedItem would
-// read every item as deleted (scoped Task 4 r2 #8); and of the row's media
-// notes only that item's, so a cut of the copy finds no other item's note
-// astray.
+// read every item as deleted; and of the row's media notes only that
+// item's, so a cut of the copy finds no other item's note astray.
 func asItem(row Message, itemID int) Message {
 	one := row
 	one.TelegramMessageID, one.TelegramMessageIDs = itemID, []int{itemID}
@@ -183,7 +182,7 @@ func asItem(row Message, itemID int) Message {
 
 // clearStateLocked is conversation k's memory as its clears decide
 // (deletedByClear, siblingCleared): the memory if it is loaded, else one
-// holding only the clears kept while it is unloaded (keptClears, L1), none
+// holding only the clears kept while it is unloaded (keptClears), none
 // if there are none. The caller holds chatMemoriesMu.
 func (b *Bot) clearStateLocked(k convKey) *ChatMemory {
 	if mem := b.chatMemories[k]; mem != nil {
