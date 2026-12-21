@@ -634,16 +634,41 @@ func TestCitedAnswer_AStopDuringTheRunsSecondBlockSendsTheRunSoFar(t *testing.T)
 	}
 }
 
+// readMarker is an event the bot does nothing with but log: a delta for a
+// block its response never opened, which the SDK's accumulator refuses, so
+// streamMessages logs "[stream] accumulate failed" and reads on. The bot
+// reads a stream's events in order, on one goroutine, so once that line is
+// logged it has read every event before the marker.
+const readMarker = `{"type":"content_block_delta","index":99,"delta":{"type":"signature_delta","signature":"bWFyaw=="}}`
+
+// markedCitedStream is the web fetch answer held as heldCitedStream holds it,
+// after the first piece of its second text block, with a readMarker right
+// before the hold. read waits, 10 s at most, until the bot has read every
+// event up to it: the run's first block finished, its second streaming.
+func markedCitedStream(t *testing.T) (stub *anthropicStub, open, read func()) {
+	t.Helper()
+	logged := captureErrorsLocked(t)
+	events := citedFetchStream("end_turn")
+	at := eventIndex(t, events, evDelta(3, "text_delta", "text", "the farm")) + 1
+	events = slices.Insert(slices.Clone(events), at, readMarker)
+	stub, open = newGatedAnthropicStub(t, events, at+1)
+	read = func() {
+		t.Helper()
+		stub.awaitHeld(t)
+		require.Eventually(t, func() bool { return strings.Contains(logged.String(), "[stream] accumulate failed") },
+			10*time.Second, time.Millisecond, "the bot read the stream up to its marker")
+	}
+	return stub, open, read
+}
+
 // A cancel that lands while a run streams, in segments, finds nothing of the
 // run out: its blocks wait for its end, as a block's text waited for the
 // block's end before. Each does what it did with a block not yet out.
 func TestCitedAnswer_ACancelDuringTheRunFindsNothingOfItOut(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	settle := func() { time.Sleep(150 * time.Millisecond) } // the bot reads the events the stub sent
-
 	// An edit restarts the turn, which has shown nothing: the rerun answers
 	// the edited question, once, with the answer whole.
 	t.Run("an edit restarts the turn", func(t *testing.T) {
-		stub, open := heldCitedStream(t)
+		stub, open, read := markedCitedStream(t)
 		c := citedChats()[2]
 		require.False(t, c.drafts)
 		b, tg := citedBot(t, c, false, stub)
@@ -652,8 +677,7 @@ func TestCitedAnswer_ACancelDuringTheRunFindsNothingOfItOut(t *testing.T) { //NO
 			defer close(ran)
 			b.handleUpdate(context.Background(), nil, c.ask(900, "where is the farm?"))
 		}()
-		stub.awaitHeld(t)
-		settle()
+		read()
 		b.handleUpdate(context.Background(), nil, &models.Update{EditedMessage: &models.Message{
 			ID: 900, Chat: models.Chat{ID: citedAsker.ID, Type: models.ChatTypePrivate}, From: citedAsker, Text: "where is the farm, please?",
 		}})
@@ -671,7 +695,7 @@ func TestCitedAnswer_ACancelDuringTheRunFindsNothingOfItOut(t *testing.T) { //NO
 	// A /clear stops the turn: nothing of the run goes out after it, and
 	// nothing is filed.
 	t.Run("a clear stops the turn", func(t *testing.T) {
-		stub, open := heldCitedStream(t)
+		stub, open, read := markedCitedStream(t)
 		b, tg := historyTestBot(t, stub)
 		owner := &models.User{ID: 123, Username: "owner"}
 		ran := make(chan struct{})
@@ -679,8 +703,7 @@ func TestCitedAnswer_ACancelDuringTheRunFindsNothingOfItOut(t *testing.T) { //NO
 			defer close(ran)
 			b.handleUpdate(context.Background(), nil, directText(900, owner, "where is the farm?"))
 		}()
-		stub.awaitHeld(t)
-		settle()
+		read()
 		b.handleUpdate(context.Background(), nil, clearUpdate(owner.ID))
 		open()
 		await(t, ran, "the cleared turn")
@@ -693,7 +716,7 @@ func TestCitedAnswer_ACancelDuringTheRunFindsNothingOfItOut(t *testing.T) { //NO
 	// A disable of the Business connection stops the turn: nothing of the
 	// run goes out, and nothing went out to file.
 	t.Run("a disable stops the turn", func(t *testing.T) {
-		stub, open := heldCitedStream(t)
+		stub, open, read := markedCitedStream(t)
 		c := citedChats()[1]
 		b, tg := citedBot(t, c, false, stub)
 		ran := make(chan struct{})
@@ -701,8 +724,7 @@ func TestCitedAnswer_ACancelDuringTheRunFindsNothingOfItOut(t *testing.T) { //NO
 			defer close(ran)
 			b.handleUpdate(context.Background(), nil, c.ask(20, "where is the farm?"))
 		}()
-		stub.awaitHeld(t)
-		settle()
+		read()
 		b.handleUpdate(context.Background(), nil, connectionUpdate("bc1", testShopID, false))
 		open()
 		await(t, ran, "the cut-off turn")
@@ -711,4 +733,56 @@ func TestCitedAnswer_ACancelDuringTheRunFindsNothingOfItOut(t *testing.T) { //NO
 		assert.Empty(t, sentTexts(tg.sent), "nothing of the run")
 		assert.Empty(t, filedReplies(t, b, shopChat), "nothing went out, nothing is filed")
 	})
+
+	// A Business owner's hand reply stands the turn down: it has shown
+	// nothing, so it stops silently, as a turn that showed nothing always
+	// did, with no rerun; nothing of the run goes out, and the hand reply is
+	// the business's answer.
+	t.Run("a stand-down stops the turn silently", func(t *testing.T) {
+		stub, open, read := markedCitedStream(t)
+		b, tg := historyTestBot(t, stub)
+		ran := make(chan struct{})
+		go func() {
+			defer close(ran)
+			b.handleUpdate(context.Background(), nil, businessText("bc1", 80, customer, "CUSTOMER: where is the farm?"))
+		}()
+		read()
+		b.handleUpdate(context.Background(), nil, ownerText(81, "OWNER: north of the mill"))
+		open()
+		await(t, ran, "the stood-down turn")
+		waitAllIdle(t, b)
+
+		assert.Len(t, stub.requestBetas(), 1, "no rerun")
+		assert.Empty(t, sentTexts(tg.sent), "nothing of the run")
+		assert.Equal(t, []string{"CUSTOMER: where is the farm?", "OWNER: north of the mill"}, memoryIn(b, shopChat), "nothing filed")
+	})
+}
+
+// A stream that ends with no error and no message_stop, the connection
+// closed cleanly mid-response, ends its run with the blocks that finished:
+// they go out as one message and are filed, the block still streaming no
+// part of them, and no error reply follows.
+func TestCitedAnswer_AStreamEndingCleanlyMidRunSendsItsFinishedBlocks(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, cut := range []struct {
+		name, after, want string
+	}{
+		{"the run's second block streaming", evDelta(3, "text_delta", "text", "the farm"), "According to the page,"},
+		{"after the run's second block", evBlockStop(3), "According to the page, the farm is north of the mill"},
+	} {
+		for _, c := range []citedChat{citedChats()[0], citedChats()[3]} {
+			for _, notes := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s, in %s, notes %v", cut.name, c.name, notes), func(t *testing.T) {
+					events := citedFetchStream("end_turn")
+					events = slices.Clone(events[:eventIndex(t, events, cut.after)+1])
+					b, tg := citedBot(t, c, notes, newAnthropicStub(t, events))
+
+					b.handleUpdate(context.Background(), nil, c.ask(900, "where is the farm?"))
+					waitAllIdle(t, b)
+
+					assert.Equal(t, []string{cut.want}, sentTexts(tg.sent))
+					assert.Equal(t, []string{"where is the farm?", cut.want}, memoryIn(b, c.key))
+				})
+			}
+		}
+	}
 }

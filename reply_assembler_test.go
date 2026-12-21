@@ -73,7 +73,9 @@ func TestReplyAssembler_NotesOffMatchesToday(t *testing.T) { //NOSONAR go:S100 -
 
 func TestReplyAssembler_NotesOffEmptyTextIgnored(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	a, rec := newTestAssembler(false)
+	a.blockStart("text")
 	a.textDone("  \n ")
+	a.responseEnd(anthropic.BetaStopReasonEndTurn) // the run ends: only spaces, so nothing
 	assert.Empty(t, rec.segments)
 	assert.Equal(t, "", a.reply())
 }
