@@ -537,6 +537,7 @@ func TestNewBot_VideoGate(t *testing.T) { //NOSONAR go:S100 -- underscore separa
 			t.Skip("oom_score_adj is set only on Linux")
 		}
 		onPath(t)
+		allowUnsandboxedWhereNeeded(t) // as root the task cap binds no one: without a grant the version reads' helper refuses
 		stubGate(t, func() (int, error) { return 7, nil },
 			func(context.Context, string, bool) (sandboxReport, error) { return sandboxReport{ABI: 7}, nil })
 		reset()
@@ -553,6 +554,7 @@ func TestNewBot_VideoGate(t *testing.T) { //NOSONAR go:S100 -- underscore separa
 			t.Skip("the nice level is set only by the sandbox helper, on Linux")
 		}
 		onPath(t)
+		allowUnsandboxedWhereNeeded(t) // as above
 		stubGate(t, func() (int, error) { return 7, nil },
 			func(context.Context, string, bool) (sandboxReport, error) {
 				return sandboxReport{ABI: 7, OOMScoreAdj: true}, nil
