@@ -201,16 +201,45 @@ const walkWritable = " is writable by its group or others and not sticky"
 
 // D1 round 3's R3-1 (the scoped re-check's SR1): a 0700 directory of the
 // bot's beneath a sticky directory every user may write is accepted (as a
-// TMPDIR beneath /tmp is); t.TempDir() itself lies beneath os.TempDir().
+// TMPDIR beneath /tmp is). The chain is the test's own, made beneath a
+// directory whose path is accepted (acceptedTempBase), so a TMPDIR the walk
+// refuses does not decide it.
 func TestVideoTempRefused_ADirectoryBeneathAStickyOneOthersMayWriteIsAccepted(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	base := t.TempDir()
-	if info, err := os.Lstat(os.TempDir()); err == nil {
-		t.Logf("os.TempDir() %s: mode %v", os.TempDir(), info.Mode())
-	}
-	assert.NoError(t, videoTempRefused(base), "t.TempDir(), 0700, beneath os.TempDir()")
+	base := acceptedTempBase(t)
 	shared := tempDirOf(t, base, "shared", 0o777|fs.ModeSticky)
 	tmp := tempDirOf(t, shared, "tmp", 0o700)
 	assert.NoError(t, videoTempRefused(tmp), "0700 beneath 1777: accepted")
+}
+
+// acceptedTempBase returns a new directory of the test's own, 0700, whose
+// path videoTempRefused accepts: t.TempDir() when its path, beneath
+// os.TempDir(), is; else one made beneath the first of /tmp, /var/tmp and
+// /dev/shm whose path is. The walk starts at /, which no test can make, so
+// with none of them accepted the test is skipped, each one's refusal named.
+func acceptedTempBase(t *testing.T) string {
+	t.Helper()
+	base := t.TempDir()
+	err := videoTempRefused(base)
+	if err == nil {
+		return base
+	}
+	refusals := []string{err.Error()}
+	for _, dir := range []string{"/tmp", "/var/tmp", "/dev/shm"} {
+		base, err := os.MkdirTemp(dir, "video-temp-")
+		if err != nil {
+			refusals = append(refusals, err.Error())
+			continue
+		}
+		t.Cleanup(func() { assert.NoError(t, os.RemoveAll(base)) })
+		if err := videoTempRefused(base); err != nil {
+			refusals = append(refusals, err.Error())
+			continue
+		}
+		t.Logf("t.TempDir() is refused (%s): the test's directories lie beneath %s", refusals[0], dir)
+		return base
+	}
+	t.Skipf("no directory here whose path the walk accepts to make the test's beneath: %s", strings.Join(refusals, "; "))
+	return ""
 }
 
 // D1 round 3's R3-1 (SR2): a link in the middle of the path (macOS's /var
