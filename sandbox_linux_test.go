@@ -79,9 +79,11 @@ func init() {
 			}
 		}
 	}
-	// Every helper the tests start works on a thread that did not inherit
-	// Pdeathsig, so the parent-death test proves the re-arm (review Minor 3).
-	sandboxFreshThread = true
+	// A helper started with sandboxFreshThreadEnv works on a thread that did
+	// not inherit Pdeathsig, so the parent-death test, the one test that
+	// starts one, proves the re-arm (review Minor 3). Every other helper the
+	// tests start works on the main thread, as production's does.
+	sandboxFreshThread = os.Getenv(sandboxFreshThreadEnv) == "1"
 	testStandIns["tcp-dial"] = tcpDialStandIn
 	testStandIns["noseccomp-tcp-dial"] = tcpDialStandIn
 	testStandIns["sandbox-parent"] = sandboxParentStandIn
@@ -94,6 +96,11 @@ func init() {
 		testStandIns[variant+"sandbox-probe"] = sandboxProbeStandIn
 	}
 }
+
+// sandboxFreshThreadEnv, set to 1 in a helper's environment, runs it with
+// sandboxFreshThread (init): a test opts in by giving it to the helper it
+// starts (sandboxParentStandIn passes it on).
+const sandboxFreshThreadEnv = "GTB_TEST_SANDBOX_FRESH_THREAD"
 
 // requireLandlock skips the test where the kernel (or a seccomp profile)
 // offers no Landlock that counts as a sandbox (ABI minSandboxABI or later),
@@ -524,6 +531,9 @@ func sandboxParentStandIn(args []string) int {
 	unsandboxedGrants.Add(1) // only matters where there is no Landlock: the helper uses it whenever it can
 	cmd, err := newToolCmd(context.Background(), args[0], args[1], "", toolMemoryLimit, args[2:])
 	if err == nil {
+		if v, ok := os.LookupEnv(sandboxFreshThreadEnv); ok {
+			cmd.Env = append(cmd.Env, sandboxFreshThreadEnv+"="+v) // the test's opt-in, to the helper
+		}
 		err = cmd.Start()
 	}
 	if err != nil {
@@ -1427,7 +1437,9 @@ func TestMediaSandbox_ExecFailsCleanly(t *testing.T) { //NOSONAR go:S100 -- unde
 }
 
 // When the bot dies, the sandboxed tool dies with it: the helper re-arms
-// Pdeathsig on the thread that execs (Ruling 14 note 2).
+// Pdeathsig on the thread that execs (Ruling 14 note 2). The helper here
+// works on a fresh thread (sandboxFreshThreadEnv), which did not inherit the
+// signal, so only the re-arm keeps it.
 func TestMediaSandbox_ParentDeath(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	sleep, err := lookupTool("sleep")
 	require.NoError(t, err)
@@ -1435,7 +1447,7 @@ func TestMediaSandbox_ParentDeath(t *testing.T) { //NOSONAR go:S100 -- underscor
 	require.NoError(t, err)
 	parent := exec.Command(exe, sleep, inputDir(t), "300") // #nosec G204 -- the test binary
 	parent.Args[0] = "sandbox-parent"
-	parent.Env = []string{"PATH=" + os.Getenv("PATH")}
+	parent.Env = []string{"PATH=" + os.Getenv("PATH"), sandboxFreshThreadEnv + "=1"} // the helper off the thread with the inherited Pdeathsig
 	stdout, err := parent.StdoutPipe()
 	require.NoError(t, err)
 	var stderr bytes.Buffer
