@@ -6,7 +6,7 @@ import (
 	"github.com/go-telegram/bot/models"
 )
 
-// A customer's voice note in a Business chat (HC2-66): answered only with
+// A customer's voice note in a Business chat: answered only with
 // business.voice_notes on, and then only up to a cap. Telegram's Voice.Duration
 // is the length its sender's client states, so the cap holds against the
 // bytes too: a note stated longer than businessVoiceMaxLength, or larger
@@ -20,16 +20,15 @@ const (
 )
 
 // The notices a customer's voice note can get in a Business chat: with
-// business.voice_notes off, and over the cap with it on. The second is the
-// controller's wording, which the owner has yet to confirm: it is written
-// here alone.
+// business.voice_notes off, and over the cap with it on. The second's
+// wording is provisional: it is written here alone.
 const (
 	voiceOffInBusiness = "I can't listen to voice messages here. Please type your message."
 	voiceTooLong       = "That voice message is too long for me. Please keep it under 2 minutes, or type your message."
 )
 
 // voiceAllowed reports whether a voice note userID sent in the chat to is
-// answered: in a Business chat, where every sender is a customer (T8), when
+// answered: in a Business chat, where every sender is a customer, when
 // business.voice_notes is on; elsewhere, when the sender has the tts:use
 // scope.
 func (b *Bot) voiceAllowed(to replyTarget, userID int64) bool {

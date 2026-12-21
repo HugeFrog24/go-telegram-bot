@@ -30,12 +30,10 @@ const (
 // storing anything of them, and the items of an album the rate limit
 // refused at its flush, for a tombstone's life (noteRefused). A deletion
 // that names one of them is the bot's own, or of a message that was never a
-// reply: it takes no possibly delivered reply (blind H-A r3 #4, ruling R-f,
-// scoped H-B1 M6).
-// The tables are bounded apart, so refusals in more chats than one holds
-// push out only other refusals, never a chat's own ids (blind H-B1 r2 #5).
-// Guarded by mu, which nothing else is taken under: it may be taken under
-// any other lock.
+// reply: it takes no possibly delivered reply. The tables are bounded
+// apart, so refusals in more chats than one holds push out only other
+// refusals, never a chat's own ids. Guarded by mu, which nothing else is
+// taken under: it may be taken under any other lock.
 type ownMessages struct {
 	mu      sync.Mutex
 	chats   chatTable[[]int]
@@ -119,11 +117,11 @@ func (b *Bot) noteOwnMessages(to replyTarget, ids ...int) {
 // or by their tombstone as they are filed. All but those gone names: a
 // message a row stood for that the deletion did not name stays on screen
 // with no row standing for it, and a deletion of it later takes no
-// possibly delivered reply (R3-1). A nil gone names none. A notice's row
-// that does not record what it went out as yet stands for what its
-// registration holds (noticeSentIDs: each message from the moment its send
-// returned, I-7). The customer's rows and the owner's are not the bot's
-// own, and nothing in a chat that is no Business chat is noted.
+// possibly delivered reply. A nil gone names none. A notice's row that
+// does not record what it went out as yet stands for what its registration
+// holds (noticeSentIDs: each message from the moment its send returned).
+// The customer's rows and the owner's are not the bot's own, and nothing
+// in a chat that is no Business chat is noted.
 func (b *Bot) noteOwnTaken(rows []Message, gone map[int]bool) {
 	for _, row := range rows {
 		if row.IsUser || ownerSide(row) {
@@ -166,8 +164,8 @@ func (o *ownMessages) note(c tombstoneChat, ids []int) {
 // command limit, a command for another bot), or, the items of an album the
 // rate limit refused at its flush, before its row, stored as it arrived,
 // goes for good (admitAtFlush). No row stands for them, but a customer's
-// deletion of one is not of a message the bot knows nothing of (scoped
-// H-B1 M6). None outside a Business chat, where no unplaced deletion is
+// deletion of one is not of a message the bot knows nothing of. None
+// outside a Business chat, where no unplaced deletion is
 // applied. The newest ownMessagesPerChat are kept a chat, in at most
 // ownMessageChats chats.
 func (b *Bot) noteRefused(to replyTarget, ids ...int) {
@@ -192,9 +190,9 @@ func (b *Bot) noteRefused(to replyTarget, ids ...int) {
 
 // notOwn is ids without those noted as the bot's own in conversation k's
 // chat (noteOwnMessages), those the reply of k's running turn has gone out
-// as so far, not filed yet (runningSentIDs, R2-6), those its notices have
-// gone out as that their rows do not record yet (noticeSentIDs, I-7), and
-// those it refused there within tombstoneTTL (noteRefused).
+// as so far, not filed yet (runningSentIDs), those its notices have gone
+// out as that their rows do not record yet (noticeSentIDs), and those it
+// refused there within tombstoneTTL (noteRefused).
 func (b *Bot) notOwn(k convKey, ids []int) []int {
 	sent := append(b.runningSentIDs(k), b.noticeSentIDs(k, 0)...) // read apart, before o.mu: no other lock is taken under that one
 	o := &b.ownMessages
@@ -215,11 +213,11 @@ func (b *Bot) notOwn(k convKey, ids []int) []int {
 
 // runningSentIDs is the messages the reply of conversation k's running turn
 // has gone out as so far (noteSent), those of the part still being sent
-// with them, each from the moment its send returned (noteSending, R3-2), a
-// copy read under turnsMu, nil when no turn runs there: a deletion of one
-// is the bot's own, not of a reply it holds no row of. Once the reply is
-// filed its row stands for them; a part deleted before then still takes the
-// reply as it is filed (its tombstone, discardIfDeleted).
+// with them, each from the moment its send returned (noteSending), a copy
+// read under turnsMu, nil when no turn runs there: a deletion of one is the
+// bot's own, not of a reply it holds no row of. Once the reply is filed its
+// row stands for them; a part deleted before then still takes the reply as
+// it is filed (its tombstone, discardIfDeleted).
 func (b *Bot) runningSentIDs(k convKey) []int {
 	b.turnsMu.Lock()
 	defer b.turnsMu.Unlock()

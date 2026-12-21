@@ -44,8 +44,7 @@ const connUpdateReorderWindow = 10 * time.Minute
 // (mayConnect) it keeps an entry and a logged refusal of: anyone can connect
 // the bot to their business account, as often as they like. Past it, the
 // oldest are dropped; an update through one is looked up and refused again.
-// The entries of users it may serve, whatever they say, are never dropped
-// (R15).
+// The entries of users it may serve, whatever they say, are never dropped.
 const strangerConnCap = 1024
 
 // connFrom is the entry for a connection Telegram described.
@@ -64,10 +63,10 @@ func (c businessConn) canReply() bool { return c.enabled && c.rights.CanReply }
 // and its user is one the bot may serve (mayConnect).
 func (b *Bot) serves(c businessConn) bool { return c.canReply() && b.mayConnect(c.userID) }
 
-// Connection lookups (R11): at most businessLookupAttempts calls, the first
-// retry businessLookupBackoff after the first failure and each later one
-// twice as long after the one before, a 429 waited out for its retry_after,
-// and no wait that would end past businessLookupBudget from the first call.
+// Connection lookups: at most businessLookupAttempts calls, the first retry
+// businessLookupBackoff after the first failure and each later one twice as
+// long after the one before, a 429 waited out for its retry_after, and no
+// wait that would end past businessLookupBudget from the first call.
 const (
 	businessLookupAttempts = 3
 	businessLookupBackoff  = 500 * time.Millisecond
@@ -86,7 +85,7 @@ const (
 // that started it and bounded by businessLookupBudget: that caller leaving
 // (its update's context ended) ends only its own wait, not the lookup every
 // other caller joined. A panic inside the lookup, on the goroutine DoChan
-// runs it on, which no recoverPanic covers, fails it like an error (S13).
+// runs it on, which no recoverPanic covers, fails it like an error.
 func (b *Bot) businessConnection(ctx context.Context, id string, maxAge time.Duration) (businessConn, error) {
 	if entry, ok := b.cachedBusinessConn(id, maxAge); ok {
 		return entry, nil
@@ -205,7 +204,7 @@ func (b *Bot) putBusinessConnLocked(id string, entry businessConn) businessConn 
 	b.businessConnSeq++
 	entry.seq = b.businessConnSeq
 	b.businessConns[id] = entry
-	b.peers.set(b, id, entry.userID, b.serves(entry)) // the process's peers (L6): served, or no longer
+	b.peers.set(b, id, entry.userID, b.serves(entry)) // the process's peers: served, or no longer
 	if !b.mayConnect(entry.userID) {
 		b.businessStrangers = append(b.businessStrangers, id)
 		for len(b.businessStrangers) > strangerConnCap {
@@ -222,7 +221,7 @@ func (b *Bot) putBusinessConnLocked(id string, entry businessConn) businessConn 
 // says of connection id, and returns the cached entry and whether the update
 // applied. Updates of one batch are handled concurrently, so one can come
 // after a newer one: an update numbered below the one the entry came from is
-// stale and changes nothing, within connUpdateReorderWindow of it (R7).
+// stale and changes nothing, within connUpdateReorderWindow of it.
 func (b *Bot) applyConnectionUpdate(id string, entry businessConn, updateID int64) (businessConn, bool) {
 	b.businessConnsMu.Lock()
 	defer b.businessConnsMu.Unlock()
@@ -238,7 +237,7 @@ func (b *Bot) applyConnectionUpdate(id string, entry businessConn, updateID int6
 // ask Telegram again, as the rights may have changed mid-turn. It changes
 // nothing else the bot knows of it: whether it is enabled, its rights and
 // its order stay, so a forget can never serve a connection an update
-// stopped, nor let a stale lookup win over that update (R7).
+// stopped, nor let a stale lookup win over that update.
 func (b *Bot) forgetBusinessRights(connectionID string) {
 	b.businessConnsMu.Lock()
 	defer b.businessConnsMu.Unlock()
@@ -264,8 +263,7 @@ func (b *Bot) businessNotesAllowed(ctx context.Context, connectionID string) boo
 }
 
 // mayConnect reports whether the bot serves Business connections the user
-// makes: its owner, and the users in business.allowed_connection_users
-// (user decision B8).
+// makes: its owner, and the users in business.allowed_connection_users.
 func (b *Bot) mayConnect(userID int64) bool {
 	if userID != 0 && userID == b.config.OwnerTelegramID {
 		return true
@@ -274,7 +272,7 @@ func (b *Bot) mayConnect(userID int64) bool {
 }
 
 // standsDownForOwner reports whether the business owner's hand reply stands
-// the bot down (D1): unless business.answer_after_owner_reply is set.
+// the bot down: unless business.answer_after_owner_reply is set.
 func (b *Bot) standsDownForOwner() bool {
 	return b.config.Business == nil || !b.config.Business.AnswerAfterOwnerReply
 }
@@ -330,10 +328,10 @@ func (b *Bot) logRefusedOnce(id string, userID int64) {
 // the one the entry came from changes nothing (applyConnectionUpdate).
 //
 // The bot handles these updates one at a time, each from its apply through
-// its stop (connUpdatesMu, HC2-65): an enable that comes while a disable's
-// stop runs is applied once that stop is done, so the stop cuts short
-// nothing the enable lets in. handleUpdate calls it on its update's own
-// goroutine, under no lock; the wait holds up no update but the bot's other
+// its stop (connUpdatesMu): an enable that comes while a disable's stop
+// runs is applied once that stop is done, so the stop cuts short nothing
+// the enable lets in. handleUpdate calls it on its update's own goroutine,
+// under no lock; the wait holds up no update but the bot's other
 // business_connection updates.
 func (b *Bot) handleBusinessConnection(conn *models.BusinessConnection, updateID int64) {
 	b.connUpdatesMu.Lock()
@@ -365,20 +363,20 @@ func (b *Bot) sentByThisBot(message *models.Message) bool {
 func ownerSide(m Message) bool { return !m.IsUser && m.UserRole == roleBusinessOwner }
 
 // recordOwnerMessage keeps a message the business account sent its customer
-// (from) in a Business chat as the business side of the conversation (user
-// decision B9): an assistant-side entry, in order, so later replies know what
-// the owner said. It is never answered, starts no turn and is no customer
-// message for coverage: it is not a user message (answerable), and a text
-// turn's request ends before it if it is last (readForTurn). The model sees
-// it as its own side, as the customer sees the bot's replies and the owner's
-// messages alike come from the business account; the API combines it with an
-// adjacent reply. Text, a caption or a sticker's emoji are kept; other media
-// the bot does not read is stored aside, and so is a bot command the owner
-// typed (R12): it is meant for a bot, not the customer, and is never run.
+// (from) in a Business chat as the business side of the conversation: an
+// assistant-side entry, in order, so later replies know what the owner said.
+// It is never answered, starts no turn and is no customer message for
+// coverage: it is not a user message (answerable), and a text turn's request
+// ends before it if it is last (readForTurn). The model sees it as its own
+// side, as the customer sees the bot's replies and the owner's messages alike
+// come from the business account; the API combines it with an adjacent reply.
+// Text, a caption or a sticker's emoji are kept; other media the bot does not
+// read is stored aside, and so is a bot command the owner typed: it is meant
+// for a bot, not the customer, and is never run.
 func (b *Bot) recordOwnerMessage(ctx context.Context, message *models.Message, to replyTarget, from profile) {
 	// A reply the owner typed by hand (not an automatic away or greeting
 	// message, another bot's, or a bot command) answers what the customer
-	// sent before it (D1).
+	// sent before it.
 	hand := message.SenderBusinessBot == nil && !message.IsFromOffline && !startsWithCommand(message) && message.ID > 0
 	row, text, ok := b.storeBusinessSide(message, to, from, roleBusinessOwner, false, hand)
 	if !ok {
@@ -395,7 +393,7 @@ func (b *Bot) recordOwnerMessage(ctx context.Context, message *models.Message, t
 
 // recordChannelMessage keeps a message a channel sends in its
 // direct-messages chat (sender_chat is the channel: an admin replying on its
-// behalf) as the channel's side of that user's conversation (S11), as
+// behalf) as the channel's side of that user's conversation, as
 // recordOwnerMessage keeps a business owner's: context for later replies,
 // never answered, and a bot command in it stays aside. It does not stand the
 // bot down: business.answer_after_owner_reply is for Business chats.
@@ -408,16 +406,16 @@ func (b *Bot) recordChannelMessage(message *models.Message, to replyTarget, from
 }
 
 // ownerAnswered applies the business owner's hand reply, Telegram message
-// handReply, in conversation k (user decision D1): it answers every message
-// the customer sent before it, by Telegram's message ids, which grow in a
-// chat, whatever order the bot handles them in (S4); the bot stands down on
-// them. A message sent after the reply is left alone, even one the bot
-// handled before it. The owner's own message joins afterwards.
+// handReply, in conversation k: it answers every message the customer sent
+// before it, by Telegram's message ids, which grow in a chat, whatever
+// order the bot handles them in; the bot stands down on them. A message
+// sent after the reply is left alone, even one the bot handled before it.
+// The owner's own message joins afterwards.
 //
 // A deletion of the reply handled before this left its tombstone: the reply
-// then stands no one down (R1). One handled while this runs, which may have
-// looked for the messages the reply answered before they were marked,
-// is applied again once they are (D5, restoreIfHandReplyGone).
+// then stands no one down. One handled while this runs, which may have
+// looked for the messages the reply answered before they were marked, is
+// applied again once they are (restoreIfHandReplyGone).
 func (b *Bot) ownerAnswered(ctx context.Context, k convKey, handReply int) {
 	stood, ok := b.standDown(k, handReply)
 	if !ok {
@@ -428,21 +426,20 @@ func (b *Bot) ownerAnswered(ctx context.Context, k convKey, handReply int) {
 }
 
 // restoreIfHandReplyGone undoes what the business owner's hand reply
-// handReply in conversation k answered (handRepliesDeleted, D5) if the
-// reply is gone by now, once that was marked on the rows (markStoodDown): a
-// deletion of the reply handled meanwhile looked for those rows before they
-// were marked, and found none to restore (scoped r3 F1). The reply is gone
-// when a deletion left its tombstone, or its row is no longer there, which
-// holds too once its tombstone expired, or when no tombstone was laid.
-// Its lookup (servesNow) answers from a cached entry whatever ctx says, and
-// one that ctx ends (no entry cached, the bot stopping) may count as not
-// served, or, its answer ready as ctx ends, answer all the same
-// (businessConnection's select takes either); either way a stop is read
-// where the turn would start (answerRestored), so none starts once ctx has
-// ended. ctx is its
-// caller's: an update's (ownerAnswered), the restoration's whose cover was
-// deleted meanwhile (handRepliesDeleted: the tick's or an update's), or
-// the bot's run (join: runContext), each of which ends as the bot stops.
+// handReply in conversation k answered (handRepliesDeleted) if the reply is
+// gone by now, once that was marked on the rows (markStoodDown): a deletion
+// of the reply handled meanwhile looked for those rows before they were
+// marked, and found none to restore. The reply is gone when a deletion left
+// its tombstone, or its row is no longer there, which holds too once its
+// tombstone expired, or when no tombstone was laid. Its lookup (servesNow)
+// answers from a cached entry whatever ctx says, and one that ctx ends (no
+// entry cached, the bot stopping) may count as not served, or, its answer
+// ready as ctx ends, answer all the same (businessConnection's select takes
+// either); either way a stop is read where the turn would start
+// (answerRestored), so none starts once ctx has ended. ctx is its caller's:
+// an update's (ownerAnswered), the restoration's whose cover was deleted
+// meanwhile (handRepliesDeleted: the tick's or an update's), or the bot's
+// run (join: runContext), each of which ends as the bot stops.
 func (b *Bot) restoreIfHandReplyGone(ctx context.Context, k convKey, handReply int) {
 	if b.handReplyGone(k, handReply) {
 		served, _ := b.servesNow(ctx, k)
@@ -489,7 +486,7 @@ func (b *Bot) standDown(k convKey, handReply int) (stood []uint, ok bool) {
 	if b.buried(k, handReply) {
 		return nil, false
 	}
-	mem := b.chatMemoryLocked(k) // loaded here: no eviction since the handler's load loses it (M6)
+	mem := b.chatMemoryLocked(k) // loaded here: no eviction since the handler's load loses it
 	mem.handReplyID = max(mem.handReplyID, handReply)
 	answered := mem.answeredThrough.Load()
 	b.turnsMu.Lock() // chatMemoriesMu, then turnsMu
@@ -498,7 +495,7 @@ func (b *Bot) standDown(k convKey, handReply int) (stood []uint, ok bool) {
 	for i, m := range mem.Messages {
 		// A media turn's own message joins with its ticket, which can be
 		// below what replies answered while it waited: until the turn shows
-		// its answer, which answers it, as its reply, filed, does (I3).
+		// its answer, which answers it, as its reply, filed, does.
 		own := running != nil && running.mediaSeq != 0 && running.mediaSeq == m.Seq && !running.shown
 		if !answerable(m) || m.ID == 0 || (m.Seq <= answered && !own) {
 			continue
@@ -553,35 +550,33 @@ func (b *Bot) standDownTurnLocked(k convKey, mem *ChatMemory, running *chatTurn)
 }
 
 // handRepliesDeleted undoes the stand-down of the business owner's hand
-// replies with these Telegram ids in conversation k, which a deletion took
-// (user decision D5): the customer messages they alone answered are
-// unanswered again, in memory and in their rows, and the bot answers them;
-// one memory's window trimmed, and not aside, is taken back in its row
-// alone, and left there unanswered, outside the window, as the log line's
-// count leaves it out (I-9). A message a hand reply still there answers too
-// (one sent after it) stays answered, by that reply now. A message a reply
-// of the bot's answered is no stood-down message any more (fileReply):
-// nothing is answered twice (I3), but for a reply of the bot's that went
-// out and was not recorded (its record's write failing, or the bot exiting
-// as it went out), which marks nothing: a message it answered that stood
-// down stays so, and is answered again here.
+// replies with these Telegram ids in conversation k, which a deletion took:
+// the customer messages they alone answered are unanswered again, in memory
+// and in their rows, and the bot answers them; one memory's window trimmed,
+// and not aside, is taken back in its row alone, and left there unanswered,
+// outside the window, as the log line's count leaves it out. A message a
+// hand reply still there answers too (one sent after it) stays answered, by
+// that reply now. A message a reply of the bot's answered is no stood-down
+// message any more (fileReply): nothing is answered twice, but for a reply
+// of the bot's that went out and was not recorded (its record's write
+// failing, or the bot exiting as it went out), which marks nothing: a
+// message it answered that stood down stays so, and is answered again here.
 // One no reply of the bot's answered, though one came after it (a turn that
-// read it as answered by hand), joins again after that reply, as one
-// handled after the hand reply does (D5, strict reading). A message handled
-// after the reply, which never joined (placeJoining), joins now, a photo
-// with the uploads it kept (handlePhotoMessage). It is safe to run twice for
-// one reply.
+// read it as answered by hand), joins again after that reply, as one handled
+// after the hand reply does. A message handled after the reply, which never
+// joined (placeJoining), joins now, a photo with the uploads it kept
+// (handlePhotoMessage). It is safe to run twice for one reply.
 //
 // What it restores waits for an answer whatever the bot knows of the
 // connection; the bot answers it now only through a connection it knows it
 // serves (served: the deletion's own lookup, or servesNow), never through
-// one it could not look up or no longer serves (blind r3 F3).
+// one it could not look up or no longer serves.
 //
 // When either of its reads fails (the hand replies kept, or the messages
 // the deleted ones answered), it changes nothing, and keeps handReplies
 // for the tidy tick to try again (handReplyRetries, retryHandReplies),
-// which runs all of this again, both reads included (HC2-57). That is kept
-// in memory only: a restart before the retry leaves what they answered
+// which runs all of this again, both reads included. That is kept in
+// memory only: a restart before the retry leaves what they answered
 // stood down.
 func (b *Bot) handRepliesDeleted(ctx context.Context, k convKey, handReplies []int, served bool) {
 	if len(handReplies) == 0 {
@@ -596,7 +591,7 @@ func (b *Bot) handRepliesDeleted(ctx context.Context, k convKey, handReplies []i
 	if err := b.db.Model(&Message{}).Where(scope, args...).Where("hand_reply = ?", true).
 		Pluck("telegram_message_id", &kept).Error; err != nil {
 		ErrorLogger.Printf("[%s] reading the owner's hand replies in chat %v: %v", b.config.ID, k, err)
-		b.handReplyRetries.add(k, handReplies) // the tidy tick tries again (HC2-57)
+		b.handReplyRetries.add(k, handReplies) // the tidy tick tries again
 		return
 	}
 	kept = slices.DeleteFunc(kept, func(id int) bool { return gone[id] || b.buried(k, id) })
@@ -609,11 +604,11 @@ func (b *Bot) handRepliesDeleted(ctx context.Context, k convKey, handReplies []i
 	}
 	b.getOrCreateChatMemory(k) // after a restart too: what it answers waits there
 	var rows []Message
-	for chunk := range slices.Chunk(handReplies, deletionChunk) { // a deletion can name any number (S3)
+	for chunk := range slices.Chunk(handReplies, deletionChunk) { // a deletion can name any number
 		var found []Message
 		if err := b.db.Where(scope, args...).Where("stood_down_by IN ?", chunk).Find(&found).Error; err != nil {
 			ErrorLogger.Printf("[%s] reading the messages the owner's deleted hand reply answered in chat %v: %v", b.config.ID, k, err)
-			b.handReplyRetries.add(k, handReplies) // the tidy tick tries again (HC2-57)
+			b.handReplyRetries.add(k, handReplies) // the tidy tick tries again
 			return
 		}
 		rows = append(rows, found...)
@@ -652,7 +647,7 @@ func (b *Bot) handRepliesDeleted(ctx context.Context, k convKey, handReplies []i
 	// What comes back to be answered: restored to memory, or rejoined. A
 	// row taken back that memory does not hold and that is not aside (a
 	// question memory's window trimmed) is left unanswered in its row,
-	// outside the window, as before, and is not counted (I-9).
+	// outside the window, as before, and is not counted.
 	if n := len(restored) + len(rejoin); n > 0 {
 		InfoLogger.Printf("[%s] %d message(s) in chat %v are unanswered again: the owner's hand reply that answered them was deleted (by either side)",
 			b.config.ID, n, k)
@@ -661,7 +656,7 @@ func (b *Bot) handRepliesDeleted(ctx context.Context, k convKey, handReplies []i
 	// A cover deleted meanwhile, whose own deletion read the rows it answers
 	// before they were marked by it, is applied again, as after a
 	// stand-down's mark (restoreIfHandReplyGone): no message stands down by a
-	// deleted reply (r5 stress finding).
+	// deleted reply.
 	for by := range covers {
 		b.restoreIfHandReplyGone(ctx, k, by)
 	}
@@ -681,10 +676,9 @@ const handReplyRetriesPerTick = 8
 // until a tidy tick tries them again (retryHandReplies), a conversation's
 // merged into one entry, with no cap: they arise only from failed reads.
 // In memory only: a restart drops them, and what they answered stays
-// stood down (HC2-57). Guarded by mu, a leaf. after is the conversation a
-// tick tried last, so the next goes on from the one after it
-// (compareConvs order, around), and none waits behind others whose reads
-// keep failing.
+// stood down. Guarded by mu, a leaf. after is the conversation a tick
+// tried last, so the next goes on from the one after it (compareConvs
+// order, around), and none waits behind others whose reads keep failing.
 type handReplyRetries struct {
 	mu    sync.Mutex
 	ids   map[convKey]map[int]bool
@@ -767,13 +761,12 @@ func (b *Bot) retryHandReplies(ctx context.Context) {
 // running turn did not read it as answered by hand; otherwise (again) it
 // must join again after them with a fresh sequence, or a reply that did not
 // answer it would count as having done so: one of the bot's that came after
-// it (D5, strict reading), or its own media turn's, stopped once it stood
-// down, whose ticket was below what other replies answered meanwhile
-// (scoped r3 F5). held is every message they answered that memory holds, by
-// row id. The conversation's boundary is the newest hand reply kept; one
-// that became the boundary after kept, sorted, was read (stored meanwhile)
-// is added to kept, which cover reads, as it answers what was sent before it
-// too (scoped r4 N1c).
+// it, or its own media turn's, stopped once it stood down, whose ticket was
+// below what other replies answered meanwhile. held is every message they
+// answered that memory holds, by row id. The conversation's boundary is the
+// newest hand reply kept; one that became the boundary after kept, sorted,
+// was read (stored meanwhile) is added to kept, which cover reads, as it
+// answers what was sent before it too.
 func (b *Bot) restoreStoodDown(k convKey, gone map[int]bool, kept *[]int, cover func(Message) int) (restored, again []Message, held map[uint]bool) {
 	b.chatMemoriesMu.Lock()
 	defer b.chatMemoriesMu.Unlock()
@@ -826,28 +819,25 @@ func (b *Bot) restoreStoodDown(k convKey, gone map[int]bool, kept *[]int, cover 
 // them through a connection the bot cannot tell it serves, and the next
 // turn there reads them, as messages it has to answer.
 //
-// Nor does one run once ctx has ended (the bot stopping: HC2-51): it is
-// read here, where the turn would start, for every caller, so a stop that
-// lands during the restoration's reads and writes holds the turn back too
-// (the blind F1b review's P4), and so does one before a cover's
-// restoration (restoreIfHandReplyGone), whose lookup answers from a cached
-// entry whatever ctx says (scoped F1b S1), and may count one that ctx ends
-// as not served, or answer it all the same (businessConnection: the blind
-// F1b round 3 review's I1). Each caller's ctx ends only as the bot stops:
-// the tick's, for a payment's restoration and its retry
-// (handRepliesDeletedLater), and an update's, for the Business deletion's
-// handler and an owner's hand reply
+// Nor does one run once ctx has ended (the bot stopping): it is read here,
+// where the turn would start, for every caller, so a stop that lands during
+// the restoration's reads and writes holds the turn back too, and so does
+// one before a cover's restoration (restoreIfHandReplyGone), whose lookup
+// answers from a cached entry whatever ctx says, and may count one that ctx
+// ends as not served, or answer it all the same (businessConnection). Each
+// caller's ctx ends only as the bot stops: the tick's, for a payment's
+// restoration and its retry (handRepliesDeletedLater), and an update's, for
+// the Business deletion's handler and an owner's hand reply
 // (ownerAnswered), are both Start's, which go-telegram hands every handler
 // as it is; and a join a hand reply refuses restores what that reply
 // answered, if it is gone, on the bot's run, Start's context too (join:
 // runContext), so a stop holds that turn back as well, whether the join is
-// an update's handler still at work after it (which the stop does not
-// wait for) or a rejoin here (the blind F1b round 2 review's N1). What
-// they restore is written all the same, and waits for the next turn
-// there. A stop that lands after this read lets the turn start, and the
-// stop cuts it short as it does any turn: once its context has ended, its
-// model call fails, making no request if none had gone out yet, and its
-// error reply (an apology) is not sent.
+// an update's handler still at work after it (which the stop does not wait
+// for) or a rejoin here. What they restore is written all the same, and
+// waits for the next turn there. A stop that lands after this read lets the
+// turn start, and the stop cuts it short as it does any turn: once its
+// context has ended, its model call fails, making no request if none had
+// gone out yet, and its error reply (an apology) is not sent.
 func (b *Bot) answerRestored(ctx context.Context, k convKey, restored, rejoin []Message, served bool) {
 	var onWay []uint64
 	defer func() {
@@ -871,7 +861,7 @@ func (b *Bot) answerRestored(ctx context.Context, k convKey, restored, rejoin []
 			b.config.ID, len(restored), k, k.businessConnectionID)
 		return
 	}
-	if ctx.Err() != nil { // the bot stopping, for every caller (HC2-51, scoped F1b S1)
+	if ctx.Err() != nil { // the bot stopping, for every caller
 		InfoLogger.Printf("[%s] %d message(s) in chat %v wait for an answer: the bot is stopping, so it starts no turn for them",
 			b.config.ID, len(restored), k)
 		return
@@ -912,10 +902,10 @@ func leftToAnswer(mem *ChatMemory, from, to uint64) (first, last uint64) {
 
 // storeBusinessSide stores, aside, a Business message that is context only:
 // the owner's (isUser false) or another served business's (isUser true),
-// as role; handReply marks an owner's hand reply (D1). Text, a caption or a
+// as role; handReply marks an owner's hand reply. Text, a caption or a
 // sticker's emoji are what it says. It reports false when the message goes
-// no further: its store failed, a deletion of it came first (R1), a /clear
-// covers it (S12), or it is a bot command (R12), which stays aside.
+// no further: its store failed, a deletion of it came first, a /clear
+// covers it, or it is a bot command, which stays aside.
 func (b *Bot) storeBusinessSide(message *models.Message, to replyTarget, from profile, role string, isUser, handReply bool) (Message, string, bool) {
 	text := message.Text
 	if text == "" {
@@ -937,7 +927,7 @@ func (b *Bot) storeBusinessSide(message *models.Message, to replyTarget, from pr
 		return Message{}, "", false
 	}
 	if _, deleted := b.discardIfGone(row); deleted {
-		return Message{}, "", false // deleted before it was stored (R1), or cleared (S12)
+		return Message{}, "", false // deleted before it was stored, or cleared
 	}
 	if startsWithCommand(message) {
 		return Message{}, "", false // a command: it stays aside, and answers nothing
@@ -946,14 +936,13 @@ func (b *Bot) storeBusinessSide(message *models.Message, to replyTarget, from pr
 }
 
 // peerBusiness reports whether sender, writing in a Business chat of
-// connection conn, is another business a bot of the process serves (R4):
-// the user of another connection this bot, or another of the process's
-// (peerRegistry, blind B r2 #7), knows it serves. Answering them would have
-// the bots talk to themselves: a reply through conn reaches the other
-// connection as conn's business writing to them, which would be answered in
-// turn, and so on. The bot's owner is one only so (user decision D6): with
-// their own business connected and served; otherwise they are a customer
-// like any other, and are answered.
+// connection conn, is another business a bot of the process serves: the
+// user of another connection this bot, or another of the process's
+// (peerRegistry), knows it serves. Answering them would have the bots talk
+// to themselves: a reply through conn reaches the other connection as
+// conn's business writing to them, which would be answered in turn, and so
+// on. The bot's owner is one only so: with their own business connected and
+// served; otherwise they are a customer like any other, and are answered.
 func (b *Bot) peerBusiness(sender int64, conn string) bool {
 	return b.peers.peer(b, sender, conn)
 }
@@ -1001,13 +990,13 @@ func (b *Bot) connectionStopped(id string) bool {
 }
 
 // stopConnection stops all of the bot's work through Business connection
-// id, which it no longer serves (B10, R6), in one step under turnsMu, then
+// id, which it no longer serves, in one step under turnsMu, then
 // intakeBuffersMu:
 //
 //   - each running turn of its conversations ends, sending nothing more, as
 //     one a /clear stopped does, and the work collected behind it is
 //     dropped, behind a turn a clear stopped before too; what of its reply
-//     went out before is filed all the same (disabled, ruling R-a);
+//     went out before is filed all the same (disabled);
 //   - its media turns waiting for their chat give up, each deleting its
 //     uploads (beginMediaTurn);
 //   - its waiting batches are dropped;
@@ -1062,7 +1051,7 @@ func (b *Bot) stopConnection(id string) {
 	}()
 	// The deletions handled while an album arrived that its row did not
 	// name yet left their tombstones: they apply to the row aside, as the
-	// album's flush would have applied them (blind r4 #2).
+	// album's flush would have applied them.
 	for _, row := range b.dropAlbumsOf(id) {
 		b.discardIfDeleted(row)
 	}
@@ -1072,7 +1061,7 @@ func (b *Bot) stopConnection(id string) {
 // connection id, under albumBuffersMu, and returns the rows of those stored.
 // One whose row is still being stored is marked so: its store applies the
 // deletions to the row once it is there (storeFirstItem). Their holds are
-// released once the lock is (M1).
+// released once the lock is.
 func (b *Bot) dropAlbumsOf(id string) (rows []Message) {
 	var releases []func()
 	defer func() {
@@ -1094,7 +1083,7 @@ func (b *Bot) dropAlbumsOf(id string) (rows []Message) {
 		} else if album.storing != nil && !closed(album.storing) {
 			album.dropped = true
 		}
-		releases = append(releases, album.release) // its conversation's hold (L1)
+		releases = append(releases, album.release) // its conversation's hold
 		delete(b.albumBuffers, key)
 		InfoLogger.Printf("[%s] album in chat %v dropped: its business connection was disabled", b.config.ID, key.conv)
 	}
@@ -1104,7 +1093,7 @@ func (b *Bot) dropAlbumsOf(id string) (rows []Message) {
 // connectionWork is ctx, cancelled too once Business connection id is
 // stopped (stopConnection), for work through it that holds no lock the stop
 // takes while it runs: a voice note's transcription, which would otherwise
-// send its audio to ElevenLabs after a disable (S13). done ends it. The
+// send its audio to ElevenLabs after a disable. done ends it. The
 // connection's cached entry says it is stopped before stopConnection takes
 // its stop (handleBusinessConnection), so work hooked after that is
 // cancelled here instead, at once.
@@ -1146,8 +1135,7 @@ type connStop struct {
 // hooks to a stop of its own. A disable takes it as it is applied
 // (stopConnection) and cancels it, whatever becomes of the connection
 // meanwhile: the work from before the disable stops though an enable comes
-// at once (blind r4 #6), and the work hooked after that enable goes on
-// (scoped r3 F7).
+// at once, and the work hooked after that enable goes on.
 func (b *Bot) takeConnectionWork(id string) context.CancelFunc {
 	b.connWorkMu.Lock()
 	defer b.connWorkMu.Unlock()

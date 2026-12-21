@@ -30,7 +30,7 @@ func (b *Bot) handleVoiceMessage(ctx context.Context, message *models.Message, u
 	// customer gets its refusal whether or not the bot has an ElevenLabs key
 	// (on, it has one: validateConfig). Elsewhere a bot with no key
 	// understands no voice note, and the tts:use scope decides after that
-	// (voiceAllowed, HC2-66).
+	// (voiceAllowed).
 	business := to.businessConnectionID != ""
 	if business && !b.voiceAllowed(to, userID) {
 		b.refuseVoice(ctx, to, voiceRefusal(to))
@@ -56,13 +56,13 @@ func (b *Bot) handleVoiceMessage(ctx context.Context, message *models.Message, u
 	// The note is checked as a media item is (mediaItemLive), before its
 	// audio is downloaded, again once it is, and once more as each attempt
 	// of its request to ElevenLabs starts to send the audio (transcribeVoice's
-	// live, on each attempt's body's first Read, HC2-61; net/http sends the
-	// request again on a kept-alive connection that failed before writing
-	// it, or one HTTP/2 turned away, and three attempts at most send the
-	// audio, speechAttempts): one a clear covers, or a deletion took, by
-	// then is not sent there. One taken while its audio goes out,
-	// or while ElevenLabs transcribes it, was sent, and is not recalled; the
-	// check once its transcript is back drops that.
+	// live, on each attempt's body's first Read; net/http sends the request
+	// again on a kept-alive connection that failed before writing it, or one
+	// HTTP/2 turned away, and three attempts at most send the audio,
+	// speechAttempts): one a clear covers, or a deletion took, by then is
+	// not sent there. One taken while its audio goes out, or while
+	// ElevenLabs transcribes it, was sent, and is not recalled; the check
+	// once its transcript is back drops that.
 	if err := b.mediaItemLive(userMsg, message.ID, beforeFetch); err != nil {
 		InfoLogger.Printf("[%s] voice note %d in chat %v not transcribed: %v", b.config.ID, userMsg.ID, to.conv(), err)
 		return
@@ -70,7 +70,7 @@ func (b *Bot) handleVoiceMessage(ctx context.Context, message *models.Message, u
 	// The note is transcribed before it asks for the chat (prepare first), so
 	// text sent meanwhile is answered first, by a turn of its own. A disable
 	// of its connection meanwhile cancels the transcription, so its audio
-	// never goes to ElevenLabs after it (S13).
+	// never goes to ElevenLabs after it.
 	transcribeCtx, transcribed := b.connectionWork(ctx, to.businessConnectionID)
 	transcript, err := b.withTyping(transcribeCtx, to, func() (string, error) {
 		return b.transcribeVoiceUpTo(transcribeCtx, message.Voice.FileID, b.voiceDownloadLimit(to), time.Duration(message.Voice.Duration)*time.Second,
@@ -112,7 +112,7 @@ func (b *Bot) handleVoiceMessage(ctx context.Context, message *models.Message, u
 		// The transcription's own check refused the note (transcribeVoice's
 		// live: errPhotoCleared, or errItemDeleted, which wraps it) though
 		// the check above passed: a note a clear or a deletion took, never
-		// one ElevenLabs could not understand. Nothing is said (HC2-61).
+		// one ElevenLabs could not understand. Nothing is said.
 		InfoLogger.Printf("[%s] voice note %d in chat %v not transcribed: %v", b.config.ID, userMsg.ID, to.conv(), err)
 		return
 	}
@@ -133,7 +133,7 @@ func (b *Bot) handleVoiceMessage(ctx context.Context, message *models.Message, u
 	if err := written.Error; err != nil {
 		// The note would join as its placeholder, and its words be lost
 		// unsaid: its sender is told instead, as when its row's store fails,
-		// and its row stays aside (I4).
+		// and its row stays aside.
 		ErrorLogger.Printf("[%s] writing the transcript of voice note %d in chat %v: %v", b.config.ID, userMsg.ID, to.conv(), err)
 		b.sendNotice(ctx, to, "Sorry, I had trouble saving your message.")
 		return
@@ -251,12 +251,11 @@ func (b *Bot) answerVoice(ctx context.Context, v voiceAnswer) (again bool) {
 // reply short keeps every word of it; ElevenLabs says to split longer text
 // into several requests. At most media.voiceChars of it are spoken, cut at
 // a boundary, and its speech and audio sends end within media.voiceTimeout
-// in all (blind H-A #4). From the first piece that cannot be spoken, or
-// whose audio does not go out, in time or at all, and past the cap, the
-// rest goes out as text (sendTurnReply), recorded with the audio before it.
-// Nothing more goes out of a turn a clear stopped meanwhile. errReplyRedo: a
-// clear of the whole conversation caught the reply before any of it went
-// out.
+// in all. From the first piece that cannot be spoken, or whose audio does
+// not go out, in time or at all, and past the cap, the rest goes out as text
+// (sendTurnReply), recorded with the audio before it. Nothing more goes out
+// of a turn a clear stopped meanwhile. errReplyRedo: a clear of the whole
+// conversation caught the reply before any of it went out.
 func (b *Bot) speakReply(ctx context.Context, turn *chatTurn, to replyTarget, response string) error {
 	spoken := response // what of it is spoken: up to the cap
 	if capped := splitText(response, b.media.voiceChars, oneUnit); len(capped) > 1 {
@@ -269,7 +268,7 @@ func (b *Bot) speakReply(ctx context.Context, turn *chatTurn, to replyTarget, re
 	for _, piece := range splitText(spoken, b.ttsCharLimit(), oneUnit) {
 		audio, err := b.generateSpeech(speech, piece.text)
 		if b.clearedTurn(turn) {
-			b.recordDelivered(turn, to.conv()) // what went out before a disable (R-a); a cleared turn files nothing
+			b.recordDelivered(turn, to.conv()) // what went out before a disable; a cleared turn files nothing
 			return nil
 		}
 		if err == nil {
@@ -306,7 +305,7 @@ func (b *Bot) sendVoiceReply(ctx context.Context, turn *chatTurn, to replyTarget
 		id, maybe, err := b.withFloodRetries(ctx, budget, func(ctx context.Context) (int, error) { return b.sendAudio(ctx, to, audio) })
 		if maybe {
 			// It may be out: it counts as sent, and nothing more goes out,
-			// its text fallback included, which could repeat it (R-b).
+			// its text fallback included, which could repeat it.
 			WarnLogger.Printf("[%s] an audio message to chat %v may have reached it before its send failed (%s): it counts as sent",
 				b.config.ID, to.conv(), loggedError(err))
 			return delivered{text: text, lost: true, maybe: true}, err
@@ -325,7 +324,7 @@ func (b *Bot) sendVoiceReply(ctx context.Context, turn *chatTurn, to replyTarget
 
 // sendAudio sends audio to the target once, and returns the message's
 // Telegram id (0 when Telegram named none); never through a Business
-// connection the bot no longer serves (R6).
+// connection the bot no longer serves.
 func (b *Bot) sendAudio(ctx context.Context, to replyTarget, audio []byte) (int, error) {
 	if b.connectionStopped(to.businessConnectionID) {
 		ErrorLogger.Printf("[%s] not sending audio to chat %d: business connection %s %v", b.config.ID, to.chatID, to.businessConnectionID, errConnectionStopped)
@@ -394,24 +393,24 @@ func (b *Bot) uploadPhotoFromItem(ctx context.Context, item *models.Message, row
 // every upload of the bot's does (uploadExpiry).
 //
 // live is its caller's check of the item (mediaItemLive, and the caller's
-// ctx), asked again once the entry is committed, which can take a while
-// (HC2-60): an item a clear or a deletion took while its entry was written
-// is not uploaded, and its entry is closed, as nothing was sent. live's
-// refusal is returned as it is (errPhotoCleared, errItemDeleted). What is
-// left between that check and the upload is the request's connect and
-// send: an item taken then is uploaded, then deleted again.
+// ctx), asked again once the entry is committed, which can take a while:
+// an item a clear or a deletion took while its entry was written is not
+// uploaded, and its entry is closed, as nothing was sent. live's refusal
+// is returned as it is (errPhotoCleared, errItemDeleted). What is left
+// between that check and the upload is the request's connect and send: an
+// item taken then is uploaded, then deleted again.
 //
 // An upload that fails for a reason that may pass (uploadAnswer's resend:
 // no answer, or one cut short, a 408, 409, 429 or 5xx, or as the answer's
 // x-should-retry says) is sent again, uploadAttempts times in all at most,
 // within the same photoUploadTimeout, after the wait its answer names, or
 // else a backoff (uploadRetryDelay), when that wait fits in what is left of
-// it; otherwise, and once that has run out, it is not (HC2-76). Each
-// attempt has a nonce, a name and a journal entry of its own, live asked
-// once that entry is committed, and is one request, which the SDK's
-// retries never send again, nor anything else once the Files API may have
-// taken it (upload_retry.go): each file the Files API may store is named
-// by an entry of its own. An attempt the Files API refused outright stored
+// it; otherwise, and once that has run out, it is not. Each attempt has a
+// nonce, a name and a journal entry of its own, live asked once that entry
+// is committed, and is one request, which the SDK's retries never send
+// again, nor anything else once the Files API may have taken it
+// (upload_retry.go): each file the Files API may store is named by an
+// entry of its own. An attempt the Files API refused outright stored
 // nothing (uploadAnswer's refused: a 400 to 499 but a 408 or 409), and its
 // entry is closed at once; any other failed attempt's (a 2xx answer that
 // names no file among them: errNoFileID) stays open, for the reconcile,
@@ -426,9 +425,9 @@ func (b *Bot) uploadItemImage(ctx context.Context, row Message, itemID int, data
 			return "", err
 		}
 		filename := formatUploadFilename(b.install, b.botID, row.ChatID, itemID, nonce, "jpg")
-		// Its journal entry first (D10), with its name, nonce and all: an
-		// upload that never comes back keeps it, for the reconcile; one whose
-		// entry is not committed is not made, and fails as any upload does.
+		// Its journal entry first, with its name, nonce and all: an upload
+		// that never comes back keeps it, for the reconcile; one whose entry
+		// is not committed is not made, and fails as any upload does.
 		entry, err := b.openJournal(filename)
 		if err != nil {
 			return "", err
@@ -490,9 +489,8 @@ func (b *Bot) handlePhotoMessage(
 // as its own committed turn (handleMediaItems). row is its message, stored
 // aside as its first item arrived (storeAlbumArrival); its items' uploads
 // are recorded on it by the album's record write (recordMediaRow,
-// recordAlbum), routed so by this caller, never by the row's list (scoped
-// Task 5 r1 SM13), with the caption edits the album kept until then
-// (edits, HC2-19; nil: none kept).
+// recordAlbum), routed so by this caller, never by the row's list, with
+// the caption edits the album kept until then (edits; nil: none kept).
 func (b *Bot) handleAlbumMessage(ctx context.Context, items []*models.Message, row Message, to replyTarget, req turnRequest, edits *albumEdits) {
 	b.handleMediaItems(ctx, items, row, to, req, true, edits)
 }
@@ -508,10 +506,10 @@ func (b *Bot) handleMediaItems(ctx context.Context, items []*models.Message, row
 	}
 	// An album with videos holds its conversation's video job, as a single
 	// video does (takeVideoJob), from before its items are fetched until its
-	// record write ended, written or not (video Task 6, A2): one
-	// conversation's videos are watched and recorded one at a time, in the
-	// order they asked, an album's with its other items (Ruling 12, E4). Its
-	// video items take a slot each, one at a time (prepareAlbumVideo).
+	// record write ended, written or not: one conversation's videos are
+	// watched and recorded one at a time, in the order they asked, an
+	// album's with its other items. Its video items take a slot each, one at
+	// a time (prepareAlbumVideo).
 	k, holding := to.conv(), false
 	if album && slices.ContainsFunc(items, func(m *models.Message) bool { _, ok := b.albumVideo(m); return ok }) {
 		if err := b.takeConversationJob(ctx, k); err != nil {
@@ -538,8 +536,8 @@ func (b *Bot) handleMediaItems(ctx context.Context, items []*models.Message, row
 	})
 	if err == nil && len(up.fileIDs) == 0 {
 		// Every photo of it was deleted before its upload (errItemDeleted):
-		// the deletions apply to its row, which goes with its last photo
-		// (D4), its caption with it; a deletion owed goes when paid.
+		// the deletions apply to its row, which goes with its last photo,
+		// its caption with it; a deletion owed goes when paid.
 		InfoLogger.Printf("[%s] photo message %d in chat %v not uploaded: its photos were deleted", b.config.ID, row.ID, to.conv())
 		b.discardIfDeleted(row)
 		return
@@ -549,9 +547,9 @@ func (b *Bot) handleMediaItems(ctx context.Context, items []*models.Message, row
 	}
 	rec := mediaRecord{images: up.fileIDs, items: up.messageIDs, labels: up.labels, expire: b.uploadsExpireAt(started)}
 	if album {
-		// The row stands for every item's message (R2): each picture's, and
-		// as its own Telegram id the one the caption is on, which an edit
-		// names. An edit of it kept until now is its caption (HC2-19).
+		// The row stands for every item's message: each picture's, and as
+		// its own Telegram id the one the caption is on, which an edit
+		// names. An edit of it kept until now is its caption.
 		rec.album, rec.text, rec.own, rec.edits = true, up.caption, up.captionID, edits
 	}
 	kept, ok := b.recordMediaRow(ctx, row, rec, to, "photo")
@@ -560,7 +558,7 @@ func (b *Bot) handleMediaItems(ctx context.Context, items []*models.Message, row
 		b.handOnConversationJob(k) // the record write ended: the conversation's next video goes on
 	}
 	// The album's videos whose items its row no longer lists (its record
-	// not written, a deletion meanwhile) go with them (A3).
+	// not written, a deletion meanwhile) go with them.
 	if lost := slices.DeleteFunc(slices.Clone(up.videos), func(v Video) bool {
 		return ok && slices.Contains(kept.TelegramMessageIDs, v.TelegramMessageID)
 	}); len(lost) > 0 {
@@ -575,17 +573,16 @@ func (b *Bot) handleMediaItems(ctx context.Context, items []*models.Message, row
 // recordMediaRow records rec, what a media message's preparation made of it
 // (its uploads with their messages and labels, its notes, its caption), on
 // row, its row stored aside at its arrival, and returns the row as it is
-// kept, once the deletions handled meanwhile are applied to it (R1); false
-// when nothing of it is left to answer. A single message's row takes its
+// kept, once the deletions handled meanwhile are applied to it; false when
+// nothing of it is left to answer. A single message's row takes its
 // compare-and-set record write (recordMedia), an album's the album's
-// (recordAlbum), as rec says (rec.album, its caller's to say: scoped Task
-// 5 r1 SM13), so a caption edited during the preparation survives either
-// (SPA9). The uploads of an album's items a deletion took during its write
-// are deleted again: no row holds them. Its update's context ended, a write
-// that failed, and a row a clear or a deletion took meanwhile each end it:
-// rec's uploads are deleted again (no row holds them), and a write that
-// failed is told, as it always was. what names the media ("photo",
-// "video") in its logs.
+// (recordAlbum), as rec says (rec.album, its caller's to say), so a caption
+// edited during the preparation survives either. The uploads of an album's
+// items a deletion took during its write are deleted again: no row holds
+// them. Its update's context ended, a write that failed, and a row a clear
+// or a deletion took meanwhile each end it: rec's uploads are deleted again
+// (no row holds them), and a write that failed is told, as it always was.
+// what names the media ("photo", "video") in its logs.
 func (b *Bot) recordMediaRow(ctx context.Context, row Message, rec mediaRecord, to replyTarget, what string) (Message, bool) {
 	if ctx.Err() != nil {
 		// Its update's context ended while it uploaded (the bot is shutting
@@ -606,7 +603,7 @@ func (b *Bot) recordMediaRow(ctx context.Context, row Message, rec mediaRecord, 
 			b.compensatingDelete(ctx, 0, left) // an album's items a deletion took meanwhile: no row holds their uploads
 		}
 		// A deletion of the album's photos handled during their upload,
-		// before the row named them (R1): they go, and the rest goes on.
+		// before the row named them: they go, and the rest goes on.
 		kept, whole := b.discardIfDeleted(row)
 		return kept, !whole
 	}
@@ -625,10 +622,10 @@ func (b *Bot) recordMediaRow(ctx context.Context, row Message, rec mediaRecord, 
 // answerMedia answers media message row, recorded and kept
 // (recordMediaRow), as its own committed media turn: it waits for the chat
 // and is never restarted (beginMediaTurn), joins memory as its row is then
-// (joinMedia, asStored: its images, their labels and its notes as recorded,
-// M8), and is answered from memory up to it. Uploads a turn that does not
-// get to answer it leaves unheld are deleted, its videos with its row's.
-// what names the media ("photo", "video") in its logs.
+// (joinMedia, asStored: its images, their labels and its notes as
+// recorded), and is answered from memory up to it. Uploads a turn that does
+// not get to answer it leaves unheld are deleted, its videos with its
+// row's. what names the media ("photo", "video") in its logs.
 func (b *Bot) answerMedia(ctx context.Context, row Message, to replyTarget, req turnRequest, what string) {
 	finalUploaded := row.ImageFileIDs
 	// Photos are committed media turns: they wait for the chat and are never
@@ -664,8 +661,8 @@ func (b *Bot) answerMedia(ctx context.Context, row Message, to replyTarget, req 
 			// takes it (keepJoined: if that delete fails, the row is left
 			// live, not aside); and its uploads go; but a photo the business
 			// owner's hand reply answered keeps them with its row:
-			// if that reply is deleted, the photo is answered after all (D5),
-			// and if the photo is deleted, or cleared for good, they go with
+			// if that reply is deleted, the photo is answered after all, and
+			// if the photo is deleted, or cleared for good, they go with
 			// its row.
 			if outcome != joinAnswered {
 				b.compensatingDelete(ctx, row.ID, finalUploaded)
@@ -709,11 +706,11 @@ func (b *Bot) answerMedia(ctx context.Context, row Message, to replyTarget, req 
 // A photo a /clear deleted is not uploaded (mediaItemLive, checked before
 // and after each download, and again as its upload's journal entry is
 // written: uploadItemImage); it fails nothing else, and calls off the album's
-// other downloads (H2): the uploads already started finish, every one that
-// came back is deleted, and nothing is said. An upload already in flight
-// when the clear lands is not cancelled by it either: no clear reaches it
-// (that would take a registry of each chat's uploads), so it finishes, and
-// the compensation after it deletes it (here, or recordMediaRow).
+// other downloads: the uploads already started finish, every one that came
+// back is deleted, and nothing is said. An upload already in flight when
+// the clear lands is not cancelled by it either: no clear reaches it (that
+// would take a registry of each chat's uploads), so it finishes, and the
+// compensation after it deletes it (here, or recordMediaRow).
 //
 // A photo whose own message was deleted by then (errItemDeleted: its
 // tombstone, or its deletion owed) is dropped alone: the others go on, and
@@ -771,14 +768,14 @@ func (b *Bot) uploadPhotoItems(ctx context.Context, items []*models.Message, row
 	}
 	var videos []Video // the album's videos watched, saved and linked; the video items' goroutine's until the Wait
 	if slices.ContainsFunc(items, func(m *models.Message) bool { _, ok := b.albumVideo(m); return ok }) {
-		// Each video item is one message to its sender's limits (decision 1,
-		// round 2): the album's own admission, as its first item arrived (or
-		// at its flush, when a /clear covered that item: admitAtFlush), paid
-		// for its photos, or, with none, for its first video item. Once
-		// an item is busy, the rest are busy at once (round 3, A): its wait
-		// for a slot ran out; its sender's own place in the video line was
-		// taken; or, a sender chat's, its wait for the line's shared place
-		// ran out, or it gave way there to a job behind its album.
+		// Each video item is one message to its sender's limits: the album's
+		// own admission, as its first item arrived (or at its flush, when a
+		// /clear covered that item: admitAtFlush), paid for its photos, or,
+		// with none, for its first video item. Once an item is busy, the
+		// rest are busy at once: its wait for a slot ran out; its sender's
+		// own place in the video line was taken; or, a sender chat's, its
+		// wait for the line's shared place ran out, or it gave way there to
+		// a job behind its album.
 		av := &albumVideoItems{paid: !slices.ContainsFunc(items, func(m *models.Message) bool { return len(m.Photo) > 0 })}
 		g.Go(func() (err error) {
 			defer func() {
@@ -848,11 +845,10 @@ func (b *Bot) uploadPhotoItems(ctx context.Context, items []*models.Message, row
 // prepared (uploadPhotoItems): every item kept with its picture (a photo's
 // upload; a video's sheet or its not-watched picture) and its label, in
 // item order, and the caption, from whichever item holds it, with the
-// message it is on, or else the first item kept, always an item it lists
-// (blind Task 3 r3 #1, scoped Task 4 r2 #2). An
-// item dropped as deleted keeps nothing, neither its picture, its message
-// nor its caption, and so does one with no picture. A photo's label is
-// none (""), and an album whose items have none has no labels (nil).
+// message it is on, or else the first item kept, always an item it lists.
+// An item dropped as deleted keeps nothing, neither its picture, its
+// message nor its caption, and so does one with no picture. A photo's label
+// is none (""), and an album whose items have none has no labels (nil).
 func keptUploads(items []*models.Message, uploaded, labels []string, dropped []bool) photoUploads {
 	var up photoUploads
 	labelled := false
@@ -950,15 +946,14 @@ func (b *Bot) runTextTurn(turn *chatTurn, turnCtx context.Context, req turnReque
 
 // anthropicErrorReplyIn is the reply to a failed model call for a sender in
 // the chat to, and logs the error. The raw error goes only to a sender who
-// may change the model (hasScopeIn: in a Business chat no sender may, T8),
-// in a private chat with the bot (privateWithBot: the sender's own chat,
+// may change the model (hasScopeIn: in a Business chat no sender may), in
+// a private chat with the bot (privateWithBot: the sender's own chat,
 // where no one else reads it), outside its topics (a bot with forum topic
-// mode): never in a group, a topic or a Business chat (HC2-3). Anyone
-// else, an admin in a group included, an anonymous one too (who writes as
-// the group, so with the group's id), gets the plain apology and a
-// reference, eight hex digits from crypto/rand (errorRef), which the
-// error's log line carries too, so the operator can find the error a user
-// quotes.
+// mode): never in a group, a topic or a Business chat. Anyone else, an
+// admin in a group included, an anonymous one too (who writes as the
+// group, so with the group's id), gets the plain apology and a reference,
+// eight hex digits from crypto/rand (errorRef), which the error's log line
+// carries too, so the operator can find the error a user quotes.
 func (b *Bot) anthropicErrorReplyIn(to replyTarget, err error, userID int64) string {
 	if privateWithBot(to) && to.chatID == userID && b.hasScopeIn(to, userID, ScopeModelSet) {
 		ErrorLogger.Printf("[%s] model call failed in chat %d, the error shown to its sender: %s", b.config.ID, to.chatID, loggedError(err))
@@ -974,7 +969,7 @@ func (b *Bot) anthropicErrorReplyIn(to replyTarget, err error, userID int64) str
 // (a group, a channel or a Business chat: targetFor), with a positive id (a
 // group's, a supergroup's, a channel's and a direct-messages chat's are
 // negative), no Business connection, and no topic, a direct-messages
-// chat's or a forum's (HC2-3, round 2).
+// chat's or a forum's.
 func privateWithBot(to replyTarget) bool {
 	return !to.shared && to.chatID > 0 && to.businessConnectionID == "" && !to.directTopic && to.threadID == 0
 }
@@ -1015,7 +1010,7 @@ func (b *Bot) handleUpdate(ctx context.Context, tgBot *bot.Bot, update *models.U
 	b.noteUpdateTime(update) // the time Telegram says it is, for the retention sweep's clock check
 	if stopped := update.StoppedMessageGeneration; stopped != nil {
 		// Drafts stream only in a private chat with the bot: its
-		// conversation is the chat, or the topic of it the draft is in (D2).
+		// conversation is the chat, or the topic of it the draft is in.
 		b.handleStopGeneration(convKey{chatID: stopped.Chat.ID, threadID: stopped.MessageThreadID}, stopped.DraftID)
 		return
 	}
@@ -1031,7 +1026,7 @@ func (b *Bot) handleUpdate(ctx context.Context, tgBot *bot.Bot, update *models.U
 		// exist only if the bot served it once (a customer's deletion after a
 		// disconnect still takes their messages); never a row stored before
 		// rows carried their connection, whose message IDs may be another
-		// chat's numbering (S1). It lays tombstones only for a connection the
+		// chat's numbering. It lays tombstones only for a connection the
 		// bot serves.
 		b.handleDeletedBusinessMessages(ctx, deleted)
 		return
@@ -1060,8 +1055,8 @@ func (b *Bot) handleUpdate(ctx context.Context, tgBot *bot.Bot, update *models.U
 	}
 
 	// A message through a Business connection is the business's only if the
-	// bot serves that connection (B8): otherwise nothing of it is stored,
-	// not even its sender.
+	// bot serves that connection: otherwise nothing of it is stored, not
+	// even its sender.
 	businessConnectionID := message.BusinessConnectionID
 	conn, served := b.servedOrDirect(ctx, message)
 	if !served {
@@ -1078,8 +1073,8 @@ func (b *Bot) handleUpdate(ctx context.Context, tgBot *bot.Bot, update *models.U
 		return
 	}
 	// The conversation is in flight while its update is handled: its memory
-	// is not unloaded meanwhile (L1). What outlives the handler holds it in
-	// its own way (a turn, a batch, an album, a deferred restart).
+	// is not unloaded meanwhile. What outlives the handler holds it in its
+	// own way (a turn, a batch, an album, a deferred restart).
 	defer b.hold(to.conv())()
 
 	chatID := message.Chat.ID
@@ -1119,20 +1114,20 @@ func (b *Bot) handleUpdate(ctx context.Context, tgBot *bot.Bot, update *models.U
 
 	// What the business account itself sends the customer (by hand, or
 	// through another bot) is the business side of the conversation:
-	// context for later replies, never answered (B9).
+	// context for later replies, never answered.
 	if businessConnectionID != "" && (userID == conn.userID || message.SenderBusinessBot != nil) {
 		b.recordOwnerMessage(ctx, message, to, from)
 		return
 	}
 	// In a channel's direct-messages chat, what the channel itself sends (an
 	// admin replying on its behalf) is the channel's side of that user's
-	// conversation, as the owner's is in a Business chat (S11).
+	// conversation, as the owner's is in a Business chat.
 	if to.directTopic && message.SenderChat != nil && message.SenderChat.Type == models.ChatTypeChannel {
 		b.recordChannelMessage(message, to, from)
 		return
 	}
 	// Another business the bot serves, writing to this one, is never
-	// answered (R4): kept as context, as the other party's words.
+	// answered: kept as context, as the other party's words.
 	if businessConnectionID != "" && b.peerBusiness(userID, businessConnectionID) {
 		b.recordPeerMessage(message, to, from)
 		return
@@ -1142,7 +1137,7 @@ func (b *Bot) handleUpdate(ctx context.Context, tgBot *bot.Bot, update *models.U
 	// text waiting there that it may not answer as a turn of its own first,
 	// and takes over a batch of its own sender's (beginMediaTurn). An album
 	// buffers its photos, and, with video on, its videos, GIFs and video
-	// files (albumVideo, video Task 6); with video off, its photos alone.
+	// files (albumVideo); with video off, its photos alone.
 	if _, albumVideo := b.albumVideo(message); message.MediaGroupID != "" && (len(message.Photo) > 0 || albumVideo) {
 		b.bufferAlbumItem(ctx, message, to, userID, username, firstName, lastName,
 			isPremium, languageCode, messageTime)
@@ -1150,8 +1145,8 @@ func (b *Bot) handleUpdate(ctx context.Context, tgBot *bot.Bot, update *models.U
 	}
 	// A single video the bot watches (its video feature on: watchesVideo) is
 	// media as a photo is, stored aside at its arrival and answered in a
-	// committed media turn (Task 5); with video off it is stored as it
-	// always was, below, aside and unanswered.
+	// committed media turn; with video off it is stored as it always
+	// was, below, aside and unanswered.
 	w, video := b.watchesVideo(message)
 	if len(message.Photo) > 0 || video {
 		what := "photo"
@@ -1159,7 +1154,7 @@ func (b *Bot) handleUpdate(ctx context.Context, tgBot *bot.Bot, update *models.U
 			what = "video"
 		}
 		if !b.admitted(ctx, to, from.limitIn(to), b.mediaArrival(message, to, message.ID, nil)) {
-			return // refused before anything of it is stored (B1-1)
+			return // refused before anything of it is stored
 		}
 		row, err := b.storePhotoArrival(message, to)
 		if err != nil {
@@ -1168,7 +1163,7 @@ func (b *Bot) handleUpdate(ctx context.Context, tgBot *bot.Bot, update *models.U
 			return
 		}
 		if _, deleted := b.discardIfGone(row); deleted {
-			return // deleted before it was stored (R1), or cleared (S12)
+			return // deleted before it was stored, or cleared
 		}
 		if video {
 			b.handleVideoMessage(ctx, w, row, to, mediaRequest(ctx, to, userID, username, firstName, lastName, isPremium, languageCode, messageTime))
@@ -1182,7 +1177,7 @@ func (b *Bot) handleUpdate(ctx context.Context, tgBot *bot.Bot, update *models.U
 
 	// A command for another bot is no message to the bot; a command the bot
 	// handles is refused, when it is, before anything of it is stored, as any
-	// other message is by its sender's rate limit (B1-1, scoped H-B1 M5).
+	// other message is by its sender's rate limit.
 	command, elsewhere := handledCommand(message, b.username)
 	if elsewhere {
 		InfoLogger.Printf("[%s] command for another bot in chat %d ignored", b.config.ID, chatID)
@@ -1203,13 +1198,13 @@ func (b *Bot) handleUpdate(ctx context.Context, tgBot *bot.Bot, update *models.U
 		return
 	}
 	if _, deleted := b.discardIfDeleted(userMsg); deleted {
-		return // deleted before it was stored (R1)
+		return // deleted before it was stored
 	}
 	// A message sent before a /clear but handled after it goes as that clear
-	// deleted the rest (S12). A command the bot handles still runs (T1): a
-	// /clear_hard handled after a later /clear deletes for good what that
-	// clear only soft-deleted, and no clear is ever lost to the order a
-	// batch's updates happen to be handled in.
+	// deleted the rest. A command the bot handles still runs: a /clear_hard
+	// handled after a later /clear deletes for good what that clear only
+	// soft-deleted, and no clear is ever lost to the order a batch's
+	// updates happen to be handled in.
 	if b.discardIfCleared(userMsg) && command == "" {
 		return
 	}
@@ -1225,8 +1220,8 @@ func (b *Bot) handleUpdate(ctx context.Context, tgBot *bot.Bot, update *models.U
 
 	if message.Sticker != nil {
 		// A video sticker the bot watches (its video feature on) has its
-		// sheet prepared and recorded before its turn (Task 6); every other
-		// sticker, and a video one with video off, is answered as always.
+		// sheet prepared and recorded before its turn; every other sticker,
+		// and a video one with video off, is answered as always.
 		if w, ok := b.watchesSticker(message); ok {
 			b.handleVideoSticker(ctx, w, userMsg, to, message)
 			return
@@ -1270,7 +1265,7 @@ func (b *Bot) handleUpdate(ctx context.Context, tgBot *bot.Bot, update *models.U
 
 // connectionDropped reports, and logs, that the Business connection a media
 // message (what) came through was stopped since its update was let in: its
-// work ends there, before any download, upload or model call (R6).
+// work ends there, before any download, upload or model call.
 func (b *Bot) connectionDropped(to replyTarget, what string) bool {
 	if !b.connectionStopped(to.businessConnectionID) {
 		return false
@@ -1320,50 +1315,47 @@ func (b *Bot) servedOrDirect(ctx context.Context, msg *models.Message) (business
 // takes them with what they answered.
 //
 // An edit of the caption of an item of an album whose record is not written
-// yet is kept for that write (keepAlbumEdit, HC2-19), which applies it when
-// it makes that item the row's own message, and logs it not applied when
-// the row as written lists the item otherwise: the row holds what it would
-// had the edit come just after the write, whichever of the album's items
-// was handled first. That holds once the edited item itself has been
-// handled (albumEditsOf looks for it in its album's sent items). An edit
-// handled before its own message is lost, as for any message: memory, the
-// albums in flight and the rows have nothing of it yet, so it finds nothing
-// to edit. Telegram sends the edit after the message, but each update is
+// yet is kept for that write (keepAlbumEdit), which applies it when it
+// makes that item the row's own message, and logs it not applied when the
+// row as written lists the item otherwise: the row holds what it would had
+// the edit come just after the write, whichever of the album's items was
+// handled first. That holds once the edited item itself has been handled
+// (albumEditsOf looks for it in its album's sent items). An edit handled
+// before its own message is lost, as for any message: memory, the albums
+// in flight and the rows have nothing of it yet, so it finds nothing to
+// edit. Telegram sends the edit after the message, but each update is
 // handled on its own goroutine (telegramOptions sets no
 // WithNotAsyncHandlers), so the two can be handled in either order when
 // they come in one batch of updates.
 //
-// An edit never puts back what a deletion of its message took (R1, D4). A
-// deletion can land after the edit's first look at the tombstones, while
-// the edit is applied: memory refuses the edit of a message deleted by then,
-// or whose deletion is owed (editInMemory); the row written is the one that
-// still stands for the message; and once written, the rows are read again
-// and the deletions handled meanwhile applied to them (reapplyDeletions), as
-// to a row stored late. An album trimmed of its captioned photo keeps its row
-// and its own message (cutRow), so without this the deleted caption, as
-// edited, would come back. Every edit's write, in memory and to the row,
-// goes besides only to a row that stands for the edited message (J1,
-// standsForItem; video Task 6's decision 3): one that lists items must list
-// it. So a deletion no tombstone remembers (a connection not served as it
-// was handled, blind Task 3 r5 #1; past R1's bounds, 500 a chat or 30
-// minutes, SPA8; between the edit's look and its write, Task 3 r5
-// deviation 1; or a deletion whose rows' read again failed, scoped Task 3
-// r5 #1) never has the caption it took written back: its trim took the
-// message out of the list. Its cost, by design: an album row that a strip
-// took the captioned item's picture out of (a dead or expired upload, m-1)
+// An edit never puts back what a deletion of its message took. A deletion can
+// land after the edit's first look at the tombstones, while the edit is
+// applied: memory refuses the edit of a message deleted by then, or whose
+// deletion is owed (editInMemory); the row written is the one that still
+// stands for the message; and once written, the rows are read again and the
+// deletions handled meanwhile applied to them (reapplyDeletions), as to a row
+// stored late. An album trimmed of its captioned photo keeps its row and its
+// own message (cutRow), so without this the deleted caption, as edited, would
+// come back. Every edit's write, in memory and to the row, goes besides only
+// to a row that stands for the edited message (standsForItem): one that lists
+// items must list it. So a deletion no tombstone remembers (a connection not
+// served as it was handled; past the tombstones' bounds, 500 a chat or 30
+// minutes; between the edit's look and its write; or a deletion whose rows'
+// read again failed) never has the caption it took written back: its trim
+// took the message out of the list. Its cost, by design: an album row that a
+// strip took the captioned item's picture out of (a dead or expired upload)
 // no longer lists that item, and an edit of its caption is refused; the row
 // and memory keep the caption they had. A row of a single message lists its
 // own message or none, so its edits are applied as ever; its deletion takes
 // the row whole, whatever its text, so an edit written just before it whose
-// read again fails leaves nothing of it either (scoped Task 3 r5 #1's carry,
-// closed as moot). A message found deleted re-arms no window, restarts no
-// turn and costs no rate limit. An edit of a message id of 0 or below,
-// which Telegram never sends, is dropped first.
+// read again fails leaves nothing of it either. A message found deleted
+// re-arms no window, restarts no turn and costs no rate limit. An edit of a
+// message id of 0 or below, which Telegram never sends, is dropped first.
 func (b *Bot) handleEditedMessage(ctx context.Context, edited *models.Message) {
 	if edited.ID <= 0 {
-		// Telegram never sends one (blind Task 3 r5 Minor 3): dropped before
-		// anything reads or writes, as editRow's update, unlimited, would
-		// reach every row of the sender whose own message is 0.
+		// Telegram never sends one: dropped before anything reads or writes,
+		// as editRow's update, unlimited, would reach every row of the
+		// sender whose own message is 0.
 		InfoLogger.Printf("[%s] edit to message %d in chat %v dropped: no message has that id",
 			b.config.ID, edited.ID, targetFor(edited, edited.BusinessConnectionID).conv())
 		return
@@ -1378,14 +1370,14 @@ func (b *Bot) handleEditedMessage(ctx context.Context, edited *models.Message) {
 	from := senderOf(edited)
 	to := targetFor(edited, edited.BusinessConnectionID)
 	k := to.conv()
-	defer b.hold(k)() // in flight while it is applied (L1)
+	defer b.hold(k)() // in flight while it is applied
 	if b.buried(k, edited.ID) {
-		return // a deleted message's edit does nothing (R1)
+		return // a deleted message's edit does nothing
 	}
 
 	// Memory is the gate: only a message still in memory can influence a
 	// turn. A conversation whose memory is not loaded (unloaded while idle,
-	// L1, or not loaded since a restart) is loaded first when it has the
+	// or not loaded since a restart) is loaded first when it has the
 	// message, so the edit is applied as it would have been; a message
 	// memory no longer holds (the window moved past it) has its row
 	// corrected all the same (editRow), and acts on nothing. An edit of a
@@ -1399,7 +1391,7 @@ func (b *Bot) handleEditedMessage(ctx context.Context, edited *models.Message) {
 		InfoLogger.Printf("[%s] edit to message %d in chat %v not applied: the message was deleted", b.config.ID, edited.ID, k)
 		return
 	}
-	if unlisted { // memory's copy of its row no longer stands for it (J1): the edit goes nowhere
+	if unlisted { // memory's copy of its row no longer stands for it: the edit goes nowhere
 		if edited.Text == "" {
 			b.logCaptionEditNotApplied(k, edited.ID, from.id)
 		}
@@ -1407,9 +1399,9 @@ func (b *Bot) handleEditedMessage(ctx context.Context, edited *models.Message) {
 	}
 	if msgID == 0 {
 		if b.keepAlbumEdit(k, edited.ID, from.id, text, edited.EditDate) {
-			// Its album's record write takes it (HC2-19, R2-1): applied when the
-			// row is written on its item, logged not applied when the row lists
-			// the item otherwise, and dropped when the row lists it not (a
+			// Its album's record write takes it: applied when the row is
+			// written on its item, logged not applied when the row lists the
+			// item otherwise, and dropped when the row lists it not (a
 			// deletion took it, or nothing was written).
 			return
 		}
@@ -1427,9 +1419,9 @@ func (b *Bot) handleEditedMessage(ctx context.Context, edited *models.Message) {
 		return
 	}
 	// An edit that would re-arm a quiet window or restart a turn passes its
-	// sender's rate limit first (B6): an edit loop costs what the messages
-	// would. Over the limit, only the record is corrected, and the sender is
-	// not banned for it (R12).
+	// sender's rate limit first: an edit loop costs what the messages would.
+	// Over the limit, only the record is corrected, and the sender is not
+	// banned for it.
 	if !b.editToken(from.limitIn(to)) {
 		InfoLogger.Printf("[%s] edit to message %d in chat %v only corrects the record: its sender is over the rate limit",
 			b.config.ID, edited.ID, k)
@@ -1456,11 +1448,11 @@ func (b *Bot) handleEditedMessage(ctx context.Context, edited *models.Message) {
 // editRow is the row of the message with Telegram id telegramID that
 // senderID sent in conversation k (a user's message, or a business
 // owner's, as editInMemory edits): with apply, its text becomes text (the
-// old one marked erased), only on a row that stands for the message (J1,
-// rowListsItem: one that lists items must list it), and the rows written
-// are read again by the same lookup for the deletions handled meanwhile
-// (reapplyDeletions); without, it is only looked up. It reports whether
-// there is one, and with apply whether it wrote one.
+// old one marked erased), only on a row that stands for the message
+// (rowListsItem: one that lists items must list it), and the rows
+// written are read again by the same lookup for the deletions handled
+// meanwhile (reapplyDeletions); without, it is only looked up. It
+// reports whether there is one, and with apply whether it wrote one.
 func (b *Bot) editRow(k convKey, telegramID int, senderID int64, text string, apply bool) bool {
 	scope, args := b.convScope(k)
 	row := func() *gorm.DB {
@@ -1489,15 +1481,15 @@ func (b *Bot) editRow(k convKey, telegramID int, senderID int64, text string, ap
 // keepAlbumEdit keeps text, an edit of the caption of Telegram message
 // telegramID that senderID sent in conversation k, dated date (Telegram's
 // edit_date), when that message is an item of an album in flight there
-// whose record is not written yet, for the album's record write (albumEdits,
-// HC2-19), and reports whether it kept it: the edit then needs nothing
+// whose record is not written yet, for the album's record write
+// (albumEdits), and reports whether it kept it: the edit then needs nothing
 // more. An edit Telegram dated before one of the same item kept already is
 // not kept, and is logged so. A kept edit is also written to the album's
-// row, as before, when the row names the message as its own (its first
-// item handled came with that caption: storeAlbumArrival), so a row whose
-// record is never written holds it, as it did; under the album's lock, so
-// the row is never left with an edit older than the one kept. An album whose
-// record write ended keeps nothing: the edit goes to the row (editRow).
+// row, as before, when the row names the message as its own (its first item
+// handled came with that caption: storeAlbumArrival), so a row whose record
+// is never written holds it, as it did; under the album's lock, so the row
+// is never left with an edit older than the one kept. An album whose record
+// write ended keeps nothing: the edit goes to the row (editRow).
 func (b *Bot) keepAlbumEdit(k convKey, telegramID int, senderID int64, text string, date int) bool {
 	edits := b.albumEditsOf(k, telegramID, senderID)
 	if edits == nil {
@@ -1526,12 +1518,11 @@ func (b *Bot) keepAlbumEdit(k convKey, telegramID int, senderID int64, text stri
 // an edit of the caption of Telegram message telegramID that senderID sent
 // in conversation k that wrote no row (editRow): the message is an item of
 // an album's row other than the one its caption is on, the row's own
-// message (scoped Task 3 r5 Info 7: an album keeps one caption, and an
-// edit of another item's is not applied, as before); or it is the row's
-// own message, which the row's list no longer names (the J1 guard: a strip
-// took its picture, m-1, or a deletion its item). An edit of a message no
-// row stands for logs nothing (a Business connection delivers every edit
-// on the whole account).
+// message (an album keeps one caption, and an edit of another item's is
+// not applied, as before); or it is the row's own message, which the row's
+// list no longer names (rowListsItem: a strip took its picture, or a
+// deletion its item). An edit of a message no row stands for logs nothing
+// (a Business connection delivers every edit on the whole account).
 func (b *Bot) logCaptionEditNotApplied(k convKey, telegramID int, senderID int64) {
 	scope, args := b.convScope(k)
 	var rows []Message
@@ -1555,8 +1546,8 @@ func (b *Bot) logCaptionEditNotApplied(k convKey, telegramID int, senderID int64
 // that senderID sent: only while the row still stands for that message (a
 // deletion that took it out of an album's row before its uploads zeroes the
 // row's own message, cutRow; one that took it out of the album's list, once
-// recorded, leaves the row's own message but not its list: J1,
-// rowListsItem; either way the write then finds nothing). The row written
+// recorded, leaves the row's own message but not its list: rowListsItem;
+// either way the write then finds nothing). The row written
 // is read again by its id for the deletions handled meanwhile
 // (reapplyDeletions). It reports whether the message is deleted by now: its
 // edit then acts on nothing.
@@ -1581,12 +1572,12 @@ func (b *Bot) editHeldRow(k convKey, msgID uint, telegramID int, senderID int64,
 // Telegram message telegramID in conversation k just wrote, by written,
 // with their JSON columns as read (readStored), and passes each to
 // discardIfDeletedAsRead: a deletion of the message handled since the
-// edit's look at the tombstones (R1) is applied to the text the edit
-// wrote, as to a row stored late, its trim's first compare holding the
-// columns as stored, so a value no writer here makes matches on that first
-// try (I-6). A deletion that lays its tombstone after this reads the rows
-// after the edit's write, and its own trim (trimAlbumRow) takes the text
-// written. Its caller holds no memory lock; it writes only through
+// edit's look at the tombstones is applied to the text the edit wrote, as
+// to a row stored late, its trim's first compare holding the columns as
+// stored, so a value no writer here makes matches on that first try. A
+// deletion that lays its tombstone after this reads the rows after the
+// edit's write, and its own trim (trimAlbumRow) takes the text written.
+// Its caller holds no memory lock; it writes only through
 // discardIfDeletedAsRead.
 func (b *Bot) reapplyDeletions(k convKey, telegramID int, written *gorm.DB) {
 	rows, stored, err := readStored(written)
@@ -1604,14 +1595,14 @@ func (b *Bot) reapplyDeletions(k convKey, telegramID int, written *gorm.DB) {
 // memory lock, and reports that message: its row id (0 when memory does not
 // hold it), sequence, memory generation, and whether a reply already covers
 // it. It changes nothing, and reports deleted, for a message a deletion
-// left its tombstone for since the edit's first look (R1, under the memory
-// lock as placeJoining checks it), or one whose deletion is owed (M2): an
-// edited copy that owedView would hide, or whose text it would change, as a
-// deletion owed, purge, trim or unread deletion does. It changes nothing
-// either, and reports unlisted, for a copy that no longer stands for the
-// message (J1, standsForItem: its list leaves it out; decision 3): the
-// edit goes nowhere, neither to memory nor to the row, whose list a cut or
-// a strip of the message took it out of too, or will.
+// left its tombstone for since the edit's first look (under the memory lock
+// as placeJoining checks it), or one whose deletion is owed: an edited copy
+// that owedView would hide, or whose text it would change, as a deletion
+// owed, purge, trim or unread deletion does. It changes nothing either, and
+// reports unlisted, for a copy that no longer stands for the message
+// (standsForItem: its list leaves it out): the edit goes nowhere, neither
+// to memory nor to the row, whose list a cut or a strip of the message took
+// it out of too, or will.
 func (b *Bot) editInMemory(k convKey, telegramID int, senderID int64, text string) (msgID uint, msgSeq, memoryGen uint64, answered, deleted, unlisted bool) {
 	b.chatMemoriesMu.Lock()
 	defer b.chatMemoriesMu.Unlock()
@@ -1723,7 +1714,7 @@ func entityText(text string, byteAt []int, offset, length int) string {
 // that needs a scope its sender, userID, does not have in the Business chat
 // to (hasScopeIn): another user's statistics or history, or the model. In a
 // Business chat such a form is kept aside, never run, and gets no reply, not
-// even a refusal (T8); elsewhere it is never so, and is refused with a
+// even a refusal; elsewhere it is never so, and is refused with a
 // notice when its sender lacks the scope.
 func (b *Bot) elevatedInBusiness(to replyTarget, command, text string, userID int64) bool {
 	if to.businessConnectionID == "" {
@@ -1825,11 +1816,10 @@ func (b *Bot) useModel(model string) {
 // ChosenModel, a /set_model's choice), or its config's when the row holds
 // none, and returns the model the row holds, "" for none. modelMu is held
 // across the read of the row, so the model a turn reads is the row's or
-// the one before it, never a model of no row's (HC2-2: read under the
-// model's lock). Nothing takes modelMu while it holds the database's
-// connection (no transaction reads the model), so holding modelMu across
-// the read cannot deadlock. On an error the model in memory is left as it
-// was.
+// the one before it, never a model of no row's (read under the model's
+// lock). Nothing takes modelMu while it holds the database's connection
+// (no transaction reads the model), so holding modelMu across the read
+// cannot deadlock. On an error the model in memory is left as it was.
 func (b *Bot) loadModel() (string, error) {
 	b.modelMu.Lock()
 	defer b.modelMu.Unlock()
@@ -1851,12 +1841,12 @@ func (b *Bot) loadModel() (string, error) {
 // was stored before the model it was made over was (NULL). The edit then
 // takes effect, and one warning names the choice, the model it was made
 // over ("(not recorded)" for NULL) and the config's now, each quoted (%q,
-// strconv.Quote; HC2-2 round 3): a choice stored before modelIDPattern
-// (round 2) may hold any text, and a config's model is the operator's, so
-// an escape or a new line in either is written escaped, and the warning is
-// one line that drives no terminal and forges no other. A choice made over
-// the config's model as it is stays. Run at startup, before loadModel and
-// before any /set_model can run.
+// strconv.Quote): a choice stored before modelIDPattern may hold any
+// text, and a config's model is the operator's, so an escape or a new
+// line in either is written escaped, and the warning is one line that
+// drives no terminal and forges no other. A choice made over the config's
+// model as it is stays. Run at startup, before loadModel and before any
+// /set_model can run.
 func (b *Bot) dropStaleChoice() error {
 	var row BotModel
 	if err := b.db.Select("chosen_model", "chosen_over").Where("id = ?", b.botID).Take(&row).Error; err != nil {
@@ -1923,15 +1913,14 @@ func (b *Bot) switchModel(model string) (cleared bool, err error) {
 // the model stored, the choice cleared back to the config's model, or,
 // when the database did not take it, nothing changed. An argument that is
 // the config's own model is taken first, whether or not modelIDPattern
-// takes it (a gateway's "vendor/model": HC2-2 round 3): word for word, the
-// argument and the config's model each compared after strings.Fields, one
-// space between their words, so a run of spaces or a no-break space in the
-// model is typed as one space (round 4; a model with a space at its ends
-// the load refuses: validateConfig, I-5); it switches to the model as the
-// config file writes it, which clears
-// the choice. Any other argument that is not one model ID (modelIDPattern:
-// a space in it, a quote, a leading '-', a '/', over 128 bytes) is
-// refused, with nothing stored, and logged by its length alone.
+// takes it (a gateway's "vendor/model"): word for word, the argument and
+// the config's model each compared after strings.Fields, one space between
+// their words, so a run of spaces or a no-break space in the model is
+// typed as one space (a model with a space at its ends the load refuses:
+// validateConfig); it switches to the model as the config file writes it,
+// which clears the choice. Any other argument that is not one model ID
+// (modelIDPattern: a space in it, a quote, a leading '-', a '/', over 128
+// bytes) is refused, with nothing stored, and logged by its length alone.
 func (b *Bot) setModel(text string, userID int64, reply func(string)) {
 	if !b.hasScope(userID, ScopeModelSet) {
 		reply("Permission denied. Only admins and owners can change the model.")
@@ -1985,12 +1974,12 @@ func (b *Bot) sendRateLimitExceededMessage(ctx context.Context, to replyTarget) 
 // already running on the chat. The sticker joins the conversation inside
 // that turn, so no other turn can read or cover it. A video sticker's sheet,
 // uploaded before its turn (handleVideoSticker), goes as a photo's uploads
-// go when its turn does not get to answer it (answerMedia; scoped Task 6
-// F1): its update's context ended while it waited, it did not join (but for
-// a hand reply that answered it, which keeps it with its row, D5), its
-// sender's /clear took it out of memory, or a clear deleted its row
-// (handleStickerMessage); a disabled connection keeps it, for the
-// connection's history. Any other sticker has no upload to delete.
+// go when its turn does not get to answer it (answerMedia): its update's
+// context ended while it waited, it did not join (but for a hand reply that
+// answered it, which keeps it with its row), its sender's /clear took it
+// out of memory, or a clear deleted its row (handleStickerMessage); a
+// disabled connection keeps it, for the connection's history. Any other
+// sticker has no upload to delete.
 func (b *Bot) runStickerTurn(ctx context.Context, to replyTarget, userMsg Message, message *models.Message) {
 	media, ok := b.beginMediaTurn(ctx, to, userMsg.UserID, userMsg)
 	if !ok {
@@ -2121,11 +2110,11 @@ func (b *Bot) deleteClearedRows(ctx context.Context, hard bool, reach clearReach
 
 // pendingDeletionNote is what a clear's confirmation adds when uploads it
 // deleted could not be deleted from the Files API yet (each counted once,
-// however often the clear's steps met it): the truth (EXT-6). For those
-// recorded for the cleanup job (FileCleanup), that their deletion goes on;
-// for those handed to it untried, past the inline pace's wait (L7), that
-// it is queued; for those whose record could not be stored either (scoped
-// H-B1 M4), only that they could not be deleted.
+// however often the clear's steps met it): the truth. For those recorded
+// for the cleanup job (FileCleanup), that their deletion goes on; for
+// those handed to it untried, past the inline pace's wait, that it is
+// queued; for those whose record could not be stored either, only that
+// they could not be deleted.
 func pendingDeletionNote(u undeleted) string {
 	return countedNote(u.pending, " One uploaded file could not be deleted yet: its deletion is pending and will be retried.",
 		" %d uploaded files could not be deleted yet: their deletion is pending and will be retried.") +
@@ -2174,20 +2163,19 @@ func countedNote(files []string, one, many string) string {
 //
 // A role without the scope a branch needs is refused, and so is an anonymous
 // admin's clear of their own messages in a shared chat: Telegram sends every
-// anonymous admin as the group itself, so theirs cannot be told apart (B11).
+// anonymous admin as the group itself, so theirs cannot be told apart.
 //
 // msgID is the /clear command's Telegram message, in the conversation it
 // clears: a message of the senders it covers sent before it but handled
-// after it is cleared too (siblingCleared, R1). An admin's /clear <user_id>
+// after it is cleared too (siblingCleared). An admin's /clear <user_id>
 // form sent in a group, a supergroup or a channel keeps what the user sent
-// after it in every conversation of that chat (clearSent, HC2-63), as any
-// clear sent there;
-// in the chats it is not sent in it has no such message, and covers only
-// rows stored before its cutoff. Sent in a private chat it keeps nothing
-// there: a private chat holds no one's messages but its own user's, and the
-// forms clear the user's own private chat only when it is not the chat they
-// are sent in (the user's /clear there is their own: the first branch
-// below).
+// after it in every conversation of that chat (clearSent), as any clear
+// sent there; in the chats it is not sent in it has no such message, and
+// covers only rows stored before its cutoff. Sent in a private chat it
+// keeps nothing there: a private chat holds no one's messages but its own
+// user's, and the forms clear the user's own private chat only when it is
+// not the chat they are sent in (the user's /clear there is their own: the
+// first branch below).
 func (b *Bot) clearChatHistory(ctx context.Context, to replyTarget, from profile, targetUserID int64, targetChatID int64, hardDelete bool, msgID int) {
 	currentUserID := from.id
 	mark := clearMark{msgID: msgID, hard: hardDelete}
@@ -2230,13 +2218,13 @@ func (b *Bot) clearChatHistory(ctx context.Context, to replyTarget, from profile
 	// The target's private chat with the bot (the conversation with their ID
 	// and no Business connection) is wholly theirs: a form that covers it
 	// clears it whole, the bot's replies, which echo what was deleted,
-	// included (F3). A Business chat with the target as the customer has the
-	// same chat ID but is shared with the business: there, as in a group, a
-	// supergroup or a channel, only the target's own rows go (B3). Only a
-	// user has a private chat with the bot: a negative ID is a sender chat
-	// (a channel posting in a group, or the group itself for its anonymous
+	// included. A Business chat with the target as the customer has the same
+	// chat ID but is shared with the business: there, as in a group, a
+	// supergroup or a channel, only the target's own rows go. Only a user
+	// has a private chat with the bot: a negative ID is a sender chat (a
+	// channel posting in a group, or the group itself for its anonymous
 	// admins), whose ID is the chat's own or no chat's, so only that
-	// sender's rows go (R8).
+	// sender's rows go.
 	if targetUserID > 0 && (targetChatID == 0 || targetChatID == targetUserID) {
 		cutoff, pending, err = b.clearDirectChat(ctx, hardDelete, targetUserID)
 	}
@@ -2269,11 +2257,10 @@ func (b *Bot) clearWholeChat(ctx context.Context, to replyTarget, userID int64, 
 	if err == nil {
 		// The chat's rows from before rows carried their conversation: a
 		// private chat's, and a group's that has no topics, are all the
-		// conversation's (D3); in a forum, or in a channel's direct-messages
+		// conversation's; in a forum, or in a channel's direct-messages
 		// chat, which keys a conversation per user's topic as a forum does
-		// per topic (S11), or a Business chat, which shares its chat ID with
-		// the customer's private chat, only the clearer's own can be told
-		// apart.
+		// per topic, or a Business chat, which shares its chat ID with the
+		// customer's private chat, only the clearer's own can be told apart.
 		whole := !to.shared || (to.businessConnectionID == "" && !to.forumChat && !to.directTopic)
 		var more undeleted
 		more, err = b.clearLegacyRows(ctx, hardDelete, cutoff, legacyRows{chatID: to.chatID, userID: userID, whole: whole})
@@ -2307,8 +2294,8 @@ func (b *Bot) clearChat(ctx context.Context, hardDelete bool, k convKey, mark cl
 // Telegram message msgID, leaves: those sent after it, by their items
 // (albumsSentAfter), whose rows may not name them yet. Those rows are one
 // argument, a JSON array of their ids, however many there are: one argument
-// each would fail the clear past SQLite's limit of 32,766 in a statement
-// (blind H-C1 #2), and a failed clear keeps its memory pinned.
+// each would fail the clear past SQLite's limit of 32,766 in a statement,
+// and a failed clear keeps its memory pinned.
 func (b *Bot) leavingAlbums(k convKey, msgID int, query string, args []any) (string, []any) {
 	if keep := b.albumsSentAfter(k, msgID); len(keep) > 0 {
 		ids, _ := json.Marshal(keep) // a []uint always marshals
@@ -2319,8 +2306,8 @@ func (b *Bot) leavingAlbums(k convKey, msgID int, query string, args []any) (str
 
 // clearDirectChat clears user's private chat with the bot whole, for an
 // admin's /clear <user_id>: every conversation of it (the chat outside
-// topics and each of its topics, D2), everyone's messages and the bot's, in
-// one step (beginClear), then their rows up to its cutoff. pending are the
+// topics and each of its topics), everyone's messages and the bot's, in one
+// step (beginClear), then their rows up to its cutoff. pending are the
 // files that could not be deleted yet.
 func (b *Bot) clearDirectChat(ctx context.Context, hardDelete bool, user int64) (cutoff uint, pending undeleted, err error) {
 	inChat := func(k convKey) bool { return k.businessConnectionID == "" && k.chatID == user }
@@ -2334,14 +2321,16 @@ func (b *Bot) clearDirectChat(ctx context.Context, hardDelete bool, user int64) 
 	if err != nil {
 		return 0, pending, err
 	}
-	more, err := b.clearLegacyRows(ctx, hardDelete, cutoff, legacyRows{chatID: user, whole: true}) // D3
+	// Its rows from before rows carried their conversation go whole too,
+	// the bot's old replies among them.
+	more, err := b.clearLegacyRows(ctx, hardDelete, cutoff, legacyRows{chatID: user, whole: true})
 	return cutoff, pending.with(more), err
 }
 
 // legacyRows is the scope of a clear among a chat's rows stored before rows
 // carried their conversation (a NULL business_connection_id, which no
 // conversation loads: convScope): the rows of one user in it, or with whole
-// every row in it, the bot's replies included (R3).
+// every row in it, the bot's replies included.
 type legacyRows struct {
 	chatID, userID int64
 	whole          bool
@@ -2354,8 +2343,8 @@ type legacyRows struct {
 // A private chat with the bot had one conversation then as now: a clear of
 // it takes its legacy rows whole, the bot's old replies included, though
 // some of those may be old Business replies to the same customer, which
-// had the same chat ID and cannot be told apart (user decision D3). pending
-// are the files that could not be deleted yet.
+// had the same chat ID and cannot be told apart. pending are the files that
+// could not be deleted yet.
 func (b *Bot) clearLegacyRows(ctx context.Context, hardDelete bool, cutoff uint, l legacyRows) (pending undeleted, err error) {
 	query, args := "bot_id = ? AND business_connection_id IS NULL AND chat_id = ?", []any{b.botID, l.chatID}
 	if !l.whole {
@@ -2422,7 +2411,7 @@ func (b *Bot) clearUserMessages(ctx context.Context, hardDelete bool, c userClea
 		pending = pending.with(more)
 	}
 	if err != nil {
-		b.userClearFailed(c, cutoff) // its cutoff kept for the process's life (L1)
+		b.userClearFailed(c, cutoff) // its cutoff kept for the process's life
 		return 0, pending, err
 	}
 	return cutoff, pending, nil
