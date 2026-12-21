@@ -25,7 +25,7 @@ import (
 // chatMemoriesMu, then turnsMu, then intakeBuffersMu; restartsMu under
 // turnsMu; the peer registry's mu under businessConnsMu; userLimitersMu
 // under albumBuffersMu. holdsMu is a leaf, and a hold's release takes no
-// other lock (M1), so both run under any of them; tombstonesMu, connWorkMu,
+// other lock, so both run under any of them; tombstonesMu, connWorkMu,
 // journalMu, videoRefMu and handReplyRetries' mu are leaves too.
 type Bot struct {
 	tgBot           TelegramClient
@@ -92,13 +92,13 @@ type Bot struct {
 	// with its own cutoff and command (heldClear): a message of theirs at or
 	// below a clear's cutoff was deleted, and never joins or loads, in any
 	// chat, including one whose memory was not loaded then; but for one sent
-	// after that clear's command in the chat it was sent in (HC2-63). Each
+	// after that clear's command in the chat it was sent in. Each
 	// clear is held for clearKeep after it, or for the process's life once
 	// its delete failed (sweepClears), at most maxHeldClears per user, past
 	// which two merge into one that reaches at least what both did by their
 	// cutoffs (heldClears.with, heldClear.merge). In the chat its command was
 	// sent in, a clear also takes a message of theirs sent before it though
-	// stored after its cutoff (clearSent.before, blind G1 F3); guarded by
+	// stored after its cutoff (clearSent.before); guarded by
 	// chatMemoriesMu.
 	allChatsCutoffs map[int64]heldClears
 
@@ -110,7 +110,7 @@ type Bot struct {
 	chatCutoffs map[chatUser]heldClears
 
 	// chatClears holds, per connection and chat ID, the newest cutoff of an
-	// admin's clear of a user's whole private chat (clearDirectChat, M5):
+	// admin's clear of a user's whole private chat (clearDirectChat):
 	// every row of every conversation of it (each topic, loaded, unloaded
 	// or never loaded) at or below it was deleted, and never loads or
 	// joins. Kept for clearKeep after the newest such clear, or for the
@@ -119,16 +119,16 @@ type Bot struct {
 	chatClears map[chatConn]heldCutoff
 
 	// keptClears holds the clear state of each unloaded memory that still
-	// decides anything (unloadLocked, L1), until it loads again or expires.
+	// decides anything (unloadLocked), until it loads again or expires.
 	// Guarded by chatMemoriesMu.
 	keptClears map[convKey]*convClears
 
 	// owed holds, per conversation, the database writes it still owes onto
-	// its rows (its debt, M2: owe, payDebts), loaded or not. Guarded by
+	// its rows (its debt: owe, payDebts), loaded or not. Guarded by
 	// chatMemoriesMu.
 	owed map[convKey]map[owedKey]*owedWrite
 	// unreadSeq is the key of the unread deletion owed last (owedUnread):
-	// each is filed under the next, a key of its own (owe, HC2-49).
+	// each is filed under the next, a key of its own (owe).
 	// Guarded by chatMemoriesMu.
 	unreadSeq uint
 	// unread holds, per conversation, what its unread deletions owed hide
@@ -136,7 +136,7 @@ type Bot struct {
 	// Guarded by chatMemoriesMu.
 	unread map[convKey]*unreadIndex
 	// debtResume is where the next tick's payments start, after it
-	// (debtResumed: once a tick made one); guarded by chatMemoriesMu (N3).
+	// (debtResumed: once a tick made one); guarded by chatMemoriesMu.
 	debtResume  debtPos
 	debtResumed bool
 	// storedThrough is the highest row id the bot has stored (noteStored),
@@ -145,11 +145,11 @@ type Bot struct {
 	storedThrough atomic.Uint64
 
 	// holds counts, per conversation, what keeps it in flight beyond the
-	// turns, batches and texts on their way (hold, L1): an update being
+	// turns, batches and texts on their way (hold): an update being
 	// handled, an album, a deferred restart, a clear deleting its rows;
 	// released is when each conversation's hold was last released, until
 	// the next sweep or cap pass notes its memory used then
-	// (noteReleasesLocked). Guarded by holdsMu, a leaf (M1).
+	// (noteReleasesLocked). Guarded by holdsMu, a leaf.
 	holds    map[convKey]int
 	released map[convKey]time.Duration
 	holdsMu  sync.Mutex
@@ -162,13 +162,13 @@ type Bot struct {
 	// capStuckAt is how many memories were loaded after the last cap pass
 	// that could not get down to the low water mark (0: none since the
 	// tidy tick), and capLogDue when a pass that unloads nothing may log
-	// again (M9). Guarded by chatMemoriesMu.
+	// again. Guarded by chatMemoriesMu.
 	capStuckAt int
 	capLogDue  time.Duration
 
 	// commandLimiters holds each user's handled-command limit (allowCommand),
 	// and posterLimiters, per chat, the limits its channel posters share
-	// (L2, posterLimiter). Guarded by userLimitersMu.
+	// (posterLimiter). Guarded by userLimitersMu.
 	commandLimiters map[int64]*commandLimiter
 	posterLimiters  map[int64]*posterLimiter
 	// limiterCap is the cap of each limiter map (limiterLimit); 0 for
@@ -181,11 +181,11 @@ type Bot struct {
 
 	// noticesOut holds, per Business conversation, its notices whose send is
 	// out, or whose mark is being written once it is (noticeSending,
-	// deliverNotice; HC2-73). Guarded by turnsMu.
+	// deliverNotice). Guarded by turnsMu.
 	noticesOut map[convKey]map[*noticeOut]bool
 	// noticeIDsOut holds, per Business conversation, what its notices have
 	// gone out as that their rows do not record yet (noticeIDsSending,
-	// sendResponse; I-7). Guarded by turnsMu.
+	// sendResponse). Guarded by turnsMu.
 	noticeIDsOut map[convKey]map[*noticeIDs]bool
 
 	// textsOnWay holds, per conversation, the text messages that joined
@@ -305,9 +305,9 @@ type Bot struct {
 
 	// businessConns caches what the bot knows of each Business connection
 	// (businessConnection), businessConnSeq orders its stores, and
-	// businessRefused holds the connections whose refusal was logged (B8).
+	// businessRefused holds the connections whose refusal was logged.
 	// businessStrangers is the connections of users the bot may not serve,
-	// oldest first, at most strangerConnCap of them kept (R15). Guarded by
+	// oldest first, at most strangerConnCap of them kept. Guarded by
 	// businessConnsMu.
 	businessConns     map[string]businessConn
 	businessConnSeq   uint64
@@ -317,18 +317,18 @@ type Bot struct {
 
 	// handReplyRetries is the owner's deleted hand replies whose
 	// restoration could not read what it needs (handRepliesDeleted), which
-	// the tidy tick tries again (retryHandReplies, HC2-57). Its own lock
+	// the tidy tick tries again (retryHandReplies). Its own lock
 	// guards it.
 	handReplyRetries handReplyRetries
 
 	// peers is the registry of the connections the bots of the process
-	// serve (peerBusiness, L6): the process's own, which main shares between
+	// serve (peerBusiness): the process's own, which main shares between
 	// the bots it runs and sets before Start, or this bot's alone (NewBot).
 	// The bot's entries go as it stops (stop).
 	peers *peerRegistry
 
 	// tombstones holds the Telegram messages deletions named, as they were
-	// laid, in their pools and queues (buryMessages, R1, S2, T7); nil until
+	// laid, in their pools and queues (buryMessages); nil until
 	// the first. Guarded by tombstonesMu, which nothing else is taken under:
 	// it may be taken under any other lock.
 	tombstones   *tombstoneState
@@ -336,8 +336,8 @@ type Bot struct {
 
 	// ownMessages holds the ids of the bot's own messages in each Business
 	// chat that no row stands for, as its status line's, a reply's that was
-	// not stored, a notice's that its row could not record (sendResponse,
-	// I-7), or a reply's or a notice's that a deletion took whole
+	// not stored, a notice's that its row could not record (sendResponse),
+	// or a reply's or a notice's that a deletion took whole
 	// (noteOwnTaken), and of those it deleted itself (noteOwnMessages),
 	// under a lock of its own, under which no other is taken: a deletion of
 	// one of them takes no possibly delivered reply.
@@ -351,7 +351,7 @@ type Bot struct {
 
 	// connUpdatesMu makes the bot handle its business_connection updates
 	// one at a time, each from its apply through its stop
-	// (handleBusinessConnection, HC2-65). It is taken under no other lock:
+	// (handleBusinessConnection). It is taken under no other lock:
 	// every lock the stop takes is taken under it.
 	connUpdatesMu sync.Mutex
 
@@ -392,12 +392,11 @@ type Bot struct {
 
 	// beforeFileWrite, when set, runs right after fileReply decided a reply's
 	// filing under the memory lock and released it, before its row is
-	// written: the moment a clear can land between the two (H8). Tests land
-	// one there; production leaves it nil. afterFileWrite runs right after
-	// the row is written, before the second step: where tests stop the
-	// process (M3).
+	// written: the moment a clear can land between the two. Tests land one
+	// there; production leaves it nil. afterFileWrite runs right after the
+	// row is written, before the second step: where tests stop the process.
 	// beforeSettle runs right after the second step, before the row's
-	// settling write (P3).
+	// settling write.
 	beforeFileWrite, afterFileWrite, beforeSettle atomic.Pointer[func(*chatTurn)]
 
 	// beforeDraft, when set, runs on a draft's sender right before it hands
@@ -425,7 +424,7 @@ type Bot struct {
 	videoCap   int64
 	// videoJobs is each conversation's video jobs while one runs, with
 	// those waiting for it in the order they asked (takeVideoJob): one runs
-	// at a time in a conversation (Ruling 12). videoJobsMu guards it: a
+	// at a time in a conversation. videoJobsMu guards it: a
 	// leaf, held for no wait.
 	videoJobsMu sync.Mutex
 	videoJobs   map[convKey]*videoJobQueue
@@ -434,8 +433,8 @@ type Bot struct {
 	// for it (stop).
 	videoJobsAtWork openCount
 	// sheetUploadTokens is the bot's own sheet upload tokens
-	// (maxSheetUploads; HC2-23, per bot since batch D2): read through
-	// sheetUploadPool, which makes them on first use (sheetUploadsOnce).
+	// (maxSheetUploads, per bot): read through sheetUploadPool, which
+	// makes them on first use (sheetUploadsOnce).
 	sheetUploadTokens chan struct{}
 	sheetUploadsOnce  sync.Once
 	// videosKept is whether the bot may hold videos with video off: it
@@ -479,13 +478,13 @@ var errGateStopped = fmt.Errorf("%w (the video gate)", errStartStopped)
 // ffprobe is a release below the floor, a build the gate cannot judge that
 // video.accept_tool_version does not name, or a version run that failed
 // (checkToolVersions). It does not log "video watching on": NewBot does,
-// once the bot's creation has succeeded (HC2-80, F-9). Otherwise it returns
+// once the bot's creation has succeeded. Otherwise it returns
 // nil, logging why when the block asked for the feature: one line, naming
 // the cause (paths are configuration, not content), or one for each tool
 // the version check turned it off for. It also reports whether the gate let
 // the tools run without a whole sandbox for the process (unsandboxedGrants),
 // a grant that stays with the bot it turned video on for: NewBot gives it
-// back when the bot's creation fails after the gate (U-3). Every run of the
+// back when the bot's creation fails after the gate. Every run of the
 // gate, its self-test's and its version reads', runs under ctx, the
 // process's run (NewBot's): the process's stop ends the run in progress
 // at once. Once the process has stopped by a run's end, the gate logs
@@ -503,7 +502,7 @@ func resolveVideo(ctx context.Context, config *BotConfig, install string) (*Vide
 		InfoLogger.Printf("[%s] video: %v; video watching is off", config.ID, err)
 		return nil, false, nil
 	}
-	// Landlock before ABI 3 cannot deny truncation: no sandbox (Ruling 15).
+	// Landlock before ABI 3 cannot deny truncation: no sandbox.
 	abi, probeErr := gateSandbox()
 	noSandbox := sandboxUsable(abi, probeErr)
 	granted := false
@@ -529,7 +528,7 @@ func resolveVideo(ctx context.Context, config *BotConfig, install string) (*Vide
 	// taken.
 	if noSandbox == nil && ctx.Err() == nil && errors.Is(err, errTaskCapUnbound) {
 		// Only the check run can tell: the task cap is probed after the
-		// helper drops its capabilities (Ruling 19 item 4).
+		// helper drops its capabilities.
 		noSandbox = err
 		if !acceptUnsandboxed(err) {
 			return nil, false, nil
@@ -561,7 +560,7 @@ func resolveVideo(ctx context.Context, config *BotConfig, install string) (*Vide
 	}
 	if noSandbox != nil {
 		// From the self-test's report, so every missing layer is named, not
-		// only the first the probe met (Ruling 21 item 2).
+		// only the first the probe met.
 		ErrorLogger.Printf("[%s] Warning: video: ffmpeg runs WITHOUT a full sandbox (%v) because video.allow_unsandboxed is set: "+
 			"a video that exploits ffmpeg could, %s", config.ID, noSandbox, unsandboxedHarm(sandboxHelper, report))
 	}
@@ -587,11 +586,10 @@ func videoRunnable() error {
 
 // unsandboxedHarm is what a video that exploits ffmpeg could do for want of
 // each layer the self-test's report r shows missing, for the opt-out's
-// warning: Landlock (Ruling 19 item 8: reading, writing and running files),
-// the seccomp filter, and a task cap that binds the user, every one of them
-// (Ruling 21 item 2). helper is whether the sandbox helper runs the tools
-// (sandboxHelper); without it there is no layer at all. The gaps line lists
-// the rest.
+// warning: Landlock (reading, writing and running files), the seccomp
+// filter, and a task cap that binds the user, every one of them. helper is
+// whether the sandbox helper runs the tools (sandboxHelper); without it
+// there is no layer at all. The gaps line lists the rest.
 func unsandboxedHarm(helper bool, r sandboxReport) string {
 	if !helper {
 		return "with no sandbox on this OS, do anything the bot's user can: read, write and run any file " +
@@ -620,9 +618,8 @@ func unsandboxedHarm(helper bool, r sandboxReport) string {
 
 // logSandbox logs the sandbox the self-test reported, in every mode that runs
 // video (sandboxSummary): its layers, a partial sandbox's too, and, once,
-// what they leave open (Rulings 15, 16 and 19); and when oom_score_adj, or
-// the check run's nice level (HC2-6), could not be set: each only where
-// the helper sets it, on Linux.
+// what they leave open; and when oom_score_adj, or the check run's nice
+// level, could not be set: each only where the helper sets it, on Linux.
 func logSandbox(botID string, sandboxed bool, report sandboxReport) {
 	for _, line := range sandboxSummary(sandboxHelper, sandboxed, report) {
 		InfoLogger.Printf("[%s] video: %s", botID, line)
@@ -662,10 +659,10 @@ func messageType(msg *models.Message) string {
 // tgClient is given (tests): its Telegram init is tried while its errors may
 // pass, until ctx, the process's run, ends (initTelegramBot). A creation
 // that fails after the video gate let the tools run without a whole sandbox
-// gives that grant back (U-3): a bot that does not start runs no tool. Once
+// gives that grant back: a bot that does not start runs no tool. Once
 // the creation has succeeded, past its last step that can fail (the
 // Telegram init; with a client given, the database reads before it), a bot
-// whose gate turned video on logs "video watching on", once (F-9): a bot
+// whose gate turned video on logs "video watching on", once: a bot
 // whose init was refused, or ended by the process's stop, does not. The
 // video gate runs under ctx too (resolveVideo): a stop by the end of one of
 // its runs ends the creation at once, with errStartStopped
@@ -722,7 +719,7 @@ func NewBot(ctx context.Context, db *gorm.DB, config BotConfig, clock Clock, tgC
 	}
 	defer func() {
 		if err != nil && granted {
-			unsandboxedGrants.Add(-1) // the bot does not start: its gate's grant goes (U-3)
+			unsandboxedGrants.Add(-1) // the bot does not start: its gate's grant goes
 		}
 	}()
 
@@ -776,9 +773,9 @@ func NewBot(ctx context.Context, db *gorm.DB, config BotConfig, clock Clock, tgC
 	}
 
 	// The model a /set_model chose and the bot's row holds overrides the
-	// config's (HC2-2), while the config's model is the one it was made
+	// config's, while the config's model is the one it was made
 	// over: a choice made over another, or over none recorded, is cleared
-	// first, logged (dropStaleChoice, round 2). An override is logged once,
+	// first, logged (dropStaleChoice). An override is logged once,
 	// both named, as a warning: the config file does not say what runs.
 	if err := b.dropStaleChoice(); err != nil {
 		return nil, err
@@ -850,7 +847,7 @@ func anthropicHTTPClient() *http.Client {
 var errRedirectRefused = errors.New("redirect refused")
 
 // refuseRedirect is the CheckRedirect of every HTTP client of the bot's:
-// none follows a redirect (blind H-A #3). Go's client carries every header
+// none follows a redirect. Go's client carries every header
 // but Authorization, Cookie and the like to wherever a redirect points
 // (ElevenLabs' xi-api-key among them), a 307 or 308 the request's body too
 // (a reply's text, a conversation), and the URL it leaves as the Referer
@@ -873,8 +870,8 @@ func (b *Bot) Start(ctx context.Context) {
 		b.maintaining.Go(func() { b.sweepVideosEvery(ctx) }) // its first run sweeps stale video jobs' directories too
 	} else {
 		// A video job's directory that a crash left, a download in it,
-		// goes whatever the bot's video is now (blind Task 5 r2 M2): once,
-		// at the start; hourly only with the video sweep.
+		// goes whatever the bot's video is now: once, at the start; hourly
+		// only with the video sweep.
 		b.maintaining.Go(func() { b.maintenanceStep("stale video jobs", b.sweepStaleVideoJobs) })
 	}
 	b.tgBot.Start(ctx)
@@ -897,7 +894,7 @@ func (b *Bot) runContext() context.Context {
 // first message. go-telegram/bot handles each update of a getUpdates batch
 // on a goroutine of its own, so a new user's first messages can each find no
 // row and each insert one: the unique (bot_id, telegram_id) index lets one
-// through, and the others insert nothing and read the row it stored (S10),
+// through, and the others insert nothing and read the row it stored,
 // so none of those messages is dropped.
 func (b *Bot) getOrCreateUser(userID int64, username string, isOwner bool) (User, error) {
 	user, err := b.findUser(userID)
@@ -1027,7 +1024,7 @@ func (b *Bot) storeMessageIn(db *gorm.DB, message *Message) error {
 // before its upload, as voice notes are stored: a /clear during the upload
 // then covers it, and the photo does not join afterwards. The row carries
 // its conversation, as a text's does. A single video the bot watches is
-// stored so too (Task 5): its caption as its text, its own message its
+// stored so too: its caption as its text, its own message its
 // item, no item list.
 func (b *Bot) storePhotoArrival(message *models.Message, to replyTarget) (Message, error) {
 	return b.storeMediaArrival(message, to, message.ID, nil)
@@ -1035,7 +1032,7 @@ func (b *Bot) storePhotoArrival(message *models.Message, to replyTarget) (Messag
 
 // storeAlbumArrival is storePhotoArrival for an album, as its first item
 // arrives. Until its record write (recordAlbum) names each item's picture
-// with its message (S7), the row stands for the items' messages alone
+// with its message, the row stands for the items' messages alone
 // (TelegramMessageIDs: this item's, and each later one's as it arrives,
 // recordAlbumItem), and names this one as its own message only when it
 // holds its caption. A deletion of one item then takes only that item's
@@ -1043,11 +1040,11 @@ func (b *Bot) storePhotoArrival(message *models.Message, to replyTarget) (Messag
 // (cutRow): naming the first item as the whole row, the row, with no photo
 // of it yet, went whole with that one deletion. A deletion reaches the row
 // whatever becomes of the album, one the rate limit, a failed upload, a
-// disable or a clear leaves aside included (T2). An item a deletion handled
+// disable or a clear leaves aside included. An item a deletion handled
 // before it arrived took (its tombstone) is stored without its message and
-// caption (blind r4 #2): nothing of it is kept, whatever becomes of the
+// caption: nothing of it is kept, whatever becomes of the
 // album, and the album's later items still go into the row. The check is
-// made again once the row is stored (scoped r5 F4): a deletion handled
+// made again once the row is stored: a deletion handled
 // meanwhile, whose lookup ran before the row was there, has the row lose
 // the item's message and caption then (blankDeletedArrival).
 func (b *Bot) storeAlbumArrival(message *models.Message, to replyTarget) (Message, error) {
@@ -1073,17 +1070,16 @@ func (b *Bot) storeAlbumArrival(message *models.Message, to replyTarget) (Messag
 // album's first item, deleted while its row was stored, out of that row, as
 // stored (storeAlbumArrival), only while it is still as stored, its labels
 // and notes too, a compare-and-set: the JSON columns byte for byte as the
-// store wrote them (writtenJSON; HC2-31). It returns the row as the album
+// store wrote them (writtenJSON). It returns the row as the album
 // keeps it: without them. A miss (another write since the store: a deletion that
 // found the row, any write of its columns) reads the row again, its JSON
 // columns as read (readStored), and applies to it the deletions handled by
 // then (discardIfDeletedAsRead, whose trim compares them as read), logged
 // by the row's id alone, so the deleted item's message, caption and note
-// never stay on it (scoped Task 4 r2 #6), and returns what is left of it; a
-// read again that fails owes them (oweBuried), as no write then follows
-// that would apply them. Before its write, its messages count as placed in
-// the unread deletions owed that name them (placeOwed, HC2-48): the row
-// stood for them.
+// never stay on it, and returns what is left of it; a read again that fails
+// owes them (oweBuried), as no write then follows that would apply them.
+// Before its write, its messages count as placed in the unread deletions
+// owed that name them (placeOwed): the row stood for them.
 func (b *Bot) blankDeletedArrival(row Message) Message {
 	items := map[int]bool{row.TelegramMessageID: true}
 	for _, id := range row.TelegramMessageIDs {
@@ -1091,7 +1087,7 @@ func (b *Bot) blankDeletedArrival(row Message) Message {
 	}
 	notes := notesWithout(row.MediaNotes, items)
 	stored := writtenJSON(row) // the row as it stored it
-	// The row stood for them (HC2-48).
+	// The row stood for them.
 	b.placeOwed(row.conv(), standingIn([]Message{row}, items)...)
 	result := b.db.Unscoped().Model(&Message{}).
 		Where("id = ? AND text IS ? AND telegram_message_id IS ? AND telegram_message_ids IS ? AND image_labels IS ? AND media_notes IS ?",
@@ -1102,7 +1098,8 @@ func (b *Bot) blankDeletedArrival(row Message) Message {
 		ErrorLogger.Printf("[%s] taking a deleted item out of album row %d in chat %v: %v", b.config.ID, row.ID, row.conv(), result.Error)
 	}
 	b.markErased()
-	b.dropVideosOfItems(row.conv(), items, "an album item deleted as its row was stored") // A3
+	// The items' videos go with them.
+	b.dropVideosOfItems(row.conv(), items, "an album item deleted as its row was stored")
 	blanked := row
 	blanked.Text, blanked.TelegramMessageID, blanked.TelegramMessageIDs, blanked.MediaNotes = "", 0, nil, notes
 	if result.Error != nil || result.RowsAffected > 0 {
@@ -1127,7 +1124,7 @@ func (b *Bot) blankDeletedArrival(row Message) Message {
 // recordAlbumItem adds the Telegram message id of an album's item that
 // arrived after its first to the album's row (storeAlbumArrival) in the
 // database, after the caller added it to the album's copy under
-// albumBuffersMu and released that (blind r4 #5): the database appends to
+// albumBuffersMu and released that: the database appends to
 // the list as it is there, which a deletion may have trimmed meanwhile, and
 // only while the row's uploads are NULL, none recorded yet: once recorded,
 // they name every photo (a value no writer here makes there, the JSON text
@@ -1188,20 +1185,20 @@ func (b *Bot) photoRowLive(row Message) bool {
 // watch is a note alone, on its own message, with no image and no list: an
 // item has a sheet with a label, or a note, never both. An album's item has
 // an image whatever it is (a photo, a video's sheet, or a video's
-// not-watched picture with the note as its label: decision 1), and an
-// album's record carries no notes.
+// not-watched picture with the note as its label), and an album's
+// record carries no notes.
 //
 // album routes the record to the album write (recordAlbum), its caller's to
-// say, never its row's list's (scoped Task 5 r1 SM13); text and own, the
-// caption and the message it is on, are that write's alone: an album's
-// caption is the one its items brought, on any of them, and own is that
-// item, or else its first kept, always one of items. A single message's
-// record write (recordMedia) ignores them and keeps its row's text and own
-// message as it reads them, so a caption edited during the preparation
-// survives (SPA9). edits are the caption edits the album kept until its
-// record write (albumEdits, HC2-19; nil: none), which that write reads
-// (recordAlbum); captions, the text of each as that write read them, by
-// item, a copy taken under their lock (nil: none).
+// say, never its row's list's; text and own, the caption and the message
+// it is on, are that write's alone: an album's caption is the one its
+// items brought, on any of them, and own is that item, or else its first
+// kept, always one of items. A single message's record write (recordMedia)
+// ignores them and keeps its row's text and own message as it reads them,
+// so a caption edited during the preparation survives. edits are the
+// caption edits the album kept until its record write (albumEdits;
+// nil: none), which that write reads (recordAlbum); captions, the text of
+// each as that write read them, by item, a copy taken under their lock
+// (nil: none).
 type mediaRecord struct {
 	images   []string
 	items    []int
@@ -1216,9 +1213,9 @@ type mediaRecord struct {
 }
 
 // errNoteWouldNotCount is a record write that refused a media note that
-// would not count on the row as written (noteCounts, J1 for notes): a
-// writer's bug. Written, the note would never be shown, and no deletion of
-// its item would reach it; refused, it never is.
+// would not count on the row as written (noteCounts): a writer's bug.
+// Written, the note would never be shown, and no deletion of its item
+// would reach it; refused, it never is.
 var errNoteWouldNotCount = errors.New("a media note would not count on its row")
 
 // errRowHoldsMedia is a record write that found its arrival row already
@@ -1253,16 +1250,16 @@ func (b *Bot) recordMedia(row Message, rec mediaRecord) (Message, bool, error) {
 // rec.own) and their expiry, onto row, the album's row stored as its first
 // item arrived, its later items' messages recorded on it (recordAlbumItem),
 // in one compare-and-set (writeRecord): a caption edited during the album's
-// preparation survives it (SPA9), as a single message's does. A miss reads
+// preparation survives it, as a single message's does. A miss reads
 // the row again, and writes onto it only the items it still lists (albumOnto):
 // a deletion handled meanwhile took the others, whose uploads the caller
 // deletes again. An album's record writes no notes: it leaves media_notes as
-// they are (Task 4 SM4), and is refused when a note there would not count on
+// they are, and is refused when a note there would not count on
 // the row as written (errNoteWouldNotCount), as is a row found holding
 // uploads or labels already (errRowHoldsMedia). It returns the row as
 // written: false, with nothing written, when it lists none of rec's items.
 //
-// The caption edits the album kept until now (rec.edits, HC2-19) are read
+// The caption edits the album kept until now (rec.edits) are read
 // (rec.captions, a copy) and the write made under their lock, and the album
 // then keeps none (recorded): an edit handled meanwhile waits, and then goes
 // to the row as every edit does. The row then holds what it would hold had
@@ -1293,8 +1290,8 @@ func (b *Bot) recordAlbum(row Message, rec mediaRecord) (Message, bool, error) {
 	return written, ok, err
 }
 
-// logKeptEditsNotApplied logs each caption edit an album kept (captions,
-// HC2-19) of an item of its row as written other than that row's own
+// logKeptEditsNotApplied logs each caption edit an album kept (captions)
+// of an item of its row as written other than that row's own
 // message: it is not applied, as an edit of such an item of a recorded
 // album is not, by the row's id and the message's alone
 // (logCaptionEditNotApplied's words). Once, by the write that was made: a
@@ -1314,20 +1311,18 @@ func (b *Bot) logKeptEditsNotApplied(written Message, captions map[int]string) {
 // and that list; its own
 // message rec's (the captioned item, or its first kept), with rec's caption
 // unless cur already holds that message's (an edit made during the
-// preparation, SPA9); when a deletion took rec's own message meanwhile, the
-// row's own message and caption as cur holds them if it still lists that
-// message, else its first item kept, with no caption. Whichever message it
-// is written on, the edit its album kept of that message (rec.captions, the
-// newest: HC2-19) is its caption, as such an edit just after the write
-// would be. Its own message is
-// always one of its list (scoped Task 4 r2 #2, blind Task 3 r3 #1). An
-// item whose own recordAlbumItem write failed (a database error, logged)
-// is not in cur's list either, so it is left out as a deleted one is: the
-// safe direction, as no row then stands for it. Its picture, uploaded
-// already (its fallback picture: its video's link refused it,
-// errRowLacksItem), is deleted again by the caller (recordMediaRow), as
-// every picture is that the row as written does not hold (scoped Task 6
-// F5).
+// preparation); when a deletion took rec's own message meanwhile, the row's
+// own message and caption as cur holds them if it still lists that message,
+// else its first item kept, with no caption. Whichever message it is
+// written on, the edit its album kept of that message (rec.captions, the
+// newest) is its caption, as such an edit just after the write would be.
+// Its own message is always one of its list. An item whose own
+// recordAlbumItem write failed (a database error, logged) is not in cur's
+// list either, so it is left out as a deleted one is: the safe direction,
+// as no row then stands for it. Its picture, uploaded already (its fallback
+// picture: its video's link refused it, errRowLacksItem), is deleted again
+// by the caller (recordMediaRow), as every picture is that the row as
+// written does not hold.
 func albumOnto(cur Message, rec mediaRecord) Message {
 	written := cur
 	written.ImageFileIDs, written.TelegramMessageIDs, written.ImageLabels = nil, nil, nil
@@ -1366,23 +1361,23 @@ func albumOnto(cur Message, rec mediaRecord) Message {
 // (recordMedia, recordAlbum): onto row, its row stored aside at its
 // arrival, it writes columns of what onto makes of the row as read, only
 // while the row is still as read: its text above all, so a caption edited
-// during the preparation survives (SPA9), its own message, and its item
-// list, uploads, labels and notes, the JSON columns byte for byte (col IS
-// ?; HC2-31, HC2-32). The first try holds the row as stored at arrival
+// during the preparation survives, its own message, and its item
+// list, uploads, labels and notes, the JSON columns byte for byte
+// (col IS ?). The first try holds the row as stored at arrival
 // (writtenJSON); on a miss it reads the row again, live (one a clear or a
 // deletion took is not written: false), its JSON columns as read
 // (readStored), and writes what onto makes of that, trimAttempts tries at
 // most (errAlbumRowContended): never a copy read before the miss. A read
 // again that fails gives up, owing the deletions of the row's messages
 // handled by then (oweBuried), as no write then follows that would apply
-// them (Task 3 r5's lesson). onto refuses a row (its error), or finds
-// nothing to write (false). A note that would not count on the row as
-// written is refused (errNoteWouldNotCount), logged by the row's id alone.
-// Written only through gorm's json serializer (Message.ImageLabels,
-// Message.MediaNotes). Once written, the uploads' journal entries close. It
-// returns the row as written. The items the row as read stood for that a
-// write leaves off count as placed in their unread deletions owed
-// (placeOwed), before it is made: a row stood for them.
+// them. onto refuses a row (its error), or finds nothing to write (false).
+// A note that would not count on the row as written is refused
+// (errNoteWouldNotCount), logged by the row's id alone. Written only
+// through gorm's json serializer (Message.ImageLabels, Message.MediaNotes).
+// Once written, the uploads' journal entries close. It returns the row as
+// written. The items the row as read stood for that a write leaves off
+// count as placed in their unread deletions owed (placeOwed), before it is
+// made: a row stood for them.
 func (b *Bot) writeRecord(row Message, onto func(cur Message) (Message, bool, error), columns ...string) (Message, bool, error) {
 	cur, stored := row, writtenJSON(row) // the row as it stored it
 	for try := range trimAttempts {
@@ -1409,7 +1404,7 @@ func (b *Bot) writeRecord(row Message, onto func(cur Message) (Message, bool, er
 				return Message{}, false, errNoteWouldNotCount
 			}
 		}
-		b.placeOwed(cur.conv(), leftOff(cur, written)...) // before the write: a payment that reads no row for them finds them placed (HC2-48)
+		b.placeOwed(cur.conv(), leftOff(cur, written)...) // before the write: a payment that reads no row for them finds them placed
 		result := b.db.Model(&Message{}).
 			Where("id = ? AND text IS ? AND telegram_message_id IS ? AND telegram_message_ids IS ? "+
 				"AND image_file_ids IS ? AND image_labels IS ? AND media_notes IS ?",
@@ -1441,8 +1436,8 @@ func (b *Bot) getOrCreateChatMemory(k convKey) *ChatMemory {
 }
 
 // chatMemoryLocked is getOrCreateChatMemory for a caller holding
-// chatMemoriesMu for writing: conversation k's memory, loaded first if it is
-// not (L1).
+// chatMemoriesMu for writing: conversation k's memory, loaded first if it
+// is not.
 func (b *Bot) chatMemoryLocked(k convKey) *ChatMemory {
 	now := b.monotonic()
 	if chatMemory, exists := b.chatMemories[k]; exists {
@@ -1453,7 +1448,7 @@ func (b *Bot) chatMemoryLocked(k convKey) *ChatMemory {
 	b.memoryGen++
 	chatMemory := &ChatMemory{Messages: make([]Message, 0, len(history)), Size: b.memorySize * 2, generation: b.memoryGen}
 	// The clears of a memory unloaded while they still decide anything
-	// hold for it again (L1, keptClears).
+	// hold for it again (keptClears).
 	if kept := b.keptClearsLocked(k, now); kept != nil {
 		kept.restore(chatMemory)
 		delete(b.keptClears, k)
@@ -1465,7 +1460,7 @@ func (b *Bot) chatMemoryLocked(k convKey) *ChatMemory {
 		}
 		message, ok := view(message)
 		if !ok {
-			continue // a deletion whose write failed: owed (M2)
+			continue // a deletion whose write failed: owed
 		}
 		b.insertLocked(chatMemory, message, len(chatMemory.Messages))
 	}
@@ -1479,7 +1474,7 @@ func (b *Bot) chatMemoryLocked(k convKey) *ChatMemory {
 
 // loadHandReplyID is the Telegram message id of the newest hand reply of a
 // Business conversation's owner that is not deleted, or 0: a memory created
-// after a restart keeps answering by it (D1, S4). Only Business chats have
+// after a restart keeps answering by it. Only Business chats have
 // one. The caller holds chatMemoriesMu, as for the history.
 func (b *Bot) loadHandReplyID(k convKey) int {
 	if k.businessConnectionID == "" {
@@ -1495,7 +1490,7 @@ func (b *Bot) loadHandReplyID(k convKey) int {
 }
 
 // loadedChatMemory is the conversation's memory if it is loaded, or nil,
-// noted as used now (L1).
+// noted as used now.
 func (b *Bot) loadedChatMemory(k convKey) *ChatMemory {
 	b.chatMemoriesMu.RLock()
 	defer b.chatMemoriesMu.RUnlock()
@@ -1524,7 +1519,7 @@ func (b *Bot) loadChatHistory(k convKey) []Message {
 
 // historyQuery is loadChatHistory's query: the conversation's newest rows
 // not aside, by their stamp, which idx_messages_reload serves from the
-// index, with no sort (L1: a load holds the memory lock).
+// index, with no sort (a load holds the memory lock).
 func (b *Bot) historyQuery(k convKey) *gorm.DB {
 	scope, args := b.convScope(k)
 	return b.db.Where(scope, args...).Where("aside = ? OR aside IS NULL", false).
@@ -1537,7 +1532,7 @@ func (b *Bot) historyQuery(k convKey) *gorm.DB {
 // the last one marked answered, if later. A model reply follows the messages
 // its turn read, so those before the last reply are answered and those after
 // it are not, unless a reply stored aside answered them, which marked them.
-// A message the business owner's hand reply answered (D1) is no answerable
+// A message the business owner's hand reply answered is no answerable
 // message while it stands down (StoodDownBy).
 func reloadedAnsweredThrough(messages []Message) uint64 {
 	var marked uint64
@@ -1569,13 +1564,13 @@ func lastRepliedThrough(messages []Message) uint64 {
 // answerable reports whether msg is a user message the model can be asked to
 // answer: one with content to send, from anyone but another business the
 // bot serves (rolePeerBusiness), and not one the business owner's hand reply
-// answered (StoodDownBy, D1): those stay in the conversation as context.
+// answered (StoodDownBy): those stay in the conversation as context.
 func answerable(msg Message) bool {
 	return msg.IsUser && msg.UserRole != rolePeerBusiness && msg.StoodDownBy == 0 && len(contentBlocksForMessage(msg)) > 0
 }
 
 // stoodDown reports whether m is a customer message the business owner's
-// hand reply answered (D1).
+// hand reply answered.
 func stoodDown(m Message) bool { return m.IsUser && m.StoodDownBy != 0 }
 
 // sentID is the Telegram message m was sent as, by Telegram's order: its
@@ -1605,13 +1600,13 @@ func newestSentID(m Message) int {
 
 // sentAfter reports whether m stays when a clear sent as Telegram message
 // msgID of its chat is handled, by Telegram's message ids, which grow in a
-// chat (V1): a user's message when it was sent after the clear (its id, or
+// chat: a user's message when it was sent after the clear (its id, or
 // any of its ids, is above it); anything else, the bot's reply above all,
-// when the newest message it answered was (AnswersTelegramID, user decision
-// D7), however late it went out, or, with none recorded, when its lowest id
-// is (the owner's message, a notice). Never for msgID 0 (no message), nor
-// for a row that knows no message of its own (a legacy row, a reply whose
-// sends were not recorded).
+// when the newest message it answered was (AnswersTelegramID), however late
+// it went out, or, with none recorded, when its lowest id is (the owner's
+// message, a notice). Never for msgID 0 (no message), nor for a row that
+// knows no message of its own (a legacy row, a reply whose sends were
+// not recorded).
 func sentAfter(m Message, msgID int) bool {
 	switch {
 	case msgID == 0:
@@ -1653,18 +1648,17 @@ func (b *Bot) stripDeadFileIDFromMemory(k convKey, deadFileID string) {
 // its image, nor ends up against another, and a note never outlives its
 // item's listing: a strip that takes an item out of the list takes its note,
 // and one that empties the list keeps the note on the row's own message
-// when the list named it, as the row then stands for that message (J1 for
-// notes; a note never comes to count, keepNotes). Labels that do not match
-// the images (a writer's bug) all go, and the images are stripped as ever;
-// a note that did not count before goes too (keepNotes). Either is
-// reported (stray), for the caller that writes the row to log, once
-// (logStray). None left is none (nil). A strip that strips nothing changes
-// nothing. A strip of an album video item's sheet (a dead or expiring
-// upload, never a deletion) takes the item out of the list with it, so the
-// row no longer stands for that item, and its video goes with it: a lookup
-// refuses it, and the hourly sweep removes it (m-1, accepted: video Task
-// 6's decision 2); a strip that empties a single video's list leaves the
-// row its own message, so its video stays.
+// when the list named it, as the row then stands for that message (a note
+// never comes to count, keepNotes). Labels that do not match the images (a
+// writer's bug) all go, and the images are stripped as ever; a note that
+// did not count before goes too (keepNotes). Either is reported (stray),
+// for the caller that writes the row to log, once (logStray). None left is
+// none (nil). A strip that strips nothing changes nothing. A strip of an
+// album video item's sheet (a dead or expiring upload, never a deletion)
+// takes the item out of the list with it, so the row no longer stands for
+// that item, and its video goes with it: a lookup refuses it, and the
+// hourly sweep removes it; a strip that empties a single video's list
+// leaves the row its own message, so its video stays.
 func withoutImages(m *Message, drop func(fileID string, messageID int) bool) (stripped bool, stray strayMedia) {
 	aligned := len(m.TelegramMessageIDs) == len(m.ImageFileIDs)
 	labelled := len(m.ImageLabels) == len(m.ImageFileIDs)
@@ -1711,7 +1705,7 @@ type strayMedia struct {
 // logStray logs what a write of row id dropped that a writer's bug had left
 // on it, by the row's id alone: once per row and write, by the caller that
 // wrote it, never by a copy's cut in memory, a load's view or a
-// compare-and-set's try that missed (scoped Task 4 r1 #4, r2 #3).
+// compare-and-set's try that missed.
 func (b *Bot) logStray(id uint, stray strayMedia) {
 	if stray.labels {
 		ErrorLogger.Printf("[%s] message row %d: its image labels do not match its images, a writer's bug: they are dropped", b.config.ID, id)
@@ -1723,8 +1717,8 @@ func (b *Bot) logStray(id uint, stray strayMedia) {
 
 // joinText is joinConversation for a text message that goes on to a batch or
 // a turn of its own: from its placement until that is on record (landText),
-// it is on its way, and a media turn whose ticket came after it waits for it
-// (G5). It is recorded in the same step under the memory lock as its
+// it is on its way, and a media turn whose ticket came after it waits for
+// it. It is recorded in the same step under the memory lock as its
 // placement, so any ticket taken after it sees it.
 func (b *Bot) joinText(message Message) (held Message, outcome joinOutcome) {
 	var seq uint64
@@ -1772,7 +1766,7 @@ const (
 	joinCleared                 // a /clear deleted the message, or replaced its memory
 	joinWriteFailed             // its row's write failed: the row stays aside
 	joinNoRoom                  // a window of size 0
-	joinAnswered                // the business owner's hand reply answered it first (D1)
+	joinAnswered                // the business owner's hand reply answered it first
 )
 
 func (o joinOutcome) String() string {
@@ -1796,8 +1790,7 @@ func (b *Bot) join(message Message, place func(*ChatMemory) (at int, seq uint64)
 		case why.handReply != 0:
 			// On the bot's run, as no caller's context reaches here: once
 			// the bot is stopping it starts no turn, and the stop cuts
-			// short one it started before (answerRestored; the blind F1b
-			// round 2 review's N1).
+			// short one it started before (answerRestored).
 			b.markStoodDown(message.conv(), []uint{message.ID}, why.handReply)
 			b.restoreIfHandReplyGone(b.runContext(), message.conv(), why.handReply)
 		}
@@ -1817,7 +1810,7 @@ func (b *Bot) join(message Message, place func(*ChatMemory) (at int, seq uint64)
 		InfoLogger.Printf("[%s] message %d in chat %v did not join: %s", b.config.ID, message.ID, message.conv(), outcome)
 		if owed {
 			// Its deletion was owed as its row went live: back aside, out of
-			// every load, a restart's too (P4). Best effort: if this write
+			// every load, a restart's too. Best effort: if this write
 			// fails as well, the row is still owed its delete, which hides it
 			// from every load and join of this process and the tick pays;
 			// only a restart before that shows it (the debt is in memory).
@@ -1836,7 +1829,7 @@ func (b *Bot) join(message Message, place func(*ChatMemory) (at int, seq uint64)
 // holds, or why it did not join.
 //
 // A customer message sent before the business owner's newest hand reply in
-// its conversation, by Telegram's message ids, was answered by it (D1, S4):
+// its conversation, by Telegram's message ids, was answered by it:
 // handled after that reply (a photo uploading, a voice note transcribing, an
 // album buffering, a message of the same getUpdates batch handled later), it
 // does not join, and is marked answered by the reply (join).
@@ -1847,7 +1840,7 @@ func (b *Bot) placeJoining(message Message, place func(*ChatMemory) (at int, seq
 	if b.deletedByClear(chatMemory, message) {
 		return nil, Message{}, joinCleared, refusal{cleared: true, clearedHard: b.deletedHard(chatMemory, message)}
 	}
-	// A deletion of the message whose write failed is owed (M2, N1): as on a
+	// A deletion of the message whose write failed is owed: as on a
 	// load, the message, or the album's photos the deletion took, never
 	// join, whether a tombstone still covers it or not; before place, so a
 	// media message is never pinned. A copy in memory leaves it too.
@@ -1860,7 +1853,7 @@ func (b *Bot) placeJoining(message Message, place func(*ChatMemory) (at int, seq
 	if mark, cleared := siblingCleared(chatMemory, message); cleared {
 		return nil, Message{}, joinCleared, refusal{sibling: mark}
 	}
-	// A deletion of the message handled before it joins (R1): the message,
+	// A deletion of the message handled before it joins: the message,
 	// or the album's photos deleted, never join; the deletion takes the row.
 	if gone := b.buriedOf(message); len(gone) > 0 {
 		cut, _, whole := cutRow(message, gone)
@@ -1871,9 +1864,9 @@ func (b *Bot) placeJoining(message Message, place func(*ChatMemory) (at int, seq
 	}
 	if message.ID != 0 {
 		// A message already in memory that the conversation's boundary
-		// answers (a rejoin of D5's, refused by a hand reply that came after
-		// the one deleted) stays there, stood down by it: its row is not
-		// aside, so the boundary's own deletion finds it there (scoped r4 N1).
+		// answers (a restoration's rejoin, refused by a hand reply that came
+		// after the one deleted) stays there, stood down by it: its row is not
+		// aside, so the boundary's own deletion finds it there.
 		if i := slices.IndexFunc(chatMemory.Messages, func(held Message) bool { return held.ID == message.ID }); i >= 0 {
 			if by := b.answeredByHand(chatMemory, message); by != 0 {
 				chatMemory.Messages[i].StoodDownBy = by
@@ -1911,8 +1904,8 @@ type refusal struct {
 }
 
 // answeredByHand is the Telegram message id of the business owner's hand
-// reply in message's conversation that answered it, one sent after it (D1,
-// S4), or 0: only for a customer message the bot would answer, whose sent id
+// reply in message's conversation that answered it, one sent after it, or 0:
+// only for a customer message the bot would answer, whose sent id
 // is known, while the owner's reply stands the bot down. The caller holds
 // chatMemoriesMu.
 func (b *Bot) answeredByHand(chatMemory *ChatMemory, message Message) int {
@@ -1936,7 +1929,7 @@ type clearMark struct {
 // clearMarks are the /clear commands of one scope (a conversation, or one
 // sender's messages in it) that cover messages sent before them but handled
 // after them: the newest of them, and the newest /clear_hard. Clears are
-// handled in any order (T1), so a /clear_hard handled after a later /clear
+// handled in any order, so a /clear_hard handled after a later /clear
 // lowers neither: a message sent before the /clear still goes as it deleted
 // the rest, and one sent before the /clear_hard for good.
 type clearMarks struct {
@@ -1979,7 +1972,7 @@ func (c clearMarks) hardBefore(m Message) bool {
 
 // clearReach is what a clear deletes of its scope: the rows stored by the
 // time it ran (through, its cutoff), but none sent after its own command
-// (msgID, its Telegram message in the conversation it clears; V1): a clear
+// (msgID, its Telegram message in the conversation it clears): a clear
 // handled late, after messages sent after it, leaves them. A clear with no
 // message in that conversation (an admin's form sent in another chat, msgID
 // 0), and a row that knows no Telegram message of its own, go by the cutoff
@@ -1998,7 +1991,7 @@ func (c clearReach) reaches(m Message) bool {
 // reachesRead reports whether the clear deletes m, a user message a turn read
 // unanswered, by the row and the newest Telegram message the turn recorded
 // of it (readMessage), as reaches would: the window may have trimmed it out
-// of memory since (scoped G1 F1).
+// of memory since.
 func (c clearReach) reachesRead(m readMessage) bool {
 	return m.id <= c.through && (c.msgID == 0 || m.sent <= c.msgID)
 }
@@ -2052,7 +2045,7 @@ func (c clearReach) leavesNoneOf(mem *ChatMemory, p *pendingIntake) bool {
 // it though its row came after the clear's cutoff: its sender (anyone, for a
 // whole clear) sent it before the /clear command, by Telegram's message ids,
 // which grow in a chat, and it was handled after the clear, as two updates
-// of one batch can be (R1). A user's message is sent before it only if each
+// of one batch can be. A user's message is sent before it only if each
 // of its Telegram messages is (newestSentID, as sentAfter reads it): an
 // album with a photo sent after the clear stays, as the clear's delete left
 // it (leavingAlbums). It returns that clear: a /clear_hard among those that
@@ -2078,7 +2071,7 @@ func siblingCleared(chatMemory *ChatMemory, message Message) (clearMark, bool) {
 // conversation, by a sender the clear covers, but handled after it
 // (siblingCleared) goes as that clear deleted the rest, whether it would
 // join or stay aside (a command, a message the rate limit refused, media the
-// bot does not read; S12). It reports whether the row went, and returns what
+// bot does not read). It reports whether the row went, and returns what
 // is left of it otherwise. Only a loaded memory holds a clear's mark (and the
 // clears kept while it is unloaded); an admin's /clear <user_id> [chat_id]
 // held bot-wide covers one in its chat not in memory when it ran too
@@ -2107,7 +2100,7 @@ func (b *Bot) discardIfCleared(row Message) bool {
 }
 
 // clearedSibling is siblingCleared in row's conversation, by its memory if
-// it is loaded, or by its clears kept while it is unloaded (keptClears, L1),
+// it is loaded, or by its clears kept while it is unloaded (keptClears),
 // and by the admin's clears of its sender held bot-wide (heldSiblingLocked):
 // a /clear_hard among those that cover it, if any. It takes
 // chatMemoriesMu.
@@ -2125,7 +2118,7 @@ func (b *Bot) clearedSibling(row Message) (clearMark, bool) {
 // held bot-wide (allChatsCutoffs, chatCutoffs): one whose command was sent
 // in row's chat after row (clearSent.before) covers it, whatever its row,
 // though its conversation, not in memory when that clear ran, holds no
-// mark of it (beginUserClear; blind G1 F3). It returns that clear, a
+// mark of it (beginUserClear). It returns that clear, a
 // /clear_hard among them if any. The caller holds chatMemoriesMu.
 func (b *Bot) heldSiblingLocked(row Message) (clearMark, bool) {
 	var mark clearMark
@@ -2141,7 +2134,7 @@ func (b *Bot) heldSiblingLocked(row Message) (clearMark, bool) {
 // stored after the clear's cutoff (siblingCleared), as that clear deleted
 // the rest: soft, or for good with its uploads. Kept for an upload whose
 // cleanup record could not be stored, the row is owed a delete for good,
-// which the tidy tick records (payHardPart, HC2-55).
+// which the tidy tick records (payHardPart).
 func (b *Bot) deleteSibling(row Message, mark clearMark) {
 	InfoLogger.Printf("[%s] message %d in chat %v was sent before the /clear %d it was handled after: it is cleared",
 		b.config.ID, row.ID, row.conv(), mark.msgID)
@@ -2150,7 +2143,7 @@ func (b *Bot) deleteSibling(row Message, mark clearMark) {
 
 // deleteCleared deletes the row of a message a clear deleted before it
 // could join (placeJoining's deletedByClear), as that clear deleted the
-// rest (HC2-59): soft, or for good with its uploads when a /clear_hard was
+// rest: soft, or for good with its uploads when a /clear_hard was
 // among those clears (hard: deletedHard). Such a row is still there, aside,
 // when that clear left it: an album stored before the clear with an item
 // sent after it, which a deletion took before the album joined
@@ -2175,14 +2168,14 @@ func (b *Bot) deleteCleared(row Message, hard bool) {
 // deleteAsCleared deletes row as a clear deletes: soft, and for good with
 // its uploads when hard, by row as held; with own set, only a row this
 // soft delete took goes for good, by the row as the database then holds
-// it. A failed soft delete is owed, for good too when hard (N5); a row kept
+// it. A failed soft delete is owed, for good too when hard; a row kept
 // for an upload whose cleanup record could not be stored is owed a delete
-// for good, which the tidy tick records (payHardPart, HC2-55).
+// for good, which the tidy tick records (payHardPart).
 func (b *Bot) deleteAsCleared(row Message, hard, own bool) {
 	deleted := b.db.Delete(&Message{}, row.ID)
 	if err := deleted.Error; err != nil {
 		ErrorLogger.Printf("[%s] clearing message row %d: %v", b.config.ID, row.ID, err)
-		// Owed, its delete for good too for a /clear_hard's (N5).
+		// Owed, its delete for good too for a /clear_hard's.
 		b.owe(row.conv(), owedDelete, []uint{row.ID}, owedWrite{hard: hard})
 		return
 	}
@@ -2228,7 +2221,7 @@ func (b *Bot) keepJoined(chatMemory *ChatMemory, held Message, result *gorm.DB) 
 	case result.RowsAffected == 0, b.chatMemories[held.conv()] != chatMemory, b.deletedByClear(chatMemory, held):
 		refused = joinCleared
 	case !b.owedJoins(held):
-		refused, owed = joinCleared, true // its deletion owed meanwhile, its row live now (P4)
+		refused, owed = joinCleared, true // its deletion owed meanwhile, its row live now
 	case !slices.ContainsFunc(chatMemory.Messages, func(m Message) bool { return m.Seq == held.Seq }):
 		InfoLogger.Printf("[%s] message %d in chat %v joined, and later messages already trimmed it out of the window",
 			b.config.ID, held.ID, held.conv())
@@ -2287,8 +2280,8 @@ type chatConn struct {
 // of it: a chat's topics share one run of Telegram message ids) and its
 // message there; none (msgID 0) for a clear with no command. In that chat
 // the clear never deletes a message sent after it, and takes one sent
-// before it though handled after it, as any clear sent there (V1, HC2-63,
-// blind G1 F3); elsewhere it goes by its cutoff alone.
+// before it though handled after it, as any clear sent there; elsewhere
+// it goes by its cutoff alone.
 type clearSent struct {
 	chat  chatConn
 	msgID int
@@ -2330,8 +2323,8 @@ func everyTopic(match func(convKey) bool, k convKey) bool {
 // messages, in every chat or in every conversation with its chat ID, deleted
 // message: any of those held, each up to its cutoff, but for a message sent
 // after its command in the chat it was sent in, where it also deleted one
-// sent before it though stored after its cutoff (heldClears.reaches, HC2-63,
-// blind G1 F3). The caller holds chatMemoriesMu.
+// sent before it though stored after its cutoff (heldClears.reaches).
+// The caller holds chatMemoriesMu.
 func (b *Bot) deletedEverywhere(message Message) bool {
 	return b.allChatsCutoffs[message.UserID].reaches(message) ||
 		b.chatCutoffs[chatUser{chatID: message.ChatID, userID: message.UserID}].reaches(message)
@@ -2421,13 +2414,13 @@ func trimLocked(chatMemory *ChatMemory) {
 // the turn ran have higher sequences, so they stay after the reply. It
 // returns the database ids of the user messages the reply newly answers.
 // The reply records the newest message it answers (answersID): a clear sent
-// in the conversation takes it with that message (D7).
+// in the conversation takes it with that message.
 //
 // The reply is stamped under the memory lock, and its stamp reserved
 // (ChatMemory.filingStamp), so a message that joins before it is inserted
 // is stamped after it: a reload, which goes by timestamp, then keeps
 // memory's order (replyStamp). Its row is stored after the lock is
-// released (H8), aside, in one transaction with the answered marks of the
+// released, aside, in one transaction with the answered marks of the
 // user messages it covers as the first step read them (storeReplyAside),
 // and the reply is then inserted, in a second step under the lock, right
 // after the last message at or below frontier, which messages joined
@@ -2436,9 +2429,9 @@ func trimLocked(chatMemory *ChatMemory) {
 // row: the second step applies the clear as if it had landed before the
 // first, and the clear wins. Only then does the row go live, in one
 // transaction with the final answered marks, if the reply is filed into
-// memory (settleFiledRow, M3): a failure or a crash between the steps
+// memory (settleFiledRow): a failure or a crash between the steps
 // leaves it aside, so no reload brings back a reply a clear wanted gone or
-// aside, and its questions answered (I3); a write that fails is owed (M2).
+// aside, and its questions answered; a write that fails is owed.
 //
 // A turn that read a memory /clear has since replaced (memoryGen no longer
 // the chat's) answers a history that is gone: its reply is not stored at all,
@@ -2449,18 +2442,18 @@ func trimLocked(chatMemory *ChatMemory) {
 // answers, whether a clear of one sender's messages or of the whole
 // conversation, or a Business deletion) files nothing either, with
 // errStaleReply, nor one of a Business connection the bot no longer serves
-// (R6) that delivered nothing. One that delivered a part of its reply
-// before that connection's disable stopped it files that part as any reply
-// (ruling R-a: a disable stops new work and sends, but never erases what
-// the customer read). One whose reply that clear wants aside
-// (replyAside) has it stored aside instead, and not put into memory, and one
-// whose reply a clear of the whole conversation wants nowhere (replyNowhere,
-// D7) has it neither stored nor put into memory: its ID stays 0. What it
-// answers counts as answered all the same. They are read under the lock here
-// (filingOf). A reply a message of which may have gone out with no id
-// (PossiblyDelivered) is filed as any reply, in a Business chat too, so a
-// later turn reads its question answered (ruling R-f, revised): a deletion
-// there that may be of that message takes it (possiblyDeliveredRows).
+// that delivered nothing. One that delivered a part of its reply before that
+// connection's disable stopped it files that part as any reply (a disable
+// stops new work and sends, but never erases what the customer read). One
+// whose reply that clear wants aside (replyAside) has it stored aside
+// instead, and not put into memory, and one whose reply a clear of the whole
+// conversation wants nowhere (replyNowhere) has it neither stored nor put
+// into memory: its ID stays 0. What it answers counts as answered all the
+// same. They are read under the lock here (filingOf). A reply a message of
+// which may have gone out with no id (PossiblyDelivered) is filed as any
+// reply, in a Business chat too, so a later turn reads its question
+// answered: a deletion there that may be of that message takes
+// it (possiblyDeliveredRows).
 func (b *Bot) fileReply(chatMemory *ChatMemory, reply *Message, frontier, covered, memoryGen uint64, turn *chatTurn) ([]uint, error) {
 	plan, err := b.planFiling(chatMemory, reply, frontier, covered, memoryGen, turn)
 	if err != nil {
@@ -2497,7 +2490,7 @@ type filingPlan struct {
 
 // storeReplyAside stores reply's row aside, whatever the first step
 // decided, in one transaction with the answered marks of the user messages
-// marks (M3): until the second step makes it live (settleFiledRow), no load
+// marks: until the second step makes it live (settleFiledRow), no load
 // reads it, and its questions read answered.
 func (b *Bot) storeReplyAside(reply *Message, marks []uint) error {
 	decided := reply.Aside
@@ -2638,7 +2631,7 @@ func (b *Bot) commitFiling(chatMemory *ChatMemory, reply *Message, plan *filingP
 	if _, ok := b.owedView(reply.conv(), *reply); reply.ID != 0 && !ok && !reply.Aside {
 		// A deletion of the reply owed since its row was written (its
 		// tombstone gone, or never laid): it is filed into no memory and
-		// stays aside; what it answered is answered all the same (P3).
+		// stays aside; what it answered is answered all the same.
 		outcome.aside = true
 		reply.Aside = true
 	}
@@ -2652,8 +2645,8 @@ func (b *Bot) commitFiling(chatMemory *ChatMemory, reply *Message, plan *filingP
 	// its ticket, which may be below messages answered while it waited.
 	// A customer message the owner's hand reply answered only after the turn
 	// read it is the bot's answered message now too: no deletion of that
-	// hand reply brings it back (D5). One the turn read as answered by hand
-	// already is not: the reply did not answer it (D5, strict reading).
+	// hand reply brings it back. One the turn read as answered by hand
+	// already is not: the reply did not answer it.
 	var answered []uint
 	for i, m := range chatMemory.Messages {
 		if coversRow(m, covered, byHand) {
@@ -2671,17 +2664,17 @@ func (b *Bot) commitFiling(chatMemory *ChatMemory, reply *Message, plan *filingP
 }
 
 // settleFiledRow writes onto reply's row, stored aside, outside the memory
-// lock, what commitFiling made of it (M3): gone for good (and reply's id 0),
+// lock, what commitFiling made of it: gone for good (and reply's id 0),
 // or else live unless aside, answering the message it answers now, in one
 // transaction with the answered marks of what it covers (answered). A
-// write that fails leaves the row aside, out of every load, and is owed
-// (M2): the tidy tick writes it again. A crash after the aside row's write
-// leaves a delivered reply out of the history, its questions marked
-// answered: H-A's "delivered but not filed". A crash, or a database that
-// never recovers, before a drop leaves the aside row at rest: after a clear
-// that landed between the steps it was built from cleared history, and for
-// a /clear_hard it is not deleted for good; it never loads, and goes at
-// retention or with a later clear (N7).
+// write that fails leaves the row aside, out of every load, and is owed:
+// the tidy tick writes it again. A crash after the aside row's write leaves
+// a delivered reply out of the history, its questions marked answered: the
+// reply is delivered but not filed. A crash, or a database that never
+// recovers, before a drop leaves the aside row at rest: after a clear that
+// landed between the steps it was built from cleared history, and for a
+// /clear_hard it is not deleted for good; it never loads, and goes at
+// retention or with a later clear.
 func (b *Bot) settleFiledRow(reply *Message, outcome filedOutcome, answered []uint) {
 	id, k := reply.ID, reply.conv()
 	if id == 0 {
@@ -2695,11 +2688,12 @@ func (b *Bot) settleFiledRow(reply *Message, outcome filedOutcome, answered []ui
 			return
 		}
 		b.markErased()
-		b.dropVideosOf([]uint{id}, "a clear wanted its row gone") // A3
+		// The row's videos go with it.
+		b.dropVideosOf([]uint{id}, "a clear wanted its row gone")
 		return
 	}
 	w := owedWrite{fix: !reply.Aside || outcome.answers, aside: reply.Aside, answers: reply.AnswersTelegramID, marks: answered, reply: filedKey(*reply)}
-	if err := b.settleRow(context.Background(), k, id, b.settleNow(k, id, w)); err != nil { // decided as its retry is (P3)
+	if err := b.settleRow(context.Background(), k, id, b.settleNow(k, id, w)); err != nil { // decided as its retry is
 		ErrorLogger.Printf("[%s] settling reply row %d in chat %v: %v", b.config.ID, id, k, err)
 		b.owe(k, owedSettle, []uint{id}, w)
 	}
@@ -2724,13 +2718,12 @@ func (b *Bot) settleRow(ctx context.Context, k convKey, id uint, w owedWrite) er
 }
 
 // answersID is the Telegram message id of the newest message a reply filed
-// into messages answers (AnswersTelegramID, D7): among the user messages up
-// to covered that no reply answered before it (above before, answeredThrough
-// as it was), none its turn held as answered by hand (byHand), in memory or
+// into messages answers (AnswersTelegramID): among the user messages up to
+// covered that no reply answered before it (above before, answeredThrough as
+// it was), none its turn held as answered by hand (byHand), in memory or
 // among those its turn read unanswered that the window trimmed since
-// (trimmed: trimmedOf, HC2-67a), and a media turn's own message
-// (mediaSent), which the window may have trimmed too; 0 when none knows its
-// id.
+// (trimmed: trimmedOf), and a media turn's own message (mediaSent), which
+// the window may have trimmed too; 0 when none knows its id.
 func answersID(messages []Message, trimmed []readMessage, covered, before uint64, byHand map[uint]bool, mediaSent int) int {
 	answers := func(seq uint64, id uint) bool { return seq > before && seq <= covered && !byHand[id] }
 	newest := mediaSent
@@ -2875,11 +2868,11 @@ func (b *Bot) snapshotForTurn(turn *chatTurn, chatMemory *ChatMemory) (contextMe
 // cover, in one step under the memory lock, taking turnsMu inside it, the
 // established order: a clear, which applies itself to the turn under the
 // memory lock, lands before the copy, which then lacks its messages, or after
-// the record, which it then sees (blind r5b #2). The context is built from
+// the record, which it then sees. The context is built from
 // the copy outside the lock. The copy ends with the newest user message, as
-// every request must (I1): what follows it is a business owner's message
-// (recordOwnerMessage), or a customer message that owner answered by hand
-// (D1), handled late, which came after what the turn answers, and stays
+// every request must: what follows it is a business owner's message
+// (recordOwnerMessage), or a customer message that owner answered by
+// hand, handled late, which came after what the turn answers, and stays
 // after its reply, as a message that lands while the turn runs does.
 func (b *Bot) readForTurn(turn *chatTurn, chatMemory *ChatMemory) (messages []Message, unanswered bool) {
 	b.snapshotStarting(turn)
@@ -2973,7 +2966,7 @@ func (b *Bot) beginClear(k convKey) (uint, error) {
 // every loaded one match accepts (the topics of a private chat, for an
 // admin's clear of it), with one cutoff. mark is the /clear command sent in
 // k, if it was (siblingCleared): then nothing sent after it goes, by
-// Telegram's message ids (V1, clearReach), however late it is handled. A
+// Telegram's message ids (clearReach), however late it is handled. A
 // memory that holds such a message is not swapped but cleared in place
 // (clearInPlaceLocked); in a swapped one, a media turn whose message, sent
 // after the clear, has not joined yet goes on, and its message joins the new
@@ -2987,7 +2980,7 @@ func (b *Bot) beginClearWhere(match func(convKey) bool, k convKey, mark clearMar
 }
 
 // beginClearHolding is beginClearWhere holding the conversations it clears
-// in flight (hold, L1) until its caller, its rows deleted, releases them
+// in flight (hold) until its caller, its rows deleted, releases them
 // (release): one whose delete failed (deleted false) keeps its clear for
 // the process's life (clearFailed), and is never unloaded, as the rows it
 // meant to delete are still there.
@@ -3008,7 +3001,7 @@ func (b *Bot) beginClearHolding(match func(convKey) bool, k convKey, mark clearM
 	// message too, but would treat the running turn as a clear of one
 	// sender's messages does (stopForRemovalLocked): a media turn whose
 	// answer is on screen, its message cleared, would finish, filed
-	// nowhere, where the swap stops it, its answer cut short (HC2-68's M3).
+	// nowhere, where the swap stops it, its answer cut short.
 	if old := b.chatMemories[k]; old != nil && mark.msgID != 0 &&
 		slices.ContainsFunc(old.Messages, func(m Message) bool { return sentAfter(m, mark.msgID) }) {
 		b.clearInPlaceLocked(k, old, sent, mark)
@@ -3023,7 +3016,7 @@ func (b *Bot) beginClearHolding(match func(convKey) bool, k convKey, mark clearM
 	// A matching conversation unloaded with its clears kept has them
 	// raised to this clear's cutoff, as a loaded one's memory is replaced,
 	// and is held as it is: a failed delete keeps its clears for the
-	// process's life (M4, ruling 9.5).
+	// process's life.
 	var raised []convKey
 	for unloaded, kept := range b.keptClears {
 		if unloaded != k && match(unloaded) {
@@ -3041,7 +3034,7 @@ func (b *Bot) beginClearHolding(match func(convKey) bool, k convKey, mark clearM
 		}
 		fresh.lastUsed.Store(int64(now))
 		// The clears of the memory it replaces, loaded or kept while it is
-		// unloaded, still cover their siblings handled later (T1).
+		// unloaded, still cover their siblings handled later.
 		old := b.chatMemories[key]
 		if kept := b.keptClearsLocked(key, now); old == nil && kept != nil {
 			old = &ChatMemory{}
@@ -3053,7 +3046,7 @@ func (b *Bot) beginClearHolding(match func(convKey) bool, k convKey, mark clearM
 			fresh.clearedHard = old.clearedHard // what a /clear_hard reached of it still goes for good
 		}
 		if key == k && mark.msgID != 0 {
-			// A message sent after the clear, still on its way, joins (V1):
+			// A message sent after the clear, still on its way, joins:
 			// only the cutoffs of clears sent elsewhere hold for every row.
 			fresh.clearedThrough, fresh.sentClear = 0, sent
 			if old != nil {
@@ -3066,9 +3059,9 @@ func (b *Bot) beginClearHolding(match func(convKey) bool, k convKey, mark clearM
 	}
 	release := b.clearHoldLocked(append(slices.Clone(keys), raised...))
 	if everyTopic(match, k) {
-		// Every topic of the chat, never loaded ones too, by one cutoff
-		// (M5): a topic that loads before the delete is done loads none of
-		// the rows it deletes, nor, once the delete failed, ever.
+		// Every topic of the chat, never loaded ones too, by one cutoff: a
+		// topic that loads before the delete is done loads none of the
+		// rows it deletes, nor, once the delete failed, ever.
 		whole := chatConn{conn: k.businessConnectionID, chatID: k.chatID}
 		if b.chatClears == nil {
 			b.chatClears = make(map[chatConn]heldCutoff)
@@ -3127,7 +3120,7 @@ func (b *Bot) clearHoldLocked(keys []convKey) func(deleted bool) {
 }
 
 // chatClearFailed notes that the delete of an admin's clear of chat whole
-// failed: its cutoff is kept for the process's life (ruling 9.5).
+// failed: its cutoff is kept for the process's life.
 func (b *Bot) chatClearFailed(whole chatConn) {
 	b.chatMemoriesMu.Lock()
 	defer b.chatMemoriesMu.Unlock()
@@ -3155,14 +3148,14 @@ func (b *Bot) markClearsFailed(keys []convKey) {
 
 // joinsAfterClear reports whether running is a media turn whose message was
 // sent after the clear mark and has not joined yet: the clear does not stop
-// it (V1). Its message joins the memory the clear swapped in, which it then
+// it. Its message joins the memory the clear swapped in, which it then
 // reads. The caller holds turnsMu.
 func joinsAfterClear(running *chatTurn, mark clearMark) bool {
 	return mark.msgID != 0 && running.mediaSeq != 0 && running.frontierSeq == 0 && running.mediaSent > mark.msgID
 }
 
 // clearInPlaceLocked is beginClearWhere's step for a memory that holds a
-// message sent after the clear (V1): what the clear reaches (sent) leaves
+// message sent after the clear: what the clear reaches (sent) leaves
 // the memory, and never joins it again (sentClear), while the memory, its
 // generation and its turn go on with what was sent after the clear. The
 // turn and the batch are dealt with as for a clear of one sender's messages
@@ -3172,7 +3165,7 @@ func joinsAfterClear(running *chatTurn, mark clearMark) bool {
 // having shown nothing, or, committed, finishes with its reply set aside;
 // one that read only what was sent after it goes on as it was; a batch it
 // leaves no message of is dropped. A committed turn's reply it would set
-// aside is filed nowhere, not even aside (D7): nothing written from what it
+// aside is filed nowhere, not even aside: nothing written from what it
 // deletes is kept. The caller holds chatMemoriesMu.
 func (b *Bot) clearInPlaceLocked(k convKey, mem *ChatMemory, sent clearReach, mark clearMark) {
 	mem.sentClear, mem.clearedAt = sent, b.monotonic()
@@ -3212,9 +3205,9 @@ type userClear struct {
 	// (siblingCleared).
 	mark clearMark
 	// sentIn is an admin's form's command: in the conversations of the chat
-	// it was sent in, nothing of the user's sent after it goes (HC2-63), and
+	// it was sent in, nothing of the user's sent after it goes, and
 	// what they sent before it, handled after it, goes, by its mark there
-	// and its clear held bot-wide (blind G1 F3).
+	// and its clear held bot-wide.
 	sentIn clearSent
 	// hard is whether it deletes for good (/clear_hard), which its clear
 	// held bot-wide says (heldClear.hard, deletedHard).
@@ -3264,13 +3257,12 @@ func (c userClear) rows(b *Bot) (string, []any) {
 // user and chat ID (chatCutoffs) or the same user in every chat
 // (allChatsCutoffs), as it also covers conversations not loaded yet, with
 // its command (c.sentIn): in the chat it was sent in, it leaves what the
-// user sent after it (HC2-63), and, as an own clear does there, takes what
+// user sent after it, and, as an own clear does there, takes what
 // they sent before it though it is handled after it: by its mark in each
 // conversation of that chat in memory (userClearedBefore, siblingCleared),
 // and by its held clear in one not in memory, as it is stored
-// (heldSiblingLocked) or at its join or load (clearSent.before; blind G1
-// F3). A failed delete leaves nothing to undo: the rows it missed stay out
-// of memory.
+// (heldSiblingLocked) or at its join or load (clearSent.before). A failed
+// delete leaves nothing to undo: the rows it missed stay out of memory.
 func (b *Bot) beginUserClear(c userClear) (uint, error) {
 	if c.conv != nil {
 		b.getOrCreateChatMemory(*c.conv)
@@ -3309,14 +3301,14 @@ func (b *Bot) beginUserClear(c userClear) (uint, error) {
 		reach, mark := clearReach{through: cutoff}, c.mark // an own clear's command, sent in conv
 		if c.sentIn.in(k) {
 			// An admin's form, in the chat it was sent in, as an own clear
-			// there: nothing of theirs sent after it goes (V1, HC2-63), and
+			// there: nothing of theirs sent after it goes, and
 			// what they sent before it that is handled after it goes as it
-			// deleted the rest (its mark: siblingCleared, blind G1 F3).
+			// deleted the rest (its mark: siblingCleared).
 			reach.msgID, mark = c.sentIn.msgID, clearMark{msgID: c.sentIn.msgID, hard: c.hard}
 			chatMemory.clearedAt = now
 		}
 		if c.conv != nil {
-			reach.msgID = c.mark.msgID // nothing of theirs sent after it goes (V1)
+			reach.msgID = c.mark.msgID // nothing of theirs sent after it goes
 			if chatMemory.userCutoffs == nil {
 				chatMemory.userCutoffs = make(map[int64]clearReach)
 			}
@@ -3328,7 +3320,7 @@ func (b *Bot) beginUserClear(c userClear) (uint, error) {
 			}
 			chatMemory.userClearedBefore[c.userID] = chatMemory.userClearedBefore[c.userID].with(mark)
 		}
-		budgeted := c.conv != nil && c.conv.businessConnectionID != "" // an own clear in a Business chat (L5)
+		budgeted := c.conv != nil && c.conv.businessConnectionID != "" // an own clear in a Business chat
 		b.stopForRemovalLocked(k, chatMemory, userClearRemoval(chatMemory, c.userID, reach, budgeted))
 		chatMemory.Messages = slices.DeleteFunc(chatMemory.Messages, func(m Message) bool {
 			return m.UserID == c.userID && reach.reaches(m)
@@ -3357,8 +3349,8 @@ func (b *Bot) beginUserClear(c userClear) (uint, error) {
 //     sender and row the turn recorded at its admission;
 //   - batch: whether a waiting batch holds only messages it takes out;
 //   - nowhere: a reply it sets aside is filed nowhere instead (replyNowhere:
-//     a clear of the whole conversation sent in it, D7).
-//   - budgeted: its restarts are bounded (L5, takeRestart): a deletion's,
+//     a clear of the whole conversation sent in it).
+//   - budgeted: its restarts are bounded (takeRestart): a deletion's,
 //     or a clear's of one sender's messages sent in a Business chat (an own
 //     /clear there; beginUserClear).
 type removal struct {
@@ -3394,10 +3386,10 @@ func (b *Bot) userClearFailed(c userClear, cutoff uint) {
 // that reaches reach: every message of theirs it reaches is one it takes out
 // (theirs, when unanswered) and touches (answered too), so a turn that read
 // one restarts without it or, committed, finishes with its reply set aside,
-// as for a whole clear or a deletion (HC2-64); a waiting batch of theirs goes
-// only if the clear leaves none of its messages (one sent after it stays,
-// V1). budgeted is whether its restarts are bounded (L5): an own clear's in
-// a Business chat.
+// as for a whole clear or a deletion; a waiting batch of theirs goes
+// only if the clear leaves none of its messages (one sent after it stays).
+// budgeted is whether its restarts are bounded: an own clear's in a
+// Business chat.
 func userClearRemoval(mem *ChatMemory, userID int64, reach clearReach, budgeted bool) removal {
 	mine := func(m Message) bool { return m.UserID == userID && reach.reaches(m) }
 	return removal{
@@ -3432,9 +3424,8 @@ func userClearRemoval(mem *ChatMemory, userID int64, reach clearReach, budgeted 
 //
 // What the turn answers is the user messages it read unanswered: those
 // memory holds, and those the window trimmed out of it since, which r
-// judges by what the turn recorded of them (r.recorded, trimmedOf; scoped
-// G1 F1), counted as memory's are (senders). readTouched reads memory
-// alone.
+// judges by what the turn recorded of them (r.recorded, trimmedOf),
+// counted as memory's are (senders). readTouched reads memory alone.
 //
 // The caller holds chatMemoriesMu; it takes turnsMu, then intakeBuffersMu.
 func (b *Bot) stopForRemovalLocked(k convKey, chatMemory *ChatMemory, r removal) {
@@ -3509,7 +3500,7 @@ func (b *Bot) stopForRemovalLocked(k convKey, chatMemory *ChatMemory, r removal)
 // restartForRemovalLocked restarts running, which has shown nothing,
 // without what removal r takes, reading memory again: at once, or, for a
 // budgeted removal (a deletion's, or an own clear's in a Business chat)
-// past its restart budget (L5), cancelled all the same, before r's messages
+// past its restart budget, cancelled all the same, before r's messages
 // leave memory, its rerun deferred until the budget gives a token again
 // (deferRestart). A turn already restarting costs no token. The caller holds
 // chatMemoriesMu, then turnsMu.
@@ -3536,7 +3527,7 @@ func (b *Bot) restartForRemovalLocked(k convKey, running *chatTurn, r removal) {
 
 // disabledForRemovalLocked applies removal r to running, a turn its
 // connection's disable stopped, which still files what of its reply went
-// out (R-a), as stopForRemovalLocked would to a committed turn, but starts
+// out, as stopForRemovalLocked would to a committed turn, but starts
 // nothing: one that answers only what r takes (theirs, not others) files
 // nothing (no longer disabled, it is a turn a clear stopped); one that also
 // answers others, or read a message r touches, or whose own media message r
@@ -3561,8 +3552,8 @@ func disabledForRemovalLocked(running *chatTurn, r removal, theirs, others, touc
 // its reply stored aside (replyAside). The media message is known by the
 // sender and row the turn recorded at its admission, not looked up in
 // memory: once the turn read it, later messages can trim it out of the
-// window (scoped r6 #5). It reports whether running was such a turn. The
-// caller holds chatMemoriesMu, then turnsMu.
+// window. It reports whether running was such a turn. The caller holds
+// chatMemoriesMu, then turnsMu.
 func (b *Bot) stopMediaForRemovalLocked(chatMemory *ChatMemory, running *chatTurn, r removal) bool {
 	theirs := r.theirs
 	if running.mediaSeq == 0 || !r.media(running) {
@@ -3596,8 +3587,8 @@ func (b *Bot) stopMediaForRemovalLocked(chatMemory *ChatMemory, running *chatTur
 	if want != 0 {
 		// The rerun answers others' messages in the media turn's place: its
 		// conversation and reply target are the media turn's, and its sender
-		// is the oldest message's it answers (scoped r6 nit 7), as far as a
-		// stored message tells it.
+		// is the oldest message's it answers, as far as a stored message
+		// tells it.
 		req := running.req
 		req.userID, req.username, req.messageTime = oldest.UserID, oldest.Username, int(oldest.Timestamp.Unix())
 		collectLocked(running, &req, want, first)
@@ -3627,12 +3618,12 @@ func (b *Bot) replyIsStale(turn *chatTurn) bool {
 // or will within uploadExpiryMargin, is sent without them, a note standing
 // in for each image, as a self-healed one is (replaceDeadImage), and they
 // leave its row and memory (forgetExpiredUploads): the Files API has
-// dropped them, or will before the request is read (scoped H-B1 r2 F6,
-// blind r2 #4), and an album of more of them than the self-heal retries
-// would fail the turn. A reply's record of frame lookups goes right before
-// it, as a role:"system" message (appendReply), wherever the reply stands:
-// the request places it once its model is known (placeRecords), so these
-// messages are sent only through getAnthropicResponse.
+// dropped them, or will before the request is read, and an album of more
+// of them than the self-heal retries would fail the turn. A reply's record
+// of frame lookups goes right before it, as a role:"system" message
+// (appendReply), wherever the reply stands: the request places it once its
+// model is known (placeRecords), so these messages are sent only
+// through getAnthropicResponse.
 func (b *Bot) buildContextMessages(messages []Message) []anthropic.BetaMessageParam {
 	InfoLogger.Printf("Chat memory contains %d messages", len(messages))
 	if b.config.DebugScreening {
@@ -3645,7 +3636,7 @@ func (b *Bot) buildContextMessages(messages []Message) []anthropic.BetaMessagePa
 	var expired []Message
 	// By the earlier of the two clocks, once Telegram's time is known
 	// (earlierNow): neither a host clock jumped forward nor a Telegram time
-	// forged ahead strips a live upload (scoped H-B1 r3 F1, blind r3 #1).
+	// forged ahead strips a live upload.
 	now, known := b.earlierNow()
 	soon := now.Add(uploadExpiryMargin)
 	for _, msg := range messages {
@@ -3821,11 +3812,11 @@ func recordEntries(m anthropic.BetaSystemMessageParam) string {
 
 // notesText is the media notes a user's message msg shows the model
 // (contentBlocksForMessage): each one that counts on it (noteCounts: on an
-// item it stands for, J1 for notes) and is not blank, in their order, a
-// line each; "" for none, and for a message of anyone else's, whose media
-// is not shown either. A note that does not count is a writer's bug, never
-// shown, and not logged here: the next trim or strip that writes its row
-// drops it (keepNotes) and logs it, once (logStray).
+// item it stands for) and is not blank, in their order, a line each; ""
+// for none, and for a message of anyone else's, whose media is not shown
+// either. A note that does not count is a writer's bug, never shown, and
+// not logged here: the next trim or strip that writes its row drops it
+// (keepNotes) and logs it, once (logStray).
 func notesText(msg Message) string {
 	if !msg.IsUser {
 		return ""
@@ -3850,7 +3841,7 @@ func roleHasScope(role Role, scope string) bool {
 
 // hasScopeIn is hasScope for a sender in the chat to: in a Business chat
 // every sender has an ordinary user's scope, whatever their role, the bot's
-// owner and admins included (T8). The chat is a business's conversation with
+// owner and admins included. The chat is a business's conversation with
 // its customer: a bot admin's commands, what they show of the bot's other
 // chats, and the model's raw errors do not belong in it.
 func (b *Bot) hasScopeIn(to replyTarget, userID int64, scope string) bool {
@@ -3893,7 +3884,7 @@ var adminBotCommands = []models.BotCommand{
 // chat, a failure logged (headed by the bot's identifier, the token masked
 // in it, escaped and cut: tokenMasked, loggedError), on ctx, its caller's,
 // so the caller's end ends the call, and within telegramInitTimeout, as
-// setElevatedCommands sets each at the start (I-2).
+// setElevatedCommands sets each at the start.
 func (b *Bot) registerAdminCommandsForUser(ctx context.Context, telegramID int64) {
 	allCommands := make([]models.BotCommand, 0, len(publicBotCommands)+len(adminBotCommands))
 	allCommands = append(allCommands, publicBotCommands...)
@@ -3945,7 +3936,7 @@ func setElevatedCommands(ctx context.Context, tgBot TelegramClient, users []User
 }
 
 // allowedUpdates are the update types the bot asks getUpdates for: every
-// type handleUpdate reads, and only those. Named explicitly (R15), as an
+// type handleUpdate reads, and only those. Named explicitly, as an
 // unset allowed_updates keeps whatever a deployment set before, and a list
 // from before Business support would hide business_connection and
 // deleted_business_messages. A channel's direct-messages chat arrives as
@@ -4065,19 +4056,18 @@ func initTelegramBot(ctx context.Context, token string, b *Bot) (TelegramClient,
 // message of it may have gone out with no id. It is stored before it is
 // sent, so a clear handled meanwhile reaches it by its row id. In a Business
 // chat the row records the messages it went out as, so a deletion of them
-// takes it (R2), and a deletion of a message no row stands for takes it
-// when it is PossiblyDelivered (ruling R-f), whether handled once it is
-// marked or before that, from its send on (deliverNotice, HC2-73). Each
-// message it goes out as there is the bot's own from the moment its send
-// returns until its row records it, or the row is gone (noticeIDsSending;
-// a deletion of it meanwhile takes no possibly delivered reply), and stays
-// so, in the bot's bounded memory of them (noteOwnMessages), when that
-// record cannot be written (I-7), or will not be, its send having panicked,
-// though not when that record's own write panics (noticeIDsDone). A send
-// that panics ends its registration as it unwinds, what went out noted as
-// the bot's own and its row marked PossiblyDelivered first (deliverNotice,
-// N4, R2-1): a deletion of a message no row stands for then takes the row
-// (ruling R-f).
+// takes it, and a deletion of a message no row stands for takes it when it
+// is PossiblyDelivered, whether handled once it is marked or before that,
+// from its send on (deliverNotice). Each message it goes out as there is
+// the bot's own from the moment its send returns until its row records it,
+// or the row is gone (noticeIDsSending; a deletion of it meanwhile takes no
+// possibly delivered reply), and stays so, in the bot's bounded memory of
+// them (noteOwnMessages), when that record cannot be written, or will not
+// be, its send having panicked, though not when that record's own write
+// panics (noticeIDsDone). A send that panics ends its registration as it
+// unwinds, what went out noted as the bot's own and its row marked
+// PossiblyDelivered first (deliverNotice): a deletion of a message no row
+// stands for then takes the row.
 func (b *Bot) sendResponse(ctx context.Context, to replyTarget, text string) error {
 	notice := b.createMessage(to.conv(), 0, "", "assistant", text, false)
 	notice.Aside = true
@@ -4096,28 +4086,28 @@ func (b *Bot) sendResponse(ctx context.Context, to replyTarget, text string) err
 		// A deletion handled while the notice was registered (deliverNotice:
 		// its send out, or its mark being written) named a message no row
 		// stood for: it may be the notice's, as it may be a reply's
-		// (discardIfUnplaced, ruling R-f). One handled once the row is
-		// marked and the registration over finds it itself
-		// (possiblyDeliveredRows); one handled in between does both, and
-		// this second take finds nothing left to take.
+		// (discardIfUnplaced). One handled once the row is marked and
+		// the registration over finds it itself (possiblyDeliveredRows);
+		// one handled in between does both, and this second take finds
+		// nothing left to take.
 		InfoLogger.Printf("[%s] notice row %d in chat %v may have gone out as message %d, deleted while it was sent", b.config.ID, notice.ID, to.conv(), deleted)
 		notice.Text, notice.PossiblyDelivered = got.text, true
 		// What of it went out under an id stays on screen with no row
 		// standing for it once it is taken: a deletion of that is the
-		// bot's own, and takes no possibly delivered reply (R2-4). Noted
-		// here, though notice as held records none of them yet: the noting
-		// of what a deletion takes whole (noteOwnTaken, R3-1) finds them
-		// too, in the notice's registration (noticeSentIDs, I-7).
+		// bot's own, and takes no possibly delivered reply. Noted here,
+		// though notice as held records none of them yet: the noting of
+		// what a deletion takes whole (noteOwnTaken) finds them too, in
+		// the notice's registration (noticeSentIDs).
 		b.noteOwnMessages(to, got.ids...)
 		b.applyDeletion(context.Background(), to.conv(), map[int]bool{}, []Message{notice}, nil)
 		return err
 	}
 	if len(got.ids) > 0 && to.businessConnectionID != "" {
 		if recErr := b.recordSentIDs(to.conv(), notice.ID, got.ids); recErr != nil {
-			b.noteOwnMessages(to, got.ids...) // no row records them: the bot's own, remembered (I-7)
+			b.noteOwnMessages(to, got.ids...) // no row records them: the bot's own, remembered
 		}
 		notice.TelegramMessageID, notice.TelegramMessageIDs = got.ids[0], got.ids
-		b.discardIfDeleted(notice) // a deletion of it handled before (R1)
+		b.discardIfDeleted(notice) // a deletion of it handled before
 	}
 	return err
 }
@@ -4130,21 +4120,20 @@ func (b *Bot) sendResponse(ctx context.Context, to replyTarget, text string) err
 // is done, on every path, a panic included: a deletion of a message no row
 // stands for, handled until then, is noted on it, and one handled after
 // finds its row marked (possiblyDeliveredRows), so none falls between the
-// two (F-C1), but for a panic: a deletion noted on it then is dropped, as
-// nothing reads deleted once the panic unwinds, and the row, marked, is
-// left for a later one to take (F-3). deleted is the newest message such a
-// deletion named, 0 for none (noticeSent). Each message it goes out as
-// joins sending as its send returns (deliverTurnText). A panic once its
-// send is under way, which leaves no record of what of it went out, notes
-// what sending holds of it as the bot's own (noteOwnMessages: those
-// messages stay on screen, and its row will record none of them, R2-1),
-// then marks its row PossiblyDelivered (markPossiblyDelivered), both before
-// its registrations end, and goes on: a deletion of a message no row stands
-// for then takes it (ruling R-f, N4).
+// two, but for a panic: a deletion noted on it then is dropped, as nothing
+// reads deleted once the panic unwinds, and the row, marked, is left for a
+// later one to take. deleted is the newest message such a deletion named,
+// 0 for none (noticeSent). Each message it goes out as joins sending as its
+// send returns (deliverTurnText). A panic once its send is under way, which
+// leaves no record of what of it went out, notes what sending holds of it
+// as the bot's own (noteOwnMessages: those messages stay on screen, and its
+// row will record none of them), then marks its row PossiblyDelivered
+// (markPossiblyDelivered), both before its registrations end, and goes on:
+// a deletion of a message no row stands for then takes it.
 func (b *Bot) deliverNotice(ctx context.Context, to replyTarget, notice Message, sending *noticeIDs) (got delivered, deleted int, err error) {
 	var out *noticeOut
 	if to.businessConnectionID != "" {
-		out = b.noticeSending(to.conv()) // a deletion while it is out may be of it (HC2-73)
+		out = b.noticeSending(to.conv()) // a deletion while it is out may be of it
 		defer func() { deleted = b.noticeSent(to.conv(), out) }()
 	}
 	ended := false // true on each return: only a panic leaves it false
@@ -4152,7 +4141,7 @@ func (b *Bot) deliverNotice(ctx context.Context, to replyTarget, notice Message,
 		if !ended {
 			// What of it went out under an id stays on screen, and its row
 			// will record none of it: the bot's own, noted while its
-			// registration still holds it (R2-1).
+			// registration still holds it.
 			if ids := b.noticeSentIDs(to.conv(), notice.ID); len(ids) > 0 {
 				b.noteOwnMessages(to, ids...)
 			}
@@ -4170,7 +4159,7 @@ func (b *Bot) deliverNotice(ctx context.Context, to replyTarget, notice Message,
 	}
 	if got.maybe {
 		// It may have gone out with no id: a deletion there of a message no
-		// row stands for may be of it (ruling R-f).
+		// row stands for may be of it.
 		went["possibly_delivered"] = true
 	}
 	if len(went) > 0 {
@@ -4186,8 +4175,8 @@ func (b *Bot) deliverNotice(ctx context.Context, to replyTarget, notice Message,
 
 // markPossiblyDelivered marks notice row row PossiblyDelivered, its send
 // having panicked (deliverNotice): a message of it may be on screen with no
-// id the bot knows (those it knows the id of are noted as its own by then,
-// R2-1). Unscoped, as deliverNotice's own mark.
+// id the bot knows (those it knows the id of are noted as its own by
+// then). Unscoped, as deliverNotice's own mark.
 func (b *Bot) markPossiblyDelivered(row uint) {
 	if err := b.db.Unscoped().Model(&Message{}).Where("id = ?", row).Update("possibly_delivered", true).Error; err != nil {
 		ErrorLogger.Printf("[%s] marking notice %d, whose send panicked, possibly delivered: %v", b.config.ID, row, err)
@@ -4195,14 +4184,15 @@ func (b *Bot) markPossiblyDelivered(row uint) {
 }
 
 // dropNotice deletes the row of a notice that never went out, for good: the
-// bot keeps only what it said (H1).
+// bot keeps only what it said.
 func (b *Bot) dropNotice(notice Message) {
 	if err := b.db.Unscoped().Delete(&Message{}, notice.ID).Error; err != nil {
 		ErrorLogger.Printf("[%s] deleting the row of notice %d, which never went out: %v", b.config.ID, notice.ID, err)
 		return
 	}
 	b.markErased()
-	b.dropVideosOf([]uint{notice.ID}, "its notice never went out") // A3
+	// The row's videos go with it.
+	b.dropVideosOf([]uint{notice.ID}, "its notice never went out")
 }
 
 // noticeJoinFailed tells the sender when their message could not be saved
@@ -4225,7 +4215,7 @@ func (b *Bot) sendNotice(ctx context.Context, to replyTarget, text string) {
 // end (sendReply), then files what of the reply reached the user
 // (recordDelivered), where the turn's context ended. A reply of a turn a
 // clear stopped is neither sent nor filed, and one its connection's disable
-// stopped is not sent, what of it went out before filed (R-a); one a clear
+// stopped is not sent, what of it went out before filed; one a clear
 // of the whole conversation caught before it went out is not either, and
 // the caller writes it again (errReplyRedo).
 func (b *Bot) sendTurnReply(ctx context.Context, turn *chatTurn, to replyTarget, text string) error {
@@ -4233,7 +4223,7 @@ func (b *Bot) sendTurnReply(ctx context.Context, turn *chatTurn, to replyTarget,
 }
 
 // sendErrorReply is sendTurnReply for turn's error reply, which goes out
-// after a lost part of its reply too (ruling R-d).
+// after a lost part of its reply too.
 func (b *Bot) sendErrorReply(ctx context.Context, turn *chatTurn, to replyTarget, text string) error {
 	return b.sendHeldReply(ctx, turn, to, text, replyError)
 }
@@ -4244,7 +4234,7 @@ func (b *Bot) sendHeldReply(ctx context.Context, turn *chatTurn, to replyTarget,
 	if errors.Is(err, errReplyRedo) {
 		return err
 	}
-	b.recordDelivered(turn, to.conv()) // a turn a clear stopped files nothing; one a disable stopped, what went out (R-a)
+	b.recordDelivered(turn, to.conv()) // a turn a clear stopped files nothing; one a disable stopped, what went out
 	if errors.Is(err, errStaleReply) {
 		return nil
 	}
@@ -4257,11 +4247,11 @@ func (b *Bot) sendHeldReply(ctx context.Context, turn *chatTurn, to replyTarget,
 
 // noteSent records on turn what of its reply went out (got): its text, and
 // the Telegram messages it went out as, which the reply's row records once
-// it is filed (recordDelivered), after its last send (R2). A send that
+// it is filed (recordDelivered), after its last send. A send that
 // delivered nothing, of a reply nothing of which reached the user before,
 // leaves nothing of the turn shown, though its claim marked it so
 // (claimReply): a clear or the owner's hand reply from here on meets a turn
-// that showed nothing (scoped H-A F5).
+// that showed nothing.
 func (b *Bot) noteSent(turn *chatTurn, got delivered) {
 	if turn == nil {
 		return
@@ -4270,7 +4260,7 @@ func (b *Bot) noteSent(turn *chatTurn, got delivered) {
 	defer b.turnsMu.Unlock()
 	turn.sentText = joinNonEmpty(turn.sentText, got.text)
 	turn.sentIDs = append(turn.sentIDs, got.ids...)
-	// Recorded here, they are no longer being sent (noteSending, R3-2).
+	// Recorded here, they are no longer being sent (noteSending).
 	turn.sendingIDs = slices.DeleteFunc(turn.sendingIDs, func(id int) bool { return slices.Contains(got.ids, id) })
 	turn.sentMaybe = turn.sentMaybe || got.maybe
 	turn.broken = turn.broken || got.lost
@@ -4294,7 +4284,7 @@ func (b *Bot) replySent(turn *chatTurn) delivered {
 // recordSentIDs writes the messages the bot's row went out as onto the row
 // (TelegramMessageIDs; TelegramMessageID is the first), and onto its copy in
 // conversation k's memory, if memory holds one: the two agree on what a
-// clear reaches (scoped r5 F5). It returns the row's write's error, logged.
+// clear reaches. It returns the row's write's error, logged.
 func (b *Bot) recordSentIDs(k convKey, row uint, ids []int) error {
 	err := b.db.Unscoped().Model(&Message{}).Where("id = ?", row).Select("TelegramMessageID", "TelegramMessageIDs").
 		Updates(&Message{TelegramMessageID: ids[0], TelegramMessageIDs: ids}).Error
@@ -4329,7 +4319,7 @@ func (b *Bot) sendSegment(ctx context.Context, to replyTarget, text string) (int
 	if _, flooded := retryAfter(err); flooded {
 		// Flood control doing its job, not a failure of the bot's: the
 		// delivery waits and sends again, or gives up and says so
-		// (withFloodRetries; scoped H-A F7).
+		// (withFloodRetries).
 		WarnLogger.Printf("[%s] flood control on a send to chat %d with BusinessConnectionID %s: %s",
 			b.config.ID, to.chatID, to.businessConnectionID, loggedError(err))
 		return 0, err
@@ -4643,17 +4633,17 @@ func (b *Bot) recordTurnReply(turn *chatTurn, k convKey, response string) (Messa
 		// Not stored (a clear or a deletion stopped it, a clear wants it
 		// nowhere, or its write failed), what it went out as is still the
 		// bot's own: a deletion of it takes no possibly delivered reply
-		// (ownMessages, HC2-72 F2).
+		// (ownMessages).
 		b.noteOwnMessages(replyTarget{chatID: k.chatID, businessConnectionID: k.businessConnectionID}, sent.ids...)
 	}
 	if err != nil {
 		return Message{}, err
 	}
 	if assistantMessage.ID == 0 {
-		b.markAnswered(k, answered) // filed nowhere (replyNowhere), it still answered; a row's marks went with it (M3)
+		b.markAnswered(k, answered) // filed nowhere (replyNowhere), it still answered; a row's marks went with it
 	}
 	if assistantMessage.ID != 0 {
-		if _, whole := b.discardIfDeleted(assistantMessage); !whole { // a deletion of a message it went out as, handled before (R1)
+		if _, whole := b.discardIfDeleted(assistantMessage); !whole { // a deletion of a message it went out as, handled before
 			b.discardIfUnplaced(turn, assistantMessage)
 		}
 	}
@@ -4664,7 +4654,7 @@ func (b *Bot) recordTurnReply(turn *chatTurn, k convKey, response string) (Messa
 // by a reply of the bot's. A coalesced turn answers the whole batch, so every
 // one of them is marked, not just the newest. One the owner's hand reply
 // answered first keeps its time, and is the bot's answered message now too
-// (StoodDownBy 0, D5).
+// (StoodDownBy 0).
 func (b *Bot) markAnswered(k convKey, ids []uint) {
 	if err := b.markAnsweredIn(b.db, k, ids); err != nil {
 		ErrorLogger.Printf("Error marking user messages as answered: %v", err)
@@ -4679,7 +4669,7 @@ func (b *Bot) markAnsweredIn(db *gorm.DB, k convKey, ids []uint) error {
 }
 
 // markStoodDown records that the business owner's hand reply handReply
-// answered the customer messages with these ids (D1): answered, and by it,
+// answered the customer messages with these ids: answered, and by it,
 // unless a reply of the bot's answered one first.
 func (b *Bot) markStoodDown(k convKey, ids []uint, handReply int) {
 	err := b.markRows(k, ids, "answered_on IS NULL", map[string]any{"answered_on": time.Now(), "stood_down_by": handReply})
