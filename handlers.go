@@ -307,7 +307,7 @@ func (b *Bot) sendVoiceReply(ctx context.Context, turn *chatTurn, to replyTarget
 		if maybe {
 			// It may be out: it counts as sent, and nothing more goes out,
 			// its text fallback included, which could repeat it (R-b).
-			WarnLogger.Printf("[%s] an audio message to chat %v may have reached it before its send failed (%s): it counts as sent (R-b)",
+			WarnLogger.Printf("[%s] an audio message to chat %v may have reached it before its send failed (%s): it counts as sent",
 				b.config.ID, to.conv(), loggedError(err))
 			return delivered{text: text, lost: true, maybe: true}, err
 		}
