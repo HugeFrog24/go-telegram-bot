@@ -435,3 +435,61 @@ func TestSweepStaleVideoJobs_LeavesOneOfAnotherModeOrUser(t *testing.T) { //NOSO
 	assert.Empty(t, errs.String(), "names not the bot's own are logged as information (R2-5)")
 	assert.NotContains(t, logged.String(), "tgbot-", "counts only, never a name")
 }
+
+// A FIFO put in place of a jobs' directory of the bot's own between the
+// sweep's check of it (os.Lstat) and its open is refused at once
+// (openVideoJobsRoot), never opened: opening a FIFO blocks until something
+// opens it to write, and the sweep, with every job it would sweep after,
+// would wait as long. The directory checked is not at its path as it is
+// opened, so it is counted as one that changed as it was opened, the line
+// an error, and nothing in the directory moved away is swept.
+func TestSweepStaleVideoJobs_AFIFOInAJobsDirectorysPlaceAtTheOpenIsRefusedAtOnce(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _, _, _ := videoTurnBot(t)
+	logged := captureErrors(t)
+	counted := captureInfo(t)
+	asIfANewProcess(t)
+	earlier := filepath.Join(videoTempRoot, jobsDirName(b.install)+"-earlier")
+	staleDir(t, filepath.Join(earlier, "video-job-kept"))
+	old := time.Now().Add(-2 * staleVideoJobAge)
+	require.NoError(t, os.Chmod(earlier, 0o700))
+	require.NoError(t, os.Chtimes(earlier, old, old))
+	moved := filepath.Join(t.TempDir(), "moved")
+	tried, swapped := false, error(nil)
+	prev := openVideoJobsRoot
+	t.Cleanup(func() { openVideoJobsRoot = prev })
+	openVideoJobsRoot = func(name string) (*os.Root, error) {
+		if name == earlier && !tried {
+			tried = true
+			if swapped = os.Rename(earlier, moved); swapped == nil {
+				swapped = syscall.Mkfifo(earlier, 0o600)
+			}
+		}
+		return prev(name)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.sweepStaleVideoJobs()
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		if w, err := os.OpenFile(earlier, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil { // a writer, so the open returns
+			_ = w.Close()
+		}
+		<-done
+		t.Fatal("the sweep blocked opening the FIFO in the jobs' directory's place")
+	}
+
+	require.True(t, tried, "the earlier jobs' directory was opened")
+	require.NoError(t, swapped, "the FIFO put in the directory's place")
+	info, err := os.Lstat(earlier)
+	require.NoError(t, err)
+	assert.Equal(t, fs.ModeNamedPipe, info.Mode().Type(), "the FIFO stays")
+	assert.FileExists(t, filepath.Join(moved, "video-job-kept", videoDownloadName), "nothing in the directory moved is swept")
+	assert.Contains(t, logged.String(), "video sweep: 0 stale video job directories removed, 0 could not be; "+
+		"0 earlier video jobs' directories removed, 0 could not be; 0 names not the bot's own, not swept; 1 of the bot's own changed as they were opened, not swept; "+
+		"0 of the bot's own whose names could not be read, not swept\n", "changed, an error")
+	assert.NotContains(t, counted.String(), "video sweep:", "one line, an error")
+}

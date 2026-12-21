@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/go-telegram/bot/models"
@@ -708,8 +709,10 @@ var errVideoJobsDirChanged = errors.New("it changed as it was opened")
 // is info, checked, as an os.Root (openVideoJobsRoot), and returns it if
 // it is the directory checked (os.SameFile): one swapped between the check
 // and the open, for a link to another among others, is refused
-// (errVideoJobsDirChanged). From then on what is made, written and removed
-// in it goes through the Root: the directory opened, wherever it is moved.
+// (errVideoJobsDirChanged), as is a path at which no directory is found
+// as it is opened (ENOTDIR: a FIFO or a file put in its place,
+// openVideoJobsRoot). From then on what is made, written and removed in it
+// goes through the Root: the directory opened, wherever it is moved.
 // On Windows os.SameFile reads info's file ID by its path as it compares
 // (an os.Lstat's is read lazily), so it compares what is at the path then,
 // not what was checked: that is safe there, as the temp directory
@@ -719,6 +722,9 @@ var errVideoJobsDirChanged = errors.New("it changed as it was opened")
 // place before the post-write check is caught by it (videoJobDir.write).
 func openVideoJobsDir(parent string, info fs.FileInfo) (*os.Root, error) {
 	dir, err := openVideoJobsRoot(parent)
+	if errors.Is(err, syscall.ENOTDIR) {
+		return nil, errVideoJobsDirChanged
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -912,8 +918,17 @@ func videoJobYoung(changed time.Time) bool {
 // openVideoJobsRoot opens a video jobs' directory as an os.Root, once it was
 // checked by os.Lstat (os.OpenRoot): a variable, so a test can open another
 // directory in its place, as a swap between the check and the open would,
-// and show that the check after the open (os.SameFile) refuses it.
-var openVideoJobsRoot = os.OpenRoot
+// and show that the check after the open (os.SameFile) refuses it. Off
+// Windows the path is opened with a trailing slash, which only a directory
+// (or a link to one) satisfies: a FIFO or a file put in its place between
+// the check and the open is refused at once (ENOTDIR), where opening a FIFO
+// would block the sweep, or the job, until something opened it to write.
+var openVideoJobsRoot = func(name string) (*os.Root, error) {
+	if runtime.GOOS == "windows" {
+		return os.OpenRoot(name)
+	}
+	return os.OpenRoot(name + "/")
+}
 
 // sweepStaleVideoJobs sweeps b's install's video jobs' directories in the
 // temp directory (videoJobsSweep.candidates): this process's own, those
@@ -1044,6 +1059,7 @@ type videoJobsSweep struct {
 	parents, parentsFailed int // earlier jobs' directories removed, emptied, and those that could not be: removed, opened or looked at
 	planted                int // names a jobs' directory may have that are not the bot's own: another user's, of another mode, a link, a file
 	changed                int // jobs' directories of the bot's own that changed as they were opened (errVideoJobsDirChanged): not swept
+	unlisted               int // jobs' directories of the bot's own, opened, whose names could not be read: not swept
 }
 
 // sweep sweeps the video jobs' directory at path, a candidate whose
@@ -1083,11 +1099,13 @@ func (s *videoJobsSweep) sweep(path string, info fs.FileInfo, own bool) {
 
 // sweepJobs removes the video jobs' directories in dir, a jobs' directory
 // opened, that are not young (videoJobYoung), and reports whether nothing
-// is left in dir.
+// is left in dir. A dir whose names cannot be read is counted apart
+// (unlisted), not as a job's directory that could not be removed: none of
+// its jobs' directories was looked at.
 func (s *videoJobsSweep) sweepJobs(dir *os.Root) bool {
 	names, err := dirNames(dir)
 	if err != nil {
-		s.failed++
+		s.unlisted++
 		return false
 	}
 	left := len(names)
@@ -1123,19 +1141,20 @@ func (s *videoJobsSweep) sweepJobs(dir *os.Root) bool {
 
 // log logs what the sweep did, in one line, counts only, if it did or
 // found anything: as an error if anything could not be removed, opened
-// or looked at, or a directory of the bot's own changed as it was opened
-// (a race); as information otherwise, names not the bot's own among it,
-// which anyone may plant in a shared temp directory.
+// or looked at, a directory of the bot's own changed as it was opened
+// (a race), or one's names could not be read; as information otherwise,
+// names not the bot's own among it, which anyone may plant in a shared
+// temp directory.
 func (s videoJobsSweep) log(bot string) {
 	if s == (videoJobsSweep{}) {
 		return
 	}
 	logger := InfoLogger
-	if s.failed > 0 || s.parentsFailed > 0 || s.changed > 0 {
+	if s.failed > 0 || s.parentsFailed > 0 || s.changed > 0 || s.unlisted > 0 {
 		logger = ErrorLogger
 	}
-	logger.Printf("[%s] video sweep: %d stale video job directories removed, %d could not be; %d earlier video jobs' directories removed, %d could not be; %d names not the bot's own, not swept; %d of the bot's own changed as they were opened, not swept",
-		bot, s.removed, s.failed, s.parents, s.parentsFailed, s.planted, s.changed)
+	logger.Printf("[%s] video sweep: %d stale video job directories removed, %d could not be; %d earlier video jobs' directories removed, %d could not be; %d names not the bot's own, not swept; %d of the bot's own changed as they were opened, not swept; %d of the bot's own whose names could not be read, not swept",
+		bot, s.removed, s.failed, s.parents, s.parentsFailed, s.planted, s.changed, s.unlisted)
 }
 
 // dirNames is the names of the entries of dir itself.
