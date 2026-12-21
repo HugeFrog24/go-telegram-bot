@@ -162,9 +162,9 @@ type anthropicStub struct {
 	url     string
 	streams [][]string
 
-	// With gate set, each stream stops after its first split events until
-	// gate is closed; held, when set, is told each time a stream has sent
-	// those events and stops (awaitHeld).
+	// With gate set, each stream stops after its first split events (all of
+	// a shorter one's) until gate is closed; held, when set, is told each
+	// time a stream has sent those events and stops (awaitHeld).
 	gate  chan struct{}
 	split int
 	held  chan struct{}
@@ -266,13 +266,16 @@ func newAnthropicStub(t *testing.T, streams ...[]string) *anthropicStub {
 
 // newGatedAnthropicStub answers with one stream that stops after its first
 // split events until open is called, the way a slow tool call holds up the
-// real stream. The gate also opens when the test ends.
-func newGatedAnthropicStub(t *testing.T, events []string, split int) (stub *anthropicStub, open func()) {
+// real stream. The gate also opens when the test ends. The streams then, if
+// any, answer the requests after the first, as newAnthropicStub's do, once
+// the gate is open.
+func newGatedAnthropicStub(t *testing.T, events []string, split int, then ...[]string) (stub *anthropicStub, open func()) {
 	t.Helper()
 	gate := make(chan struct{})
 	var once sync.Once
 	open = func() { once.Do(func() { close(gate) }) }
-	stub = serveAnthropicStub(t, &anthropicStub{streams: [][]string{events}, gate: gate, split: split, held: make(chan struct{}, 1)})
+	streams := append([][]string{events}, then...)
+	stub = serveAnthropicStub(t, &anthropicStub{streams: streams, gate: gate, split: split, held: make(chan struct{}, 1)})
 	t.Cleanup(open) // runs before the server's Close, which waits for the handler
 	return stub, open
 }
@@ -364,7 +367,8 @@ func serveAnthropicStub(t testing.TB, stub *anthropicStub) *anthropicStub {
 		w.Header().Set("Content-Type", "text/event-stream")
 		events := stub.streams[min(n, len(stub.streams)-1)]
 		if stub.gate != nil {
-			_, _ = io.WriteString(w, sseFrames(events[:stub.split]))
+			split := min(stub.split, len(events))
+			_, _ = io.WriteString(w, sseFrames(events[:split]))
 			if f, ok := w.(http.Flusher); ok {
 				f.Flush()
 			}
@@ -379,7 +383,7 @@ func serveAnthropicStub(t testing.TB, stub *anthropicStub) *anthropicStub {
 			case <-r.Context().Done():
 				return
 			}
-			events = events[stub.split:]
+			events = events[split:]
 		}
 		_, _ = io.WriteString(w, sseFrames(events))
 	}))

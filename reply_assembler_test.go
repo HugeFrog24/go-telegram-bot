@@ -576,7 +576,9 @@ func TestReplyAssembler_ProgressShowsTheRunRaw(t *testing.T) { //NOSONAR go:S100
 }
 
 // A run of blocks holding only spaces and newlines gives nothing, as an empty
-// block always did.
+// block always did. Nor does it leave anything behind: with notes on, a
+// short line in the next run, before a tool call, is a note, a run of one
+// block as if the empty run had never been.
 func TestReplyAssembler_AWhitespaceRunGivesNothing(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	for _, notes := range []bool{false, true} {
 		a, rec := newTestAssembler(notes)
@@ -587,6 +589,22 @@ func TestReplyAssembler_AWhitespaceRunGivesNothing(t *testing.T) { //NOSONAR go:
 		assert.Empty(t, rec.segments, "notes %v", notes)
 		assert.Empty(t, rec.notes, "notes %v", notes)
 		assert.Equal(t, "", a.reply(), "notes %v", notes)
+	}
+
+	const check = "Let me check its opening hours."
+	for _, empty := range []string{"", "\n\n"} {
+		t.Run(fmt.Sprintf("a block of %q, then a short line before a tool call", empty), func(t *testing.T) {
+			a, rec := newTestAssembler(true)
+			feedRun(a, empty)
+			a.blockStart("server_tool_use")
+			feedRun(a, check)
+			a.blockStart("server_tool_use")
+			feedRun(a, "It opens at 9.")
+			a.responseEnd(anthropic.BetaStopReasonEndTurn)
+			assert.Equal(t, []string{check}, rec.notes, "the empty run left no count behind")
+			assert.Equal(t, []string{"It opens at 9."}, rec.segments)
+			assert.Equal(t, "It opens at 9.", a.reply())
+		})
 	}
 }
 

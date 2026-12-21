@@ -303,10 +303,23 @@ func TestCitedAnswer_IsOneSegmentAndOneReply(t *testing.T) { //NOSONAR go:S100 -
 	assert.Equal(t, "According to the page, the farm is north of the mill\n\nIt opens at 9.", reply)
 }
 
+// firstTextPieceIndex is the index of the first text delta in events: once
+// the bot has it, answer text has streamed.
+func firstTextPieceIndex(t *testing.T, events []string) int {
+	t.Helper()
+	i := slices.IndexFunc(events, func(e string) bool { return strings.Contains(e, `"type":"text_delta"`) })
+	require.GreaterOrEqual(t, i, 0, "no text delta")
+	return i
+}
+
 // In every chat the cited answer goes out as one message, with no blank line
 // in it: the one segment, or the draft's final message, the drafts before it
 // each the run so far. The reply filed, in memory and in its row, is that
-// text, and the next request's assistant message carries it.
+// text, and the next request's assistant message carries it. The stream
+// holds after the answer's first piece of text; in a chat with drafts it
+// goes on only once a draft of it is out. The draft sender is a goroutine of
+// its own, and an answer that ended before it came round would leave no
+// draft, the final message going out all the same.
 func TestCitedAnswer_GoesOutAsOneMessageAndIsFiledWhole(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	for _, answer := range []struct {
 		name, want string
@@ -318,11 +331,22 @@ func TestCitedAnswer_GoesOutAsOneMessageAndIsFiledWhole(t *testing.T) { //NOSONA
 		for _, c := range citedChats() {
 			for _, notes := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s in %s, notes %v", answer.name, c.name, notes), func(t *testing.T) {
-					stub := newAnthropicStub(t, answer.stream, candleFarmStream())
+					stub, open := newGatedAnthropicStub(t, answer.stream, firstTextPieceIndex(t, answer.stream)+1, candleFarmStream())
 					b, tg := citedBot(t, c, notes, stub)
 					drafts := draftTexts(b)
 
-					b.handleUpdate(context.Background(), nil, c.ask(900, "where is the farm?"))
+					ran := make(chan struct{})
+					go func() { // in tests the turn runs inside handleUpdate
+						defer close(ran)
+						b.handleUpdate(context.Background(), nil, c.ask(900, "where is the farm?"))
+					}()
+					stub.awaitHeld(t)
+					if c.drafts {
+						require.Eventually(t, func() bool { return len(drafts()) > 0 },
+							10*time.Second, time.Millisecond, "the answer streamed as drafts")
+					}
+					open()
+					await(t, ran, "the turn")
 					waitAllIdle(t, b)
 
 					assert.Equal(t, []string{answer.want}, sentTexts(tg.sent), "one message")
@@ -391,7 +415,8 @@ func TestCitedAnswer_AShortCitedStretchBeforeASearchIsAnswer(t *testing.T) { //N
 // The bot reads a citation from a text block alone: from the block's start,
 // when it lists one, and from a citations_delta. A citation the stream puts
 // in a block of another kind marks no run: the short text after it, citing
-// nothing, is a note before the next search.
+// nothing, is a note before the next search. Nor does a text block whose
+// start lists none, its citations an empty list.
 func TestCitedAnswer_ACitationIsReadFromItsTextBlock(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	const check = "Let me check its opening hours."
 	strayDelta := fmt.Sprintf(`{"type":"content_block_delta","index":1,"delta":{"type":"citations_delta","citation":%s}}`, newsLocation)
@@ -416,6 +441,11 @@ func TestCitedAnswer_ACitationIsReadFromItsTextBlock(t *testing.T) { //NOSONAR g
 			strayDelta,
 			evBlockStop(1),
 		}, evTextBlock(2, check)}, []string{findingAnswer}, []string{check}},
+		{"a text block whose start lists none", [][]string{evNewsSearch(0), {
+			evBlockStart(2, `{"type":"text","text":"","citations":[]}`),
+			evDelta(2, "text_delta", "text", check),
+			evBlockStop(2),
+		}}, []string{findingAnswer}, []string{check}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			stream := evStream(append(c.before, evNewsSearch(3), evTextBlock(5, findingAnswer), evMessageEnd("end_turn"))...)
@@ -434,25 +464,40 @@ func TestCitedAnswer_ACitationIsReadFromItsTextBlock(t *testing.T) { //NOSONAR g
 
 // With notes on, a cited passage whose text is the API's placeholder is a
 // page's own words, and stays in the answer: only a block citing nothing is
-// ever the API's.
+// ever the API's. So whether its citation comes in a citations_delta or is
+// listed at its block's start.
 func TestCitedAnswer_ACitedPassageThatReadsAsThePlaceholderIsKept(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	const want = `The page's last line reads: "` + interruptedNotePlaceholder + `" and nothing follows it.`
-	stream := evStream(
-		evNewsSearch(0),
-		evTextBlock(2, `The page's last line reads: "`),
-		evCitedTextBlock(3, newsLocation, interruptedNotePlaceholder),
-		evTextBlock(4, `" and nothing follows it.`),
-		evMessageEnd("end_turn"),
-	)
-	b := streamTestBot(t, newAnthropicStub(t, stream), true)
-	rec := &sinkRecorder{}
+	for _, c := range []struct {
+		name    string
+		passage []string
+	}{
+		{"its citation in a citations_delta", evCitedTextBlock(3, newsLocation, interruptedNotePlaceholder)},
+		{"its citation listed at its start", []string{
+			evBlockStart(3, `{"type":"text","text":"","citations":[`+newsLocation+`]}`),
+			evDelta(3, "text_delta", "text", interruptedNotePlaceholder),
+			evBlockStop(3),
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			stream := evStream(
+				evNewsSearch(0),
+				evTextBlock(2, `The page's last line reads: "`),
+				c.passage,
+				evTextBlock(4, `" and nothing follows it.`),
+				evMessageEnd("end_turn"),
+			)
+			b := streamTestBot(t, newAnthropicStub(t, stream), true)
+			rec := &sinkRecorder{}
 
-	reply, err := askStubbedModel(t, b, rec.sinks(true))
+			reply, err := askStubbedModel(t, b, rec.sinks(true))
 
-	require.NoError(t, err)
-	assert.Equal(t, []string{want}, rec.segments)
-	assert.Equal(t, want, reply)
-	assert.Empty(t, rec.notes)
+			require.NoError(t, err)
+			assert.Equal(t, []string{want}, rec.segments)
+			assert.Equal(t, want, reply)
+			assert.Empty(t, rec.notes)
+		})
+	}
 }
 
 // A stream that fails mid-answer ends the run with its finished blocks; the
@@ -637,9 +682,15 @@ func TestCitedAnswer_AStopDuringTheRunsSecondBlockSendsTheRunSoFar(t *testing.T)
 // readMarker is an event the bot does nothing with but log: a delta for a
 // block its response never opened, which the SDK's accumulator refuses, so
 // streamMessages logs "[stream] accumulate failed" and reads on. The bot
-// reads a stream's events in order, on one goroutine, so once that line is
-// logged it has read every event before the marker.
+// reads a stream's events in order, on one goroutine, so once the marker's
+// line is logged (readMarkerLogged, which names the marker's block) it has
+// read every event before the marker.
 const readMarker = `{"type":"content_block_delta","index":99,"delta":{"type":"signature_delta","signature":"bWFyaw=="}}`
+
+// readMarkerLogged is the head of the line the bot logs for readMarker: the
+// SDK's refusal names the event's type and the block's index, 99, which no
+// other event of a test's stream has.
+const readMarkerLogged = "[stream] accumulate failed: received event of type content_block_delta for content block at index 99 but"
 
 // markedCitedStream is the web fetch answer held as heldCitedStream holds it,
 // after the first piece of its second text block, with a readMarker right
@@ -655,7 +706,7 @@ func markedCitedStream(t *testing.T) (stub *anthropicStub, open, read func()) {
 	read = func() {
 		t.Helper()
 		stub.awaitHeld(t)
-		require.Eventually(t, func() bool { return strings.Contains(logged.String(), "[stream] accumulate failed") },
+		require.Eventually(t, func() bool { return strings.Contains(logged.String(), readMarkerLogged) },
 			10*time.Second, time.Millisecond, "the bot read the stream up to its marker")
 	}
 	return stub, open, read
