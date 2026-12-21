@@ -389,39 +389,111 @@ func TestReplyAssembler_ABlockOtherThanTextEndsTheRun(t *testing.T) { //NOSONAR 
 	}
 }
 
-// A short run right before a tool call is one progress note, whatever its
-// blocks; the limit counts the whole run, so a run of short blocks longer
-// than a note is the answer.
-func TestReplyAssembler_AShortRunBeforeAToolIsOneNote(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+// A short run right before a tool call is a progress note only when it is
+// one text block. A run of several is text the API split, as it splits an
+// answer at each citation: the answer, however short.
+func TestReplyAssembler_ARunOfSeveralBlocksBeforeAToolIsAnswer(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	for _, kind := range []string{"tool_use", "server_tool_use", "mcp_tool_use"} {
 		t.Run(kind, func(t *testing.T) {
 			a, rec := newTestAssembler(true)
 			feedRun(a, "Let me ", "check", " the docs. ")
 			a.blockStart(kind)
-			assert.Equal(t, []string{"Let me check the docs."}, rec.notes)
-			assert.Empty(t, rec.segments)
-			assert.Equal(t, "", a.reply())
-			assert.Equal(t, "", rec.lastProgress(), "the draft drops the run that became a note")
+			assert.Equal(t, []string{"Let me check the docs."}, rec.segments)
+			assert.Empty(t, rec.notes)
+			assert.Equal(t, "Let me check the docs.", a.reply())
 		})
 	}
 
 	half := strings.Repeat("ж", maxTextNoteRunes/2) // 140 runes
 	a, rec := newTestAssembler(true)
-	feedRun(a, half, half) // 280 runes in all: still a note
+	feedRun(a, half, half) // two blocks, 280 runes in all
 	a.blockStart("tool_use")
-	assert.Equal(t, []string{half + half}, rec.notes)
-	assert.Empty(t, rec.segments)
+	assert.Empty(t, rec.notes)
+	assert.Equal(t, []string{half + half}, rec.segments)
 
+	// One block of the same 280 runes is a note.
 	b, rec2 := newTestAssembler(true)
-	feedRun(b, half, half, "ж") // 281 runes, no block over 140: the answer
+	feedRun(b, half+half)
 	b.blockStart("tool_use")
-	assert.Empty(t, rec2.notes)
-	assert.Equal(t, []string{half + half + "ж"}, rec2.segments)
+	assert.Equal(t, []string{half + half}, rec2.notes)
+	assert.Empty(t, rec2.segments)
+	assert.Equal(t, "", rec2.lastProgress(), "the draft drops the run that became a note")
+}
+
+// feedCited hands a one text block of the run that cites a source, as the
+// stream reports one: its start, its citation, its text.
+func feedCited(a *replyAssembler, text string) {
+	a.blockStart("text")
+	a.cites()
+	a.progress(text)
+	a.textDone(text)
+}
+
+// A run citing a source is the answer, never a note, however short: a
+// citation in any of its blocks makes it so. The citation is its run's alone:
+// the next run, one short block citing nothing, before a tool call, is a
+// note.
+func TestReplyAssembler_ACitedRunBeforeAToolIsAnswer(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, kind := range []string{"tool_use", "server_tool_use", "mcp_tool_use"} {
+		t.Run(kind, func(t *testing.T) {
+			a, rec := newTestAssembler(true)
+			feedCited(a, "The farm reopened on Monday.")
+			a.blockStart(kind)
+			assert.Equal(t, []string{"The farm reopened on Monday."}, rec.segments)
+			assert.Empty(t, rec.notes)
+
+			feedRun(a, "Let me check its hours.")
+			a.blockStart(kind)
+			assert.Equal(t, []string{"Let me check its hours."}, rec.notes, "the next run cites nothing")
+			assert.Equal(t, []string{"The farm reopened on Monday."}, rec.segments)
+			assert.Equal(t, "The farm reopened on Monday.", a.reply())
+		})
+	}
+	// The cited block ends the run, after an uncited one.
+	a, rec := newTestAssembler(true)
+	feedRun(a, "Per the news, ")
+	feedCited(a, "the farm reopened.")
+	a.blockStart("server_tool_use")
+	assert.Equal(t, []string{"Per the news, the farm reopened."}, rec.segments)
+	assert.Empty(t, rec.notes)
+}
+
+// A cut in a run of two blocks, and the same two blocks before a tool call,
+// give the same answer: one rule decides at every end of a run.
+func TestReplyAssembler_ACutAndAToolCallTakeARunAlike(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, cited := range []bool{false, true} {
+		t.Run(fmt.Sprintf("second block cited %v", cited), func(t *testing.T) {
+			two := func(a *replyAssembler) {
+				feedRun(a, "Let me ")
+				if cited {
+					feedCited(a, "check the docs.")
+				} else {
+					feedRun(a, "check the docs.")
+				}
+			}
+			cut, rec := newTestAssembler(true)
+			two(cut)
+			cut.blockStart("text")
+			cut.progress(" Hm") // never finished
+			cut.streamCut()
+
+			tool, rec2 := newTestAssembler(true)
+			two(tool)
+			tool.blockStart("server_tool_use")
+
+			assert.Equal(t, []string{"Let me check the docs."}, rec.segments)
+			assert.Equal(t, rec.segments, rec2.segments)
+			assert.Empty(t, rec.notes)
+			assert.Empty(t, rec2.notes)
+		})
+	}
 }
 
 // A run never spans two requests: a pause_turn ends it, and the next
 // request's text is a run of its own. The held rule across the pause is as
-// before: the next request's first block decides.
+// before: a run that may be a note, one short block citing nothing, is held,
+// and the next request's first block decides. Any other run is answer at the
+// pause.
 func TestReplyAssembler_APauseEndsTheRun(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	t.Run("notes off", func(t *testing.T) {
 		a, rec := newTestAssembler(false)
@@ -433,11 +505,11 @@ func TestReplyAssembler_APauseEndsTheRun(t *testing.T) { //NOSONAR go:S100 -- un
 		assert.Equal(t, []string{"Let me look.", "Found it."}, rec.segments)
 		assert.Equal(t, "Let me look.\n\nFound it.", a.reply())
 	})
-	t.Run("notes on, text next", func(t *testing.T) {
+	t.Run("notes on, one block, text next", func(t *testing.T) {
 		a, rec := newTestAssembler(true)
-		feedRun(a, "Let me ", "look.")
+		feedRun(a, "Let me look.")
 		a.responseEnd(anthropic.BetaStopReasonPauseTurn)
-		assert.Empty(t, rec.segments, "a short run is held across the pause")
+		assert.Empty(t, rec.segments, "a short block is held across the pause")
 		feedRun(a, "Found ", "it.") // the first block, text: the held run was answer
 		assert.Equal(t, []string{"Let me look."}, rec.segments)
 		a.responseEnd(anthropic.BetaStopReasonEndTurn)
@@ -445,9 +517,9 @@ func TestReplyAssembler_APauseEndsTheRun(t *testing.T) { //NOSONAR go:S100 -- un
 		assert.Equal(t, "Let me look.\n\nFound it.", a.reply())
 		assert.Empty(t, rec.notes)
 	})
-	t.Run("notes on, a tool call next", func(t *testing.T) {
+	t.Run("notes on, one block, a tool call next", func(t *testing.T) {
 		a, rec := newTestAssembler(true)
-		feedRun(a, "Let me ", "look.")
+		feedRun(a, "Let me look.")
 		a.responseEnd(anthropic.BetaStopReasonPauseTurn)
 		a.blockStart("server_tool_use")
 		assert.Equal(t, []string{"Let me look."}, rec.notes)
@@ -455,6 +527,26 @@ func TestReplyAssembler_APauseEndsTheRun(t *testing.T) { //NOSONAR go:S100 -- un
 		a.responseEnd(anthropic.BetaStopReasonEndTurn)
 		assert.Equal(t, []string{"Found it."}, rec.segments)
 	})
+	for _, c := range []struct {
+		name string
+		feed func(*replyAssembler)
+	}{
+		{"two blocks", func(a *replyAssembler) { feedRun(a, "Let me ", "look.") }},
+		{"one cited block", func(a *replyAssembler) { feedCited(a, "Let me look.") }},
+	} {
+		t.Run("notes on, "+c.name+", a tool call next", func(t *testing.T) {
+			a, rec := newTestAssembler(true)
+			c.feed(a)
+			a.responseEnd(anthropic.BetaStopReasonPauseTurn)
+			assert.Equal(t, []string{"Let me look."}, rec.segments, "answer at the pause")
+			a.blockStart("server_tool_use")
+			assert.Empty(t, rec.notes)
+			feedRun(a, "Found ", "it.")
+			a.responseEnd(anthropic.BetaStopReasonEndTurn)
+			assert.Equal(t, []string{"Let me look.", "Found it."}, rec.segments)
+			assert.Equal(t, "Let me look.\n\nFound it.", a.reply())
+		})
+	}
 }
 
 // The draft shows the run as it streams, raw: the answer so far, then the
@@ -537,6 +629,13 @@ func TestReplyAssembler_APlaceholderBlockIsLeftOutOfItsRun(t *testing.T) { //NOS
 	a.responseEnd(anthropic.BetaStopReasonEndTurn)
 	assert.Equal(t, []string{"Here is the answer."}, rec.segments)
 
+	// After a cited block of its run too: a citation is its own block's.
+	c, rec3 := newTestAssembler(true)
+	feedCited(c, "Here is the answer.")
+	feedRun(c, " "+interruptedNotePlaceholder+"\n")
+	c.responseEnd(anthropic.BetaStopReasonEndTurn)
+	assert.Equal(t, []string{"Here is the answer."}, rec3.segments)
+
 	// With notes off no block is a progress update's: the text is the
 	// model's, kept as any.
 	b, rec2 := newTestAssembler(false)
@@ -545,11 +644,31 @@ func TestReplyAssembler_APlaceholderBlockIsLeftOutOfItsRun(t *testing.T) { //NOS
 	assert.Equal(t, []string{interruptedNotePlaceholder}, rec2.segments)
 }
 
+// A block citing a source is the source's words, never the API's: one whose
+// text is the placeholder stays in its run, with notes on too.
+func TestReplyAssembler_ACitedPlaceholderStaysInItsRun(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const want = `The page's last line reads: "` + interruptedNotePlaceholder + `" and nothing follows it.`
+	a, rec := newTestAssembler(true)
+	feedRun(a, `The page's last line reads: "`)
+	feedCited(a, interruptedNotePlaceholder)
+	feedRun(a, `" and nothing follows it.`)
+	a.responseEnd(anthropic.BetaStopReasonEndTurn)
+	assert.Equal(t, []string{want}, rec.segments)
+	assert.Equal(t, want, a.reply())
+
+	// Alone too.
+	b, rec2 := newTestAssembler(true)
+	feedCited(b, interruptedNotePlaceholder)
+	b.responseEnd(anthropic.BetaStopReasonEndTurn)
+	assert.Equal(t, []string{interruptedNotePlaceholder}, rec2.segments)
+}
+
 // A stream that ends before its response does (an error, a cancel) ends the
-// run with its finished blocks; the block still streaming is no part of it.
-// The finished blocks go as at the response's end: a run of one held when it
-// is short, with notes on, for the next request, if any, to decide; but once
-// a text block started after the run's first, the run is answer.
+// run with its finished blocks; the block still streaming is no part of its
+// text. The finished blocks go as at the response's end: a run of one held
+// when it is short, with notes on, for the next request, if any, to decide;
+// but once a text block started after the run's first, the run is answer,
+// as it is before a tool call.
 func TestReplyAssembler_AStreamCutEndsTheRun(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	for _, notes := range []bool{false, true} {
 		t.Run(fmt.Sprintf("notes %v: a text block streaming", notes), func(t *testing.T) {
@@ -604,15 +723,33 @@ func TestReplyAssembler_AStreamCutEndsTheRun(t *testing.T) { //NOSONAR go:S100 -
 	assert.Empty(t, rec3.segments)
 	assert.Equal(t, "", c.reply())
 
-	// A run counts its own blocks: one block after an earlier run, and a
-	// tool call between, is a run of one.
+	// A run counts its own blocks: one block after an earlier run of two,
+	// and a tool call between, is a run of one.
 	e, rec5 := newTestAssembler(true)
 	feedRun(e, "Let me check ", "the page.")
 	e.blockStart("server_tool_use")
+	assert.Equal(t, []string{"Let me check the page."}, rec5.segments, "a run of two is answer")
 	feedRun(e, "Let me look.")
 	e.streamCut()
-	assert.Equal(t, []string{"Let me check the page."}, rec5.notes)
-	assert.Empty(t, rec5.segments, "held, as a run of one")
+	assert.Equal(t, []string{"Let me check the page."}, rec5.segments, "held, as a run of one")
+	assert.Empty(t, rec5.notes)
+
+	// And its own citations: one block citing nothing after a cited run is
+	// held at a cut too.
+	f, rec6 := newTestAssembler(true)
+	feedCited(f, "The farm reopened.")
+	f.blockStart("server_tool_use")
+	feedRun(f, "Let me look.")
+	f.streamCut()
+	assert.Equal(t, []string{"The farm reopened."}, rec6.segments, "held, citing nothing")
+	f.blockStart("server_tool_use") // the retried request opens with a tool call
+	assert.Equal(t, []string{"Let me look."}, rec6.notes)
+
+	// A lone cited block, nothing after it, is answer at a cut.
+	g, rec7 := newTestAssembler(true)
+	feedCited(g, "The farm reopened.")
+	g.streamCut()
+	assert.Equal(t, []string{"The farm reopened."}, rec7.segments)
 
 	// The next request's run is a run of its own.
 	d, rec4 := newTestAssembler(false)

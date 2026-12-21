@@ -559,6 +559,36 @@ func TestGetAnthropicResponse_StreamPauseTurnKeepsHeldText(t *testing.T) { //NOS
 	assert.Equal(t, "Found it.", reply)
 }
 
+// A short run before a pause_turn that can be no note, two text blocks or
+// one citing a source, is answer at the pause: sent as a segment and filed
+// with the reply, though the continuation opens with a tool call.
+func TestGetAnthropicResponse_StreamPauseTurnCommitsARunThatIsNoNote(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, c := range []struct {
+		name, text string
+		run        [][]string
+	}{
+		{"two blocks", "Let me look.", [][]string{evTextBlock(0, "Let me "), evTextBlock(1, "look.")}},
+		{"one cited block", "The farm reopened.", [][]string{evCitedTextBlock(0, newsLocation, "The farm reopened.")}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			stub := newAnthropicStub(t,
+				evStream(append(c.run, evMessageEnd("pause_turn"))...),
+				evStream(evServerToolBlock(0), evTextBlock(1, "Found it."), evMessageEnd("end_turn")),
+			)
+			b := streamTestBot(t, stub, true)
+			rec := &sinkRecorder{}
+
+			reply, err := askStubbedModel(t, b, rec.sinks(true))
+
+			require.NoError(t, err)
+			assert.Len(t, stub.requestBetas(), 2, "pause_turn continues the turn with a second request")
+			assert.Empty(t, rec.notes)
+			assert.Equal(t, []string{c.text, "Found it."}, rec.segments, "the run is sent at the pause")
+			assert.Equal(t, c.text+"\n\nFound it.", reply, "and filed with the reply")
+		})
+	}
+}
+
 // evPausedInContainer is a paused response whose code execution ran in
 // container id, which the API names in message_start (inStart) or in the
 // final message_delta.

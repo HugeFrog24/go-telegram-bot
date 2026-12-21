@@ -109,6 +109,56 @@ func citedSearchStream() []string {
 	)
 }
 
+// newsLocation is the citation of the news page evNewsSearch finds.
+var newsLocation = webSearchLocation("https://news.example.org/a", "A title", "The farm reopened on Monday.")
+
+// evNewsSearchResult is the result of a web search that finds a news page:
+// the block index.
+func evNewsSearchResult(index int) []string {
+	return []string{
+		evBlockStart(index, `{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[{"type":"web_search_result","url":"https://news.example.org/a","title":"A title","encrypted_content":"ZW5j","page_age":"1 day"}]}`),
+		evBlockStop(index),
+	}
+}
+
+// evNewsSearch is a web search and its result: the blocks index and
+// index+1.
+func evNewsSearch(index int) []string {
+	return append(evServerToolBlock(index), evNewsSearchResult(index+1)...)
+}
+
+// A short finding of a search that the model writes before it searches
+// again, then its answer: the finding cites the news in its middle, so the
+// API splits it in three text blocks (citedFindingStream), or is one cited
+// block (loneFindingStream).
+const (
+	citedFindingText = "The farm reopened on Monday, according to the local news. Let me check its opening hours."
+	loneFindingText  = "The farm reopened on Monday."
+	findingAnswer    = "It opens at 9 on weekdays."
+)
+
+func citedFindingStream() []string {
+	return evStream(
+		evNewsSearch(0),
+		evTextBlock(2, "The farm reopened on Monday, "),
+		evCitedTextBlock(3, newsLocation, "according to the local news"),
+		evTextBlock(4, ". Let me check its opening hours."),
+		evNewsSearch(5),
+		evTextBlock(7, findingAnswer),
+		evMessageEnd("end_turn"),
+	)
+}
+
+func loneFindingStream() []string {
+	return evStream(
+		evNewsSearch(0),
+		evCitedTextBlock(2, newsLocation, loneFindingText),
+		evNewsSearch(3),
+		evTextBlock(5, findingAnswer),
+		evMessageEnd("end_turn"),
+	)
+}
+
 // eventIndex is the index of event in events, failing the test when it is
 // not there.
 func eventIndex(t *testing.T, events []string, event string) int {
@@ -295,6 +345,114 @@ func TestCitedAnswer_GoesOutAsOneMessageAndIsFiledWhole(t *testing.T) { //NOSONA
 			}
 		}
 	}
+}
+
+// A short stretch of answer that cites a source is the answer, never a
+// progress note, though a search follows it at once: in every chat it goes
+// out, as a message of its own in segments and in the final message of a
+// draft, it is filed with the reply, and the next request carries it. With
+// notes off it was answer already.
+func TestCitedAnswer_AShortCitedStretchBeforeASearchIsAnswer(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for _, finding := range []struct {
+		name, text string
+		stream     []string
+	}{
+		{"a finding cited in its middle", citedFindingText, citedFindingStream()},
+		{"a finding that is one cited block", loneFindingText, loneFindingStream()},
+	} {
+		for _, c := range citedChats() {
+			for _, notes := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s in %s, notes %v", finding.name, c.name, notes), func(t *testing.T) {
+					stub := newAnthropicStub(t, finding.stream, candleFarmStream())
+					b, tg := citedBot(t, c, notes, stub)
+
+					b.handleUpdate(context.Background(), nil, c.ask(900, "is the farm open?"))
+					waitAllIdle(t, b)
+
+					reply := finding.text + "\n\n" + findingAnswer
+					want := []string{finding.text, findingAnswer}
+					if c.drafts {
+						want = []string{reply}
+					}
+					assert.Equal(t, want, sentTexts(tg.sent), "the finding goes out")
+					assert.Equal(t, []string{"is the farm open?", reply}, memoryIn(b, c.key))
+					assert.Equal(t, []string{reply}, filedReplies(t, b, c.key))
+
+					b.handleUpdate(context.Background(), nil, c.ask(902, "and on Sunday?"))
+					waitAllIdle(t, b)
+					require.Len(t, stub.requestBetas(), 2)
+					assert.Equal(t, []string{reply}, assistantTexts(t, stub.body(t, 1)), "the next request carries the finding")
+				})
+			}
+		}
+	}
+}
+
+// The bot reads a citation from a text block alone: from the block's start,
+// when it lists one, and from a citations_delta. A citation the stream puts
+// in a block of another kind marks no run: the short text after it, citing
+// nothing, is a note before the next search.
+func TestCitedAnswer_ACitationIsReadFromItsTextBlock(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const check = "Let me check its opening hours."
+	strayDelta := fmt.Sprintf(`{"type":"content_block_delta","index":1,"delta":{"type":"citations_delta","citation":%s}}`, newsLocation)
+	for _, c := range []struct {
+		name            string
+		before          [][]string
+		segments, notes []string
+	}{
+		{"a text block whose start lists it", [][]string{evNewsSearch(0), {
+			evBlockStart(2, `{"type":"text","text":"","citations":[`+newsLocation+`]}`),
+			evDelta(2, "text_delta", "text", loneFindingText),
+			evBlockStop(2),
+		}}, []string{loneFindingText, findingAnswer}, nil},
+		{"a citations_delta in a text block", [][]string{evNewsSearch(0), evCitedTextBlock(2, newsLocation, loneFindingText)},
+			[]string{loneFindingText, findingAnswer}, nil},
+		{"a search result whose start lists one", [][]string{evServerToolBlock(0), {
+			evBlockStart(1, `{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[],"citations":[`+newsLocation+`]}`),
+			evBlockStop(1),
+		}, evTextBlock(2, check)}, []string{findingAnswer}, []string{check}},
+		{"a citations_delta in a search result", [][]string{evServerToolBlock(0), {
+			evBlockStart(1, `{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[]}`),
+			strayDelta,
+			evBlockStop(1),
+		}, evTextBlock(2, check)}, []string{findingAnswer}, []string{check}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			stream := evStream(append(c.before, evNewsSearch(3), evTextBlock(5, findingAnswer), evMessageEnd("end_turn"))...)
+			b := streamTestBot(t, newAnthropicStub(t, stream), true)
+			rec := &sinkRecorder{}
+
+			reply, err := askStubbedModel(t, b, rec.sinks(true))
+
+			require.NoError(t, err)
+			assert.Equal(t, c.segments, rec.segments)
+			assert.Equal(t, c.notes, rec.notes)
+			assert.Equal(t, strings.Join(c.segments, "\n\n"), reply)
+		})
+	}
+}
+
+// With notes on, a cited passage whose text is the API's placeholder is a
+// page's own words, and stays in the answer: only a block citing nothing is
+// ever the API's.
+func TestCitedAnswer_ACitedPassageThatReadsAsThePlaceholderIsKept(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const want = `The page's last line reads: "` + interruptedNotePlaceholder + `" and nothing follows it.`
+	stream := evStream(
+		evNewsSearch(0),
+		evTextBlock(2, `The page's last line reads: "`),
+		evCitedTextBlock(3, newsLocation, interruptedNotePlaceholder),
+		evTextBlock(4, `" and nothing follows it.`),
+		evMessageEnd("end_turn"),
+	)
+	b := streamTestBot(t, newAnthropicStub(t, stream), true)
+	rec := &sinkRecorder{}
+
+	reply, err := askStubbedModel(t, b, rec.sinks(true))
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{want}, rec.segments)
+	assert.Equal(t, want, reply)
+	assert.Empty(t, rec.notes)
 }
 
 // A stream that fails mid-answer ends the run with its finished blocks; the

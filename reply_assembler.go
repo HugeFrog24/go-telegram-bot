@@ -8,10 +8,10 @@ import (
 )
 
 const (
-	// maxTextNoteRunes is the longest run of text (replyAssembler.run) that
-	// can still be a progress note: one immediately followed by a tool call
-	// and no longer than this, after trimming, counted over the whole run.
-	// Anything longer is the answer.
+	// maxTextNoteRunes is the longest text that can still be a progress
+	// note: a run (replyAssembler.run) of one text block citing no source,
+	// no longer than this after trimming, that a tool call follows at once
+	// (endRun). Any other text is the answer.
 	maxTextNoteRunes = 280
 	// interruptedNotePlaceholder is what the API writes into a progress-update
 	// block when the response stopped before the model finished it. It says
@@ -53,16 +53,24 @@ type replySinks struct {
 // non-empty run is an answer segment the moment it ends.
 //
 // With onNote set a thinking block with text is a note, and so is a short run
-// that a tool call follows at once. The model's next block is the only way to
-// tell the two apart, so a short run is held until then.
+// of one text block citing no source that a tool call follows at once. The
+// model's next block is the only way to tell the two apart, so such a run is
+// held until then. A run citing a source (cites) is a passage of the answer
+// however short, and so is a run of several blocks: text the API split, as it
+// splits an answer at each citation.
 type replyAssembler struct {
 	sinks  replySinks
 	answer string // committed answer text, joined with joinNonEmpty
 	// run is the raw text of the finished text blocks of the run being read,
-	// joined as they came; runBlocks is how many text blocks of it started.
+	// joined as they came. runBlocks is how many text blocks of it started,
+	// and runCited whether one of them cited a source; both count the block
+	// still streaming.
 	run       string
 	runBlocks int
-	held      string // a short run that may yet turn out to be a note
+	runCited  bool
+	// blockCited: the text block being read cited a source.
+	blockCited bool
+	held       string // a short run that may yet turn out to be a note
 	// logNotes: the [note] log line prints a note's text, the bot's
 	// debug_screening on; otherwise only its size (HC2-3).
 	logNotes bool
@@ -78,11 +86,12 @@ func newReplyAssembler(s replySinks) *replyAssembler {
 func (a *replyAssembler) notesOn() bool { return a.sinks.onNote != nil }
 
 // blockStart is called when a content block of the given type opens, before
-// anything else is done with that block. A text block is one more of the run
-// (runBlocks); any other block ends the run (endRun). Then it settles the held
-// text: a tool call right after it makes it a note, any other block makes it
-// part of the answer.
+// anything else is done with that block, which has cited nothing yet. A text
+// block is one more of the run (runBlocks); any other block ends the run
+// (endRun). Then it settles the held text: a tool call right after it makes
+// it a note, any other block makes it part of the answer.
 func (a *replyAssembler) blockStart(kind string) {
+	a.blockCited = false
 	if kind == "text" {
 		a.runBlocks++
 	} else {
@@ -114,29 +123,40 @@ func (a *replyAssembler) progress(currentText string) {
 	}
 }
 
+// cites is called when the text block being read cites a source: its start
+// lists a citation, or a citations_delta brings one. Its run is then a
+// passage of the answer, never a note (endRun); and with notes on the block
+// is kept even when its text is the API's placeholder, as a source's words
+// are never the API's (textDone).
+func (a *replyAssembler) cites() {
+	a.blockCited, a.runCited = true, true
+}
+
 // textDone is called with the raw text of a finished text block, which joins
-// the run as it is. With notes on, a block that is the API's placeholder is
-// left out of it.
+// the run as it is. With notes on, a block that is the API's placeholder, and
+// cites nothing, is left out of it.
 func (a *replyAssembler) textDone(text string) {
-	if a.notesOn() && strings.TrimSpace(text) == interruptedNotePlaceholder {
+	if a.notesOn() && !a.blockCited && strings.TrimSpace(text) == interruptedNotePlaceholder {
 		return
 	}
 	a.run += text
 }
 
-// endRun ends the run. Its text, trimmed at its two ends, goes as a lone text
-// block's does: nothing when it is empty; with notes on, held when it is no
-// longer than maxTextNoteRunes, for the next block to decide; otherwise
-// committed, as one segment and one part of the answer.
+// endRun ends the run. Its text, trimmed at its two ends, is nothing when it
+// is empty. With notes on, a run that may be a progress note, one text block
+// citing no source and no longer than maxTextNoteRunes, is held for the next
+// block to decide. Any other is committed, as one segment and one part of
+// the answer.
 func (a *replyAssembler) endRun() {
 	text := strings.TrimSpace(a.run)
-	a.run, a.runBlocks = "", 0
+	mayBeNote := a.runBlocks <= 1 && !a.runCited && utf8.RuneCountInString(text) <= maxTextNoteRunes
+	a.run, a.runBlocks, a.runCited = "", 0, false
 	if text == "" {
 		return
 	}
 	if a.notesOn() {
 		a.flushHeld() // blockStart settles this first; keep order if it was skipped
-		if utf8.RuneCountInString(text) <= maxTextNoteRunes {
+		if mayBeNote {
 			a.held = text
 			return
 		}
@@ -146,20 +166,12 @@ func (a *replyAssembler) endRun() {
 
 // streamCut is called when one request's stream ended before its response
 // did: an error, the API's or the connection's, or the turn's cancel. The run
-// ends there with its finished blocks, which go as they would have at the
-// response's end; a text block still streaming never finished, and is no part
-// of it. But no block follows the run to tell a note from answer, so a run
-// in which a text block started after the first (runBlocks, the one
-// streaming counted) is answer whatever its length: a block other than a
-// tool call after a text makes it answer (blockStart), and the run is one
-// text.
-func (a *replyAssembler) streamCut() {
-	answer := a.runBlocks > 1
-	a.endRun()
-	if answer {
-		a.flushHeld()
-	}
-}
+// ends there with its finished blocks, as at the response's end (endRun). A
+// text block still streaming never finished, and its text is no part of the
+// run; it still counts as one of the run's blocks, so a run in which a second
+// text block started is answer, as it would have been had the stream gone
+// on.
+func (a *replyAssembler) streamCut() { a.endRun() }
 
 // thinkingDone is called with the raw text of a finished thinking block. Under
 // display "updates" a thinking block carries text only when it is a progress

@@ -349,7 +349,8 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 				// call, which no longer sees it, may write it again. A
 				// response commits text ahead of a tool call with notes off
 				// (every run of text is answer), and with notes on too when
-				// the text is longer than a note (maxTextNoteRunes); nothing
+				// the text can be no note (endRun: it cites a source, the API
+				// split it, or it is longer than maxTextNoteRunes); nothing
 				// takes it back, as it may be on the user's screen or sent
 				// already. The same holds for the text of the steps a
 				// rollback for a dead frame drops (B1R2-B, above).
@@ -1236,9 +1237,10 @@ func thinkingParamFromConfig(mode, display string) (anthropic.BetaThinkingConfig
 }
 
 // streamMessages runs one streaming request and reports what it finds to the
-// turn's reply assembler: each block start, each text delta of a text block,
-// the finished text of text and thinking blocks, and the end of a stream that
-// ended before its response did (streamCut). The assembler decides what is
+// turn's reply assembler: each block start, each text delta of a text block
+// and each citation of one (cites), the finished text of text and thinking
+// blocks, and the end of a stream that ended before its response did
+// (streamCut). The assembler decides what is
 // answer and what is a progress note; this function logs every block either
 // way.
 //
@@ -1286,6 +1288,9 @@ func (b *Bot) streamMessages(ctx context.Context, params anthropic.BetaMessageNe
 			cbs := e.AsContentBlockStart()
 			currentKind = cbs.ContentBlock.Type
 			a.blockStart(currentKind)
+			if currentKind == "text" && len(cbs.ContentBlock.Citations) > 0 {
+				a.cites() // a text block that opens with its citations
+			}
 			currentText.Reset()
 			currentThinking.Reset()
 			currentInputJSON.Reset()
@@ -1314,6 +1319,10 @@ func (b *Bot) streamMessages(ctx context.Context, params anthropic.BetaMessageNe
 				if currentKind == "text" {
 					currentText.WriteString(cbd.Delta.Text)
 					a.progress(currentText.String())
+				}
+			case "citations_delta":
+				if currentKind == "text" {
+					a.cites()
 				}
 			case "thinking_delta":
 				if currentKind == "thinking" {
