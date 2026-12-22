@@ -118,7 +118,7 @@ func TestVideoJobsDir_RefusesATempPathItsGroupOrOthersCouldChange(t *testing.T) 
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			base := t.TempDir()
+			base := resolvedDir(t, t.TempDir())
 			tmp, component, why := c.make(t, base)
 			prev := videoTempRoot
 			videoTempRoot = tmp
@@ -164,12 +164,22 @@ func linkOf(t *testing.T, target, link string) string {
 	return link
 }
 
+// resolvedDir returns dir with every link in its path resolved, for a test
+// that counts links or names what lies in dir: t.TempDir()'s path goes
+// through a link where TMPDIR's does (macOS's /var, by default).
+func resolvedDir(t *testing.T, dir string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(dir)
+	require.NoError(t, err)
+	return resolved
+}
+
 // HC2-26, D1 round 2's R2-2: a temp directory's path reached through a
 // chain of links is walked through each of them up to 40 (videoTempLinks,
 // Linux's own bound): 40 are followed, the 41st refused, as a loop is
 // (TestVideoTempRefused_ALinkLoopIsRefused).
 func TestVideoTempRefused_FollowsLinksUpTo40(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	base := t.TempDir()
+	base := resolvedDir(t, t.TempDir())
 	tempDirOf(t, base, "tmp", 0o700)
 	prev := "tmp"
 	for i := 1; i <= videoTempLinks+1; i++ {
@@ -186,7 +196,7 @@ func TestVideoTempRefused_FollowsLinksUpTo40(t *testing.T) { //NOSONAR go:S100 -
 // HC2-26, D1 round 2's R2-2: a temp directory's path through a loop of
 // links is refused once it followed 40 of them, not walked forever.
 func TestVideoTempRefused_ALinkLoopIsRefused(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	base := t.TempDir()
+	base := resolvedDir(t, t.TempDir())
 	linkOf(t, filepath.Join(base, "b"), filepath.Join(base, "a"))
 	linkOf(t, "a", filepath.Join(base, "b"))
 	tmp := filepath.Join(base, "a", "tmp")
@@ -339,7 +349,7 @@ func tempPathRuleRefuses(path string) string {
 // among it, is accepted. As root a link of another user's is refused too.
 // Both judge each path, and agree.
 func TestTempPathRuleRefuses_JudgesWhatTheWalkDoesAlongLinks(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	base := acceptedTempBase(t)
+	base := resolvedDir(t, acceptedTempBase(t))
 	open := tempDirOf(t, base, "open", 0o777)
 	fine := tempDirOf(t, base, "real", 0o700)
 	mine := tempDirOf(t, base, "mine", 0o700)
@@ -402,7 +412,7 @@ func TestVideoTempRefused_ALinkMidPathHasTheRestOfThePathChecked(t *testing.T) {
 		{"absolute link, all fine", 0o755, 0o700, true, false, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			base := t.TempDir()
+			base := resolvedDir(t, t.TempDir())
 			pv := tempDirOf(t, tempDirOf(t, base, "private", 0o755), "var", 0o755)
 			folders := tempDirOf(t, pv, "folders", c.folders)
 			leaf := tempDirOf(t, tempDirOf(t, folders, "xx", 0o755), "T", c.leaf)
@@ -444,7 +454,7 @@ func TestVideoTempRefused_DotDotAfterALinkInATargetIsPhysical(t *testing.T) { //
 		{"the physical directory 0700, the lexical one 0770: accepted", 0o700, 0o770, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			base := t.TempDir()
+			base := resolvedDir(t, t.TempDir())
 			real := tempDirOf(t, base, "real", 0o755)
 			tempDirOf(t, real, "sub", 0o755)
 			physical := tempDirOf(t, real, "x", c.physical)
@@ -471,7 +481,7 @@ func TestVideoTempRefused_DotDotAfterALinkInATargetIsPhysical(t *testing.T) { //
 // directory.
 func TestVideoTempRefused_DotDotPastTheRootStaysThere(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	for _, mode := range []fs.FileMode{0o700, 0o770} {
-		base := t.TempDir()
+		base := resolvedDir(t, t.TempDir())
 		real := tempDirOf(t, base, "real-"+mode.String(), mode)
 		target := strings.Repeat("../", 64) + strings.TrimPrefix(real, "/")
 		tmp := linkOf(t, target, filepath.Join(base, "up"))
@@ -498,7 +508,7 @@ func TestVideoTempRefused_ARelativePathIsRefused(t *testing.T) { //NOSONAR go:S1
 // D1 round 3's R3-1 (SR6): a link to a file, and a missing temp directory,
 // are refused, naming the path (the second's message is the os.Lstat's).
 func TestVideoTempRefused_ALinkToAFileAndAMissingDirectoryAreRefused(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	base := t.TempDir()
+	base := resolvedDir(t, t.TempDir())
 	file := filepath.Join(base, "file")
 	require.NoError(t, os.WriteFile(file, nil, 0o600))
 	link := linkOf(t, file, filepath.Join(base, "link"))

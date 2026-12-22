@@ -204,7 +204,7 @@ func TestVideoTempRefused_OwnersOtherThanRootAndTheBotsAreRefused(t *testing.T) 
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			base := t.TempDir()
+			base := resolvedDir(t, t.TempDir())
 			tmp, component, why := c.make(t, base)
 			err := videoTempRefused(tmp)
 			if component == "" {
