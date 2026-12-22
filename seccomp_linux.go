@@ -27,6 +27,12 @@ import (
 // tests' BPF evaluator checks it; a wrong list fails closed in the gate's
 // self-test.
 //
+// The Go runtime's poller is not on the list (epoll_create1, epoll_ctl,
+// epoll_pwait, eventfd2), so its calls get ENOSYS too: no real tool makes
+// them, nor does the helper after the filter, whose check run reads and
+// creates its files by raw system calls (landlockDenies). A Go program that
+// starts its poller under the filter dies of it ("netpollinit failed").
+//
 // The helper installs the filter after no_new_privs and Landlock, on the
 // thread that then execs the tool, which keeps it. Classic BPF, built here
 // with x/sys/unix: no libseccomp.
@@ -58,14 +64,6 @@ var seccompAllowed = [][]string{
 	// The process's own identity, randomness and resource usage; the group
 	// IDs, like the user IDs, are the libc baseline a shell needs.
 	{"getpid", "getppid", "getuid", "geteuid", "getgid", "getegid", "getrandom", "getrusage"},
-	// The Go runtime's poller: the helper's check run is Go code under this
-	// filter, and so are the tests' stand-in tools, whose runtime starts
-	// its poller under it and dies if epoll_create1 or eventfd2 is refused
-	// ("netpollinit failed"). No real tool and nothing the helper does
-	// between the filter and its exec makes these calls; keeping them out of
-	// a real tool's filter would take a filter of the tests' own for the
-	// stand-ins, so they stay.
-	{"epoll_create1", "epoll_ctl", "epoll_pwait", "eventfd2"},
 	// The helper's last calls: the exec of the tool, which Landlock lets run
 	// only the tool and its ELF interpreter, and the exit after the check
 	// run's report. Its prlimit64 calls are checked below.

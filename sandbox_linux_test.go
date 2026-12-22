@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -33,24 +34,23 @@ import (
 )
 
 func init() {
-	// Test-only rules (Ruling 14 note 6): the shell stand-ins in the tests are
-	// scripts run by /bin/sh, and some start sleep, or dd (a stand-in render
-	// over the sticker's memory cap). The sandbox lets a tool execute only
-	// itself and its ELF interpreter (Ruling 16 item 6), so the shell, sleep,
-	// dd and their interpreters need rules of their own. Production code
-	// never sets sandboxTestRules; real ffmpeg needs no shell.
-	for _, name := range []string{"/bin/sh", "sleep", "dd"} {
-		bin, err := exec.LookPath(name)
-		if err != nil {
-			continue
-		}
-		if bin, err = filepath.EvalSymlinks(bin); err != nil {
-			continue
-		}
-		sandboxTestRules = append(sandboxTestRules, sandboxRule{path: bin, access: fsReadExec})
-		if interp, err := elfInterpreter(bin); err == nil && interp != "" {
-			sandboxTestRules = append(sandboxTestRules, sandboxRule{path: interp, access: fsReadExec})
-		}
+	testStandIns["tcp-dial"] = tcpDialStandIn
+	testStandIns["noseccomp-tcp-dial"] = tcpDialStandIn
+	testStandIns["sandbox-parent"] = sandboxParentStandIn
+	testStandIns["truncate-path"] = truncatePathStandIn
+	testStandIns["noseccomp-truncate-path"] = truncatePathStandIn
+	testStandIns["bigmem-sandbox-probe"] = sandboxProbeStandIn
+	// The probe also answers to its variants' names: "noseccomp-" runs it
+	// without the seccomp filter, "abi4-" with Landlock held to ABI 4.
+	for _, variant := range []string{"", "noseccomp-", "abi4-", "noseccomp-abi4-"} {
+		testStandIns[variant+"sandbox-probe"] = sandboxProbeStandIn
+	}
+	// The shell tools' rules (shellToolRules) are the helper's and the
+	// tests'. A stand-in, which may run under the seccomp filter, takes
+	// none: reading an interpreter opens a file, and os.Open would start
+	// its runtime's poller, whose calls the filter refuses.
+	if testStandIns[filepath.Base(os.Args[0])] == nil {
+		sandboxTestRules = shellToolRules()
 	}
 	// The test binary as a stand-in tool is a Go program: on glibc its
 	// runtime alone takes about 1.6 GiB of address space, more than
@@ -84,17 +84,30 @@ func init() {
 	// starts one, proves the re-arm (review Minor 3). Every other helper the
 	// tests start works on the main thread, as production's does.
 	sandboxFreshThread = os.Getenv(sandboxFreshThreadEnv) == "1"
-	testStandIns["tcp-dial"] = tcpDialStandIn
-	testStandIns["noseccomp-tcp-dial"] = tcpDialStandIn
-	testStandIns["sandbox-parent"] = sandboxParentStandIn
-	testStandIns["truncate-path"] = truncatePathStandIn
-	testStandIns["noseccomp-truncate-path"] = truncatePathStandIn
-	testStandIns["bigmem-sandbox-probe"] = sandboxProbeStandIn
-	// The probe also answers to its variants' names: "noseccomp-" runs it
-	// without the seccomp filter, "abi4-" with Landlock held to ABI 4.
-	for _, variant := range []string{"", "noseccomp-", "abi4-", "noseccomp-abi4-"} {
-		testStandIns[variant+"sandbox-probe"] = sandboxProbeStandIn
+}
+
+// shellToolRules are test-only rules (Ruling 14 note 6): the shell
+// stand-ins in the tests are scripts run by /bin/sh, and some start sleep,
+// or dd (a stand-in render over the sticker's memory cap). The sandbox lets
+// a tool execute only itself and its ELF interpreter (Ruling 16 item 6), so
+// the shell, sleep, dd and their interpreters need rules of their own.
+// Production code never sets sandboxTestRules; real ffmpeg needs no shell.
+func shellToolRules() []sandboxRule {
+	var rules []sandboxRule
+	for _, name := range []string{"/bin/sh", "sleep", "dd"} {
+		bin, err := exec.LookPath(name)
+		if err != nil {
+			continue
+		}
+		if bin, err = filepath.EvalSymlinks(bin); err != nil {
+			continue
+		}
+		rules = append(rules, sandboxRule{path: bin, access: fsReadExec})
+		if interp, err := elfInterpreter(bin); err == nil && interp != "" {
+			rules = append(rules, sandboxRule{path: interp, access: fsReadExec})
+		}
 	}
+	return rules
 }
 
 // sandboxFreshThreadEnv, set to 1 in a helper's environment, runs it with
@@ -133,18 +146,47 @@ func standInTool(t *testing.T, name string) string {
 	return link
 }
 
-// tcpDialStandIn connects to the address in args[0]: exit 0 when it can, 3 when it cannot.
+// tcpDialStandIn connects to the IPv4 address in args[0]: exit 0 when it
+// can, 3 when it cannot. It makes the socket and connects by raw system
+// calls: under the seccomp filter, net's dialer would start the runtime's
+// poller (its timeout's timer and the socket's registration), whose calls
+// the filter refuses.
 func tcpDialStandIn(args []string) int {
 	if len(args) != 1 {
 		return 2
 	}
-	c, err := net.DialTimeout("tcp", args[0], 2*time.Second)
+	addr, err := netip.ParseAddrPort(args[0])
+	if err != nil || !addr.Addr().Is4() {
+		return 2
+	}
+	err = func() error {
+		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			return fmt.Errorf("socket: %w", err)
+		}
+		defer func() { _ = unix.Close(fd) }()
+		if err := unix.Connect(fd, &unix.SockaddrInet4{Port: int(addr.Port()), Addr: addr.Addr().As4()}); err != nil {
+			return fmt.Errorf("connect: %w", err)
+		}
+		return nil
+	}()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 3
 	}
-	_ = c.Close()
 	return 0
+}
+
+// sleepRaw sleeps d by nanosleep(2) itself, again where a signal cuts it
+// short: under the seccomp filter, time.Sleep's timer would start the
+// runtime's poller, whose calls the filter refuses.
+func sleepRaw(d time.Duration) {
+	ts := unix.NsecToTimespec(d.Nanoseconds())
+	for {
+		if err := unix.Nanosleep(&ts, &ts); !errors.Is(err, unix.EINTR) {
+			return
+		}
+	}
 }
 
 // probeActions are what sandboxProbeStandIn can try, each as a compromised
@@ -404,7 +446,7 @@ var probeActions = map[string]func(args []string) error{
 			queued++
 		}
 		fmt.Println(queued)
-		time.Sleep(time.Duration(hold) * time.Second)
+		sleepRaw(time.Duration(hold) * time.Second)
 		return nil
 	},
 	// mlock <bytes>: lock that much of its own memory, as libgcrypt locks
@@ -475,8 +517,16 @@ var probeActions = map[string]func(args []string) error{
 		if _, _, errno := syscall.RawSyscall(syscall.SYS_TGKILL, uintptr(os.Getpid()), uintptr(syscall.Gettid()), uintptr(syscall.SIGABRT)); errno != 0 {
 			return errno
 		}
-		time.Sleep(time.Second)
+		sleepRaw(time.Second)
 		return errors.New("raise(SIGABRT) returned")
+	},
+	// timer: sleep a millisecond by time.Sleep, whose timer starts the Go
+	// runtime's poller: epoll_create1 and eventfd2 first. Under the filter
+	// no other action starts it: each makes its calls itself, or through
+	// net, whose socket the filter refuses first.
+	"timer": func([]string) error {
+		time.Sleep(time.Millisecond)
+		return nil
 	},
 }
 
@@ -877,6 +927,47 @@ func TestMediaSandbox_AllowlistRefusals(t *testing.T) { //NOSONAR go:S100 -- und
 	}
 	refused(enosys, "an unknown, high call", "sandbox-probe", "syscall", "1000")
 	assert.False(t, processGone(sleeper), "the other process lives")
+}
+
+// The Go runtime's poller calls are off the allowlist: each, made by the
+// probe stand-in under the filter, returns ENOSYS, as any call off the list
+// does, and the stand-in reports it (exit 3): no signal kills it. Without
+// the filter the kernel answers them. A Go program that starts its poller
+// under the filter, here by a timer, dies of the refusal: the runtime
+// throws "netpollinit failed" and exits 2.
+func TestMediaSandbox_TheRuntimePollersCallsAreRefused(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	requireLandlock(t)
+	for _, name := range []string{"sandbox-probe", "noseccomp-sandbox-probe"} {
+		standInTool(t, name)
+	}
+	ctx := context.Background()
+	const enosys = "function not implemented"
+	exitCode := func(err error) int {
+		t.Helper()
+		var exitErr *exec.ExitError
+		require.ErrorAs(t, err, &exitErr, "%q", toolStderr(err))
+		return exitErr.ExitCode()
+	}
+	for _, call := range []struct {
+		name string
+		nr   int
+	}{
+		{"epoll_create1", unix.SYS_EPOLL_CREATE1}, {"epoll_ctl", unix.SYS_EPOLL_CTL},
+		{"epoll_pwait", unix.SYS_EPOLL_PWAIT}, {"eventfd2", unix.SYS_EVENTFD2},
+	} {
+		out, err := runTool(ctx, "sandbox-probe", inputDir(t), "", []string{"syscall", strconv.Itoa(call.nr)})
+		assert.Equal(t, 3, exitCode(err), "%s: the stand-in's own report of the call's error", call.name)
+		assert.Contains(t, strings.ToLower(toolStderr(err)), enosys, call.name)
+		assert.Empty(t, out, call.name)
+		_, err = runTool(ctx, "noseccomp-sandbox-probe", inputDir(t), "", []string{"syscall", strconv.Itoa(call.nr)})
+		assert.NotContains(t, strings.ToLower(toolStderr(err)), enosys, "%s without the filter", call.name)
+	}
+
+	_, err := runTool(ctx, "sandbox-probe", inputDir(t), "", []string{"timer"})
+	assert.Equal(t, 2, exitCode(err), "a timer under the filter: the runtime's throw")
+	assert.Contains(t, toolStderr(err), "runtime: netpollinit failed")
+	_, err = runTool(ctx, "noseccomp-sandbox-probe", inputDir(t), "", []string{"timer"})
+	assert.NoError(t, err, "a timer without the filter: %q", toolStderr(err))
 }
 
 func init() { taskCapUnboundHere = taskCapUnbound }
@@ -2077,6 +2168,24 @@ func TestCheckSandboxed_ReportsNoSandbox(t *testing.T) { //NOSONAR go:S100 -- un
 
 	missing := checkSandboxed(in, filepath.Join(in, "missing"), outside, sandboxReport{ABI: 1})
 	assert.ErrorContains(t, missing, "cannot read "+filepath.Join(in, "missing"))
+}
+
+// The check run's raw read (readFileRaw) answers as os.ReadFile does: a file
+// read to its end, past one buffer, is no error; a missing file's open and a
+// directory's read fail with os.ReadFile's errors, word for word.
+func TestReadFileRaw_AnswersAsOsReadFile(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	dir := t.TempDir()
+	file := writeFake(t, dir, "media", strings.Repeat("x", 2000))
+	for _, name := range []string{file, filepath.Join(dir, "missing"), dir} {
+		_, want := os.ReadFile(name) // #nosec G304 -- the test's own files
+		got := readFileRaw(name)
+		if want == nil {
+			assert.NoError(t, got, name)
+			continue
+		}
+		assert.EqualError(t, got, want.Error(), name)
+		assert.ErrorIs(t, got, errors.Unwrap(want), name)
+	}
 }
 
 // The check tests only the layers the report says are there (Ruling 18

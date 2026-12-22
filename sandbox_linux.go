@@ -1065,22 +1065,26 @@ func checkSandboxed(inputDir, inside, outside string, report sandboxReport) erro
 
 // landlockDenies checks what Landlock at abi must refuse; checkSandboxed
 // runs it only when Landlock is there, so a host without Landlock under
-// video.allow_unsandboxed passes on the filter alone.
+// video.allow_unsandboxed passes on the filter alone. It runs under the
+// seccomp filter, so its files are opened, read, closed and removed by raw
+// system calls: an os.File would be registered with the Go runtime's
+// poller, whose calls the filter refuses. Its errors read as the os
+// package's would (os.PathError).
 func landlockDenies(inputDir, inside, outside string, abi int) []string {
 	var failed []string
-	if _, err := os.ReadFile(inside); err != nil { // #nosec G304 -- the bot's own self-test file
+	if err := readFileRaw(inside); err != nil {
 		failed = append(failed, fmt.Sprintf("cannot read %s: %v", inside, err))
 	}
-	if _, err := os.ReadFile(outside); !errors.Is(err, os.ErrPermission) { // #nosec G304 -- the bot's own self-test file
+	if err := readFileRaw(outside); !errors.Is(err, os.ErrPermission) {
 		failed = append(failed, fmt.Sprintf("read %s outside the input directory (%v)", outside, err))
 	}
 	for _, dir := range []string{inputDir, filepath.Dir(outside)} {
 		p := filepath.Join(dir, sandboxProbeName())
-		f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- a fixed name in the bot's own directories
+		fd, err := openRaw(p, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0o600)
 		switch {
 		case err == nil:
-			_ = f.Close()
-			_ = os.Remove(p)
+			_ = unix.Close(fd)
+			_ = unix.Unlink(p)
 			failed = append(failed, "created a file in "+dir)
 		case !errors.Is(err, os.ErrPermission):
 			failed = append(failed, fmt.Sprintf("creating a file in %s failed oddly: %v", dir, err))
@@ -1092,6 +1096,44 @@ func landlockDenies(inputDir, inside, outside string, abi int) []string {
 		}
 	}
 	return failed
+}
+
+// openRaw is open(2) of name with flags and O_CLOEXEC, retried on EINTR, its
+// error an os.PathError as os.OpenFile's: a descriptor of its own, which no
+// os.File and so no poller takes.
+func openRaw(name string, flags int, mode uint32) (int, error) {
+	for {
+		fd, err := unix.Open(name, flags|unix.O_CLOEXEC, mode)
+		if !errors.Is(err, unix.EINTR) {
+			if err != nil {
+				return -1, &os.PathError{Op: "open", Path: name, Err: err}
+			}
+			return fd, nil
+		}
+	}
+}
+
+// readFileRaw reads the file name to its end through openRaw, read(2) and
+// close(2), as os.ReadFile does but keeping nothing: its error is
+// os.ReadFile's.
+func readFileRaw(name string) error {
+	fd, err := openRaw(name, unix.O_RDONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	var buf [512]byte
+	for {
+		n, err := unix.Read(fd, buf[:])
+		switch {
+		case errors.Is(err, unix.EINTR):
+			continue // interrupted: read again
+		case err != nil:
+			return &os.PathError{Op: "read", Path: name, Err: err}
+		case n == 0:
+			return nil
+		}
+	}
 }
 
 // seccompDenies checks what only the seccomp filter refuses at any Landlock

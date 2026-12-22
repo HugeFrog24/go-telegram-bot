@@ -56,13 +56,13 @@ func evalSeccomp(t *testing.T, prog []unix.SockFilter, arch, nr uint32, args ...
 // here too, on purpose (Ruling 18 item 1).
 var (
 	wantSeccompAllowed = []string{
-		"brk", "clock_getres", "clock_gettime", "clock_nanosleep", "close", "dup", "dup3", "epoll_create1", "epoll_ctl",
-		"epoll_pwait", "eventfd2", "execve", "exit", "exit_group", "faccessat", "faccessat2", "fstat", "fstatfs",
-		"getcwd", "getdents64", "getegid", "geteuid", "getgid", "getpid", "getppid", "getrandom", "getrusage", "gettid",
-		"gettimeofday", "getuid", "lseek", "membarrier", "mlock", "mmap", "mprotect", "mremap", "munmap",
-		"nanosleep", "newfstatat", "openat", "pread64", "read", "readlinkat", "readv", "restart_syscall", "rseq",
-		"rt_sigaction", "rt_sigprocmask", "rt_sigreturn", "sched_yield", "set_robust_list", "set_tid_address",
-		"sigaltstack", "statfs", "statx", "write", "writev",
+		"brk", "clock_getres", "clock_gettime", "clock_nanosleep", "close", "dup", "dup3", "execve", "exit",
+		"exit_group", "faccessat", "faccessat2", "fstat", "fstatfs", "getcwd", "getdents64", "getegid", "geteuid",
+		"getgid", "getpid", "getppid", "getrandom", "getrusage", "gettid", "gettimeofday", "getuid", "lseek",
+		"membarrier", "mlock", "mmap", "mprotect", "mremap", "munmap", "nanosleep", "newfstatat", "openat",
+		"pread64", "read", "readlinkat", "readv", "restart_syscall", "rseq", "rt_sigaction", "rt_sigprocmask",
+		"rt_sigreturn", "sched_yield", "set_robust_list", "set_tid_address", "sigaltstack", "statfs", "statx",
+		"write", "writev",
 	}
 	wantSeccompChecked = []string{"clone", "fcntl", "futex", "ioctl", "kill", "madvise", "prctl", "prlimit64",
 		"sched_getaffinity", "tgkill", "tkill"}
@@ -116,6 +116,14 @@ func testSeccompFilter(t *testing.T, arch seccompArch) {
 		for _, target := range []uint64{self, 1} {
 			assert.Equal(t, seccompENOSYS, evalSeccomp(t, prog, arch.audit, n, target, 0, 0), "call %d to %d", n, target)
 		}
+	}
+	// The Go runtime's poller calls, epoll_create1, epoll_ctl, epoll_pwait
+	// and eventfd2, are not in the filter: ENOSYS, as for any call off the
+	// list. By number, as they are no longer named.
+	poller := map[uint32][]uint32{unix.AUDIT_ARCH_X86_64: {291, 233, 281, 290}, unix.AUDIT_ARCH_AARCH64: {20, 21, 22, 19}}[arch.audit]
+	require.Len(t, poller, 4)
+	for _, n := range poller {
+		assert.Equal(t, seccompENOSYS, evalSeccomp(t, prog, arch.audit, n, 0, 0), "call %d", n)
 	}
 	nr := func(name string) uint32 {
 		n, err := arch.nr(name)
