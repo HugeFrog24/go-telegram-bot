@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -134,7 +135,9 @@ func markFreshThread() {
 		return
 	}
 	var sig int32
-	if err := unix.Prctl(unix.PR_GET_PDEATHSIG, uintptr(unsafe.Pointer(&sig)), 0, 0, 0); err != nil || sig != 0 { // #nosec G103 -- prctl writes the signal there
+	// The system call itself, not unix.Prctl: only there does the pointer
+	// stay good as a uintptr.
+	if _, _, errno := unix.RawSyscall6(unix.SYS_PRCTL, unix.PR_GET_PDEATHSIG, uintptr(unsafe.Pointer(&sig)), 0, 0, 0, 0); errno != 0 || sig != 0 { // #nosec G103 -- prctl writes the signal there
 		return
 	}
 	_ = os.Setenv(sandboxFreshThreadTakenEnv, "1")
@@ -1297,9 +1300,11 @@ func TestMediaSandbox_ThreadCap(t *testing.T) { //NOSONAR go:S100 -- underscore 
 // would refuse their threads. TestRenderSheet_ConcurrentRunsFitTheTaskCap
 // holds its goroutines to cap(toolSlots) at a time, for its probes'
 // timeouts, so it no longer shows that. What it cannot see is how many
-// slots there are: runs take fewer threads than their budget
-// (perRunBudget), so in the test images up to 16 slots' runs at once still
-// fit the cap, and 24 do not; TestToolConcurrency pins the number. Where
+// slots there are: in the test images up to 16 slots' runs at once still
+// fit the cap, and 24 do not, as runs take fewer threads than their budget
+// (perRunBudget) and each run's cap is counted from the user's tasks as it
+// starts (setToolLimits), those of the runs already going among them;
+// TestToolConcurrency pins the number. Where
 // the cap binds no user (root) the renders get through all the same, so
 // there it shows nothing.
 func TestMediaSandbox_RendersPastTheToolSlotsWaitUnderTheTaskCap(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
@@ -1659,7 +1664,8 @@ func TestMediaSandbox_ParentDeath(t *testing.T) { //NOSONAR go:S100 -- underscor
 	}, 5*time.Second, 5*time.Millisecond, "the helper execs sleep")
 	environ, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(child), "environ"))
 	require.NoError(t, err)
-	require.Contains(t, strings.Split(string(environ), "\x00"), sandboxFreshThreadTakenEnv+"=1",
+	taken := slices.Contains(strings.Split(string(environ), "\x00"), sandboxFreshThreadTakenEnv+"=1")
+	require.True(t, taken, // a failure prints no environment
 		"the helper worked on a thread that did not inherit Pdeathsig")
 
 	require.NoError(t, parent.Process.Kill())
