@@ -32,6 +32,9 @@ func TestMain(m *testing.M) {
 		os.Exit(run(os.Args[1:]))
 	}
 	initLoggers()
+	// Not the disk the tests run on, which may be nearly full itself, or a
+	// small tmpfs.
+	readVideoDisk = func(string) (diskSpace, error) { return diskSpace{free: 1 << 40, total: 1 << 41}, nil }
 	os.Exit(runIsolated(m))
 }
 

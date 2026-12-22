@@ -420,9 +420,12 @@ type Bot struct {
 	// (reserveVideo): a leaf, held across a few statements and directory
 	// operations, never a file's write. videoCap is the store's cap (0:
 	// maxVideoStoreBytes), a field so tests can shrink it.
+	// videoDisk is what the bot logged of the store's disk being nearly full
+	// (roomForVideo), under a lock of its own, a leaf.
 	videoRoot  string
 	videoRefMu sync.Mutex
 	videoCap   int64
+	videoDisk  videoDiskLog
 	// videoJobs is each conversation's video jobs while one runs, with
 	// those waiting for it in the order they asked (takeVideoJob): one runs
 	// at a time in a conversation. videoJobsMu guards it: a

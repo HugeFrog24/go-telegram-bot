@@ -336,7 +336,8 @@ func finiteVideo(p mediaProbe) bool {
 // empty. Its refusals before the reserve name none: "saving a video: ..."
 // (video watching off, no stored extension, a kind the store does not keep,
 // no data, numbers not finite), errVideoTooLarge's own text, or "saving a
-// video of chat ..." for a message deleted already.
+// video of chat ..." for a message deleted already, or for a disk that is
+// nearly full (roomForVideo), which it asks last.
 //
 // A video of a message deleted is refused, with an error wrapping
 // errItemDeleted: one deleted already, before anything is reserved, so at
@@ -379,6 +380,9 @@ func (b *Bot) saveVideo(k convKey, tgMessageID int, kind string, data []byte, pr
 		// Deleted already: refused before it reserves anything, so at the
 		// cap it evicts no other video for one it would drop.
 		return Video{}, fmt.Errorf("saving a video of chat %v: %w", k, errItemDeleted)
+	}
+	if err := b.roomForVideo(int64(len(data))); err != nil {
+		return Video{}, fmt.Errorf("saving a video of chat %v: %w", k, err)
 	}
 	now, _ := b.laterNow()
 	now = wallUTC(now)
