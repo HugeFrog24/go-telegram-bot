@@ -1262,6 +1262,64 @@ func TestMediaSandbox_ThreadCap(t *testing.T) { //NOSONAR go:S100 -- underscore 
 	<-done // the bot's own thread creation is untouched
 }
 
+// More renders than there are tool slots, started at once, all get through
+// under the task cap: runToolCmd queues them on toolSlots, so no more than
+// toolConcurrency runs count against the cap at a time, the runs
+// toolThreadHeadroom has room for. The heaviest files (an AV1 one among
+// them where this ffmpeg can make and decode one) are probed first, one at
+// a time, then rendered, eight renders of each at once, on the production
+// arguments; without the slots every render would run at once, and the cap
+// would refuse their threads. TestRenderSheet_ConcurrentRunsFitTheTaskCap
+// holds its goroutines to cap(toolSlots) at a time, for its probes'
+// timeouts, so it no longer shows that. Where the cap binds no user (root)
+// the renders get through all the same.
+func TestMediaSandbox_RendersPastTheToolSlotsWaitUnderTheTaskCap(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	requireFFmpeg(t)
+	requireLandlock(t)
+	if taskCapUnbound(t) {
+		t.Log("RLIMIT_NPROC binds no root user: the renders get through without the slots too")
+	}
+	in := func(size string) []string {
+		return []string{"-f", "lavfi", "-i", "testsrc2=size=" + size + ":rate=30:duration=1", "-f", "lavfi", "-i", "sine=duration=1"}
+	}
+	paths := []string{
+		optionalFixture(t, append(in("3840x2160"), "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error",
+			"-pix_fmt", "yuv420p10le", "-tag:v", "hvc1", "-c:a", "aac", "-shortest", "-f", "mp4")...),
+		optionalFixture(t, manyVideoStreams(toolMaxStreams-1)...),
+		optionalFixture(t, append(in("3840x2160"), "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+			"-c:a", "aac", "-shortest", "-f", "mp4")...),
+	}
+	if p, ok := optionalAV1Fixture(t, in("1920x1080")); ok {
+		paths = append(paths, p)
+	}
+	probes := make([]mediaProbe, len(paths))
+	for i, path := range paths {
+		probe, err := probeMedia(context.Background(), path, "video")
+		require.NoError(t, err, "%s: %q", path, toolStderr(err))
+		probes[i] = probe
+	}
+	const each = 8
+	t.Logf("%d renders at once, %d tool slots", each*len(paths), cap(toolSlots))
+	var wg sync.WaitGroup
+	errs := make(chan error, each*len(paths))
+	for i, path := range paths {
+		for range each {
+			wg.Go(func() {
+				_, _, err := renderSheet(context.Background(), path, probes[i],
+					sheetSpec{Start: 0, End: probes[i].Duration, Frames: maxVideoSheetFrames, MaxEdge: maxImageEdge})
+				if err != nil {
+					errs <- fmt.Errorf("%s: %w (stderr %q)", path, err, toolStderr(err))
+				}
+			})
+		}
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+}
+
 // A tool may execute only itself and its ELF interpreter, and read only the
 // library, font and fontconfig directories and the loader files: no longer
 // the rest of /usr, such as another program (Ruling 16 item 6).
