@@ -214,16 +214,28 @@ func TestVideoTempRefused_ADirectoryBeneathAStickyOneOthersMayWriteIsAccepted(t 
 // acceptedTempBase returns a new directory of the test's own, 0700, whose
 // path videoTempRefused accepts: t.TempDir() when its path, beneath
 // os.TempDir(), is; else one made beneath the first of /tmp, /var/tmp and
-// /dev/shm whose path is. The walk starts at /, which no test can make, so
-// with none of them accepted the test is skipped, each one's refusal named.
+// /dev/shm whose path is. Only a refusal the rule itself gives
+// (tempPathRuleRefuses) moves on to the next: a path the rule accepts and
+// the walk refuses fails the test. The walk starts at /, which no test can
+// make, so with every one refused the test is skipped, each one's refusal
+// named.
 func acceptedTempBase(t *testing.T) string {
 	t.Helper()
-	base := t.TempDir()
-	err := videoTempRefused(base)
-	if err == nil {
+	var refusals []string
+	accepted := func(base string) bool {
+		err := videoTempRefused(base)
+		if err == nil {
+			return true
+		}
+		if why := tempPathRuleRefuses(base); why == "" {
+			t.Fatalf("the walk refuses %s, which the rule accepts: %v", base, err)
+		}
+		refusals = append(refusals, err.Error())
+		return false
+	}
+	if base := t.TempDir(); accepted(base) {
 		return base
 	}
-	refusals := []string{err.Error()}
 	for _, dir := range []string{"/tmp", "/var/tmp", "/dev/shm"} {
 		base, err := os.MkdirTemp(dir, "video-temp-")
 		if err != nil {
@@ -231,14 +243,58 @@ func acceptedTempBase(t *testing.T) string {
 			continue
 		}
 		t.Cleanup(func() { assert.NoError(t, os.RemoveAll(base)) })
-		if err := videoTempRefused(base); err != nil {
-			refusals = append(refusals, err.Error())
-			continue
+		if accepted(base) {
+			t.Logf("t.TempDir() is refused (%s): the test's directories lie beneath %s", refusals[0], dir)
+			return base
 		}
-		t.Logf("t.TempDir() is refused (%s): the test's directories lie beneath %s", refusals[0], dir)
-		return base
 	}
 	t.Skipf("no directory here whose path the walk accepts to make the test's beneath: %s", strings.Join(refusals, "; "))
+	return ""
+}
+
+// tempPathRuleRefuses is the walk's rule (videoTempRefused) read apart from
+// the walk, for a test's choice of where to make its directories: why path
+// is refused, or "" if it is not. Each component from / down, a link as it
+// is, must be root's or the user's; and each directory the path resolves
+// through must be one its group and others may not write, unless it is
+// sticky.
+func tempPathRuleRefuses(path string) string {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return err.Error()
+	}
+	prefixes := func(p string) []string {
+		out := []string{"/"}
+		cur := "/"
+		for _, name := range strings.Split(filepath.Clean(p), "/") {
+			if name != "" {
+				cur = filepath.Join(cur, name)
+				out = append(out, cur)
+			}
+		}
+		return out
+	}
+	for _, at := range [][]string{prefixes(path), prefixes(resolved)} {
+		for _, p := range at {
+			info, err := os.Lstat(p)
+			if err != nil {
+				return err.Error()
+			}
+			st, ok := info.Sys().(*syscall.Stat_t)
+			if !ok || (st.Uid != 0 && int64(st.Uid) != int64(os.Getuid())) {
+				return p + " is neither root's nor the user's"
+			}
+		}
+	}
+	for _, p := range prefixes(resolved) {
+		info, err := os.Lstat(p)
+		if err != nil {
+			return err.Error()
+		}
+		if mode := info.Mode(); !mode.IsDir() || (mode&0o022 != 0 && mode&fs.ModeSticky == 0) {
+			return p + " is not a directory, or others may write it and it is not sticky"
+		}
+	}
 	return ""
 }
 
