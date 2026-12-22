@@ -61,6 +61,7 @@ func init() {
 	// thread bomb meets RLIMIT_NPROC before glibc's per-thread stacks and
 	// malloc arenas meet RLIMIT_AS.
 	sandboxTestVariant = func(tool string) sandboxVariant {
+		markFreshThread()
 		var v sandboxVariant
 		name := filepath.Base(tool)
 		if testStandIns[name] != nil {
@@ -114,6 +115,30 @@ func shellToolRules() []sandboxRule {
 // sandboxFreshThread (init): a test opts in by giving it to the helper it
 // starts (sandboxParentStandIn passes it on).
 const sandboxFreshThreadEnv = "GTB_TEST_SANDBOX_FRESH_THREAD"
+
+// sandboxFreshThreadTakenEnv, set to 1, is what a helper adds to its
+// environment, and so to its tool's, once its steps run on a thread that
+// is not the main one and did not inherit Pdeathsig (markFreshThread): the
+// parent-death test reads it in the tool's /proc/<pid>/environ, so an
+// opt-in lost on its way to the helper, or a helper that stayed on the main
+// thread, fails it.
+const sandboxFreshThreadTakenEnv = "GTB_TEST_SANDBOX_FRESH_THREAD_TAKEN"
+
+// markFreshThread runs in a helper, on the thread its steps and the exec
+// run on (mediaSandbox calls sandboxTestVariant there, before any of the
+// sandbox): with sandboxFreshThread, if that thread is not the main one and
+// holds no Pdeathsig, it sets sandboxFreshThreadTakenEnv, which the exec
+// hands the tool (os.Environ).
+func markFreshThread() {
+	if !sandboxFreshThread || unix.Gettid() == unix.Getpid() {
+		return
+	}
+	var sig int32
+	if err := unix.Prctl(unix.PR_GET_PDEATHSIG, uintptr(unsafe.Pointer(&sig)), 0, 0, 0); err != nil || sig != 0 { // #nosec G103 -- prctl writes the signal there
+		return
+	}
+	_ = os.Setenv(sandboxFreshThreadTakenEnv, "1")
+}
 
 // requireLandlock skips the test where the kernel (or a seccomp profile)
 // offers no Landlock that counts as a sandbox (ABI minSandboxABI or later),
@@ -1588,7 +1613,8 @@ func TestMediaSandbox_ExecFailsCleanly(t *testing.T) { //NOSONAR go:S100 -- unde
 // When the bot dies, the sandboxed tool dies with it: the helper re-arms
 // Pdeathsig on the thread that execs (Ruling 14 note 2). The helper here
 // works on a fresh thread (sandboxFreshThreadEnv), which did not inherit the
-// signal, so only the re-arm keeps it.
+// signal, so only the re-arm keeps it; the tool's environment shows that it
+// did (sandboxFreshThreadTakenEnv), or the test fails.
 func TestMediaSandbox_ParentDeath(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	sleep, err := lookupTool("sleep")
 	require.NoError(t, err)
@@ -1627,6 +1653,10 @@ func TestMediaSandbox_ParentDeath(t *testing.T) { //NOSONAR go:S100 -- underscor
 		cmdline, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(child), "cmdline"))
 		return err == nil && bytes.HasPrefix(cmdline, []byte(sleep+"\x00"))
 	}, 5*time.Second, 5*time.Millisecond, "the helper execs sleep")
+	environ, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(child), "environ"))
+	require.NoError(t, err)
+	require.Contains(t, strings.Split(string(environ), "\x00"), sandboxFreshThreadTakenEnv+"=1",
+		"the helper worked on a thread that did not inherit Pdeathsig")
 
 	require.NoError(t, parent.Process.Kill())
 	_ = parent.Wait()
