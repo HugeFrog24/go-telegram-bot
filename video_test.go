@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1346,6 +1347,40 @@ func TestSweepStaleVideoJobs_AJobsDirectoryThatCannotBeOpenedIsCountedAsCouldNot
 	assert.Contains(t, logged.String(), fmt.Sprintf("video sweep: 0 stale video job directories removed, 0 could not be; "+
 		"0 earlier video jobs' directories removed, %d could not be; 0 names not the bot's own, not swept; 0 of the bot's own changed as they were opened, not swept", opened),
 		"could not be, not changed: an error")
+}
+
+// A jobs' directory of the bot's own, opened, whose names cannot be read
+// for another reason than its being gone (here its listing's open refused
+// with too many files open, EMFILE, as dirNames would get it) is counted
+// apart from the jobs' directories that could not be removed: none of its
+// own was looked at. The line, an error, counts it in its own clause and
+// nothing else, and the directory, stale and empty, stays: the sweep
+// removes no jobs' directory whose names it did not read.
+func TestSweepStaleVideoJobs_AJobsDirectoryWhoseNamesCannotBeReadIsCountedApart(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _, _, _ := videoTurnBot(t)
+	logged := captureErrors(t)
+	counted := captureInfo(t)
+	asIfANewProcess(t)
+	earlier := filepath.Join(videoTempRoot, jobsDirName(b.install)+"-earlier")
+	require.NoError(t, os.Mkdir(earlier, 0o700))
+	old := time.Now().Add(-2 * staleVideoJobAge)
+	require.NoError(t, os.Chtimes(earlier, old, old))
+	listed := 0
+	prev := dirNames
+	t.Cleanup(func() { dirNames = prev })
+	dirNames = func(*os.Root) ([]string, error) {
+		listed++
+		return nil, &fs.PathError{Op: "open", Path: ".", Err: syscall.EMFILE}
+	}
+
+	b.sweepStaleVideoJobs()
+
+	require.Equal(t, 1, listed, "the earlier jobs' directory, opened and listed")
+	assert.DirExists(t, earlier, "stale and empty, it stays")
+	assert.Contains(t, logged.String(), "video sweep: 0 stale video job directories removed, 0 could not be; "+
+		"0 earlier video jobs' directories removed, 0 could not be; 0 names not the bot's own, not swept; 0 of the bot's own changed as they were opened, not swept; "+
+		"1 of the bot's own whose names could not be read, not swept\n", "counted apart, once, an error")
+	assert.NotContains(t, counted.String(), "video sweep:", "one line, an error")
 }
 
 // E2: the sweep of stale video jobs' directories runs as the bot starts and

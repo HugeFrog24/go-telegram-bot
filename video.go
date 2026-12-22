@@ -1099,12 +1099,19 @@ func (s *videoJobsSweep) sweep(path string, info fs.FileInfo, own bool) {
 
 // sweepJobs removes the video jobs' directories in dir, a jobs' directory
 // opened, that are not young (videoJobYoung), and reports whether nothing
-// is left in dir. A dir whose names cannot be read is counted apart
-// (unlisted), not as a job's directory that could not be removed: none of
-// its jobs' directories was looked at.
+// is left in dir. A dir removed once opened, whose names Linux then
+// refuses to list (ENOENT), is gone meanwhile and counted nowhere, as one
+// gone before its os.Lstat or its open is. A dir whose names cannot be
+// read otherwise is counted apart (unlisted), not as a job's directory
+// that could not be removed: none of its jobs' directories was looked at.
+// Neither is reported empty, so the sweep never removes a jobs' directory
+// whose names it did not read.
 func (s *videoJobsSweep) sweepJobs(dir *os.Root) bool {
 	names, err := dirNames(dir)
-	if err != nil {
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return false // gone meanwhile
+	case err != nil:
 		s.unlisted++
 		return false
 	}
@@ -1157,8 +1164,9 @@ func (s videoJobsSweep) log(bot string) {
 		bot, s.removed, s.failed, s.parents, s.parentsFailed, s.planted, s.changed, s.unlisted)
 }
 
-// dirNames is the names of the entries of dir itself.
-func dirNames(dir *os.Root) ([]string, error) {
+// dirNames is the names of the entries of dir itself: a variable, so a test
+// can make a jobs' directory's listing fail (sweepJobs).
+var dirNames = func(dir *os.Root) ([]string, error) {
 	f, err := dir.Open(".")
 	if err != nil {
 		return nil, err
