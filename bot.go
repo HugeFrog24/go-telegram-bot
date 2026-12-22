@@ -4304,6 +4304,12 @@ func (b *Bot) recordSentIDs(k convKey, row uint, ids []int) error {
 // sendSegment sends text as one message to the target, and returns the
 // message's Telegram id (0 when Telegram named none).
 func (b *Bot) sendSegment(ctx context.Context, to replyTarget, text string) (int, error) {
+	return b.sendText(ctx, to, text, nil)
+}
+
+// sendText is sendSegment with preview, the message's link preview options,
+// nil for Telegram's own choice.
+func (b *Bot) sendText(ctx context.Context, to replyTarget, text string, preview *models.LinkPreviewOptions) (int, error) {
 	if b.connectionStopped(to.businessConnectionID) {
 		ErrorLogger.Printf("[%s] not sending to chat %d: business connection %s %v", b.config.ID, to.chatID, to.businessConnectionID, errConnectionStopped)
 		return 0, errConnectionStopped
@@ -4314,6 +4320,7 @@ func (b *Bot) sendSegment(ctx context.Context, to replyTarget, text string) (int
 		DirectMessagesTopicID: to.directMessagesTopic(),
 		BusinessConnectionID:  to.businessConnectionID,
 		Text:                  text,
+		LinkPreviewOptions:    preview,
 	}
 	sent, err := b.tgBot.SendMessage(ctx, params)
 	if _, flooded := retryAfter(err); flooded {

@@ -28,6 +28,7 @@ type WebSearchConfig struct {
 	MaxUses             int      `json:"max_uses,omitempty"`
 	Fetch               bool     `json:"fetch,omitempty"`
 	MaxContentTokens    int      `json:"max_content_tokens,omitempty"`
+	ShowSources         *bool    `json:"show_sources,omitempty"`
 }
 
 // VideoConfig turns on video watching (videos, GIFs, round videos and video
@@ -190,6 +191,13 @@ func (c *BotConfig) DebounceWindow() time.Duration {
 // reject the tool unless it is called directly.
 func (c *WebSearchConfig) DynamicFilteringEnabled() bool {
 	return c == nil || c.DynamicFiltering == nil || *c.DynamicFiltering
+}
+
+// ShowSourcesEnabled reports whether a reply that cites web pages is followed
+// by a message that names them (sendSources). Defaults to true; set
+// "show_sources": false to leave it out (logConfigAdvisories).
+func (c *WebSearchConfig) ShowSourcesEnabled() bool {
+	return c == nil || c.ShowSources == nil || *c.ShowSources
 }
 
 // CacheHistoryEnabled reports whether a cache_control breakpoint should be placed
@@ -494,6 +502,11 @@ func logConfigAdvisories(config *BotConfig) {
 
 	if ws := config.WebSearch; ws != nil && !ws.DynamicFilteringEnabled() {
 		InfoLogger.Printf("[%s] web_search dynamic_filtering disabled: results enter context unfiltered (set it true on Claude 4.6+ models to cut tokens)",
+			config.ID)
+	}
+
+	if ws := config.WebSearch; !ws.ShowSourcesEnabled() {
+		WarnLogger.Printf("[%s] web_search.show_sources is false: replies do not name the web pages they cite; Anthropic's docs require citations to the original source where answers are shown to end users",
 			config.ID)
 	}
 

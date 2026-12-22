@@ -172,6 +172,11 @@ type chatTurn struct {
 	// bot's own meanwhile too (runningSentIDs). Never filed, so no
 	// message is counted twice.
 	sendingIDs []int
+	// sentAnswer is sentText without an error reply (sendClaimed): what of
+	// the model's answer reached the user, which cited, what its last call
+	// cited (citedSink), is held against for its sources (sendSources).
+	sentAnswer string
+	cited      citedReply
 	// sentMaybe: a message of the reply may have reached the user with no
 	// id (delivered.maybe, noteSent), so its row is PossiblyDelivered.
 	sentMaybe bool
@@ -853,7 +858,8 @@ func (b *Bot) runTurn(turn *chatTurn, turnCtx context.Context, req turnRequest,
 // must write its reply again, and call is run once more: a clear of the
 // whole conversation set the error reply, or the final message of a reply
 // streamed as drafts none of which was handed to Telegram, nowhere before it
-// went out (claimReply); nothing is recorded then.
+// went out (claimReply); nothing is recorded then. A reply filed, whole or
+// cut short, is followed by its sources (sendSources).
 func (b *Bot) deliverTurn(turn *chatTurn, req turnRequest, out replyOutput, joined string, err error) (again bool) {
 	switch b.claimDelivery(turn) {
 	case cancelClear:
@@ -883,6 +889,7 @@ func (b *Bot) deliverTurn(turn *chatTurn, req turnRequest, out replyOutput, join
 		if sendErr != nil {
 			ErrorLogger.Printf("[%s] Error sending response: %s", b.config.ID, loggedError(sendErr))
 		}
+		b.sendSources(req.ctx, turn, req.target(), out.dropStatus) // of what went out before the error
 		return false
 	}
 
@@ -894,13 +901,15 @@ func (b *Bot) deliverTurn(turn *chatTurn, req turnRequest, out replyOutput, join
 		ErrorLogger.Printf("[%s] delivering reply to chat %d: %s", b.config.ID, req.chatID, loggedError(finishErr))
 	}
 	b.recordDelivered(turn, req.conv())
+	b.sendSources(req.ctx, turn, req.target(), out.dropStatus)
 	return false
 }
 
 // deliverStoppedTurn keeps what the user watched being written. Telegram drops
 // the draft shortly after a stop unless the bot re-sends it as a real message,
 // and memory must hold the same text the user saw, or the next turn continues
-// from a reply that was never delivered.
+// from a reply that was never delivered. Its sources follow it, for what of it
+// cites a page (sendSources).
 func (b *Bot) deliverStoppedTurn(turn *chatTurn, req turnRequest, out replyOutput) {
 	out.dropStatus()
 	if b.replyIsStale(turn) {
@@ -916,4 +925,5 @@ func (b *Bot) deliverStoppedTurn(turn *chatTurn, req turnRequest, out replyOutpu
 		ErrorLogger.Printf("[%s] sending stopped partial to chat %d: %s", b.config.ID, req.chatID, loggedError(err))
 	}
 	b.recordDelivered(turn, req.conv())
+	b.sendSources(req.ctx, turn, req.target(), out.dropStatus)
 }

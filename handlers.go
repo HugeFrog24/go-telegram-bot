@@ -169,7 +169,7 @@ func (b *Bot) handleVoiceMessage(ctx context.Context, message *models.Message, u
 	// waiting is dropped, so none first appears during speech synthesis. The
 	// deferred close removes a status message already shown once the audio,
 	// or its text fallback, is out.
-	sinks := replySinks{onLookups: b.lookupSink(turn)}
+	sinks := replySinks{onLookups: b.lookupSink(turn), onCited: b.citedSink(turn)}
 	freezeStatus, closeStatus := noStatus, noStatus
 	if status := b.startStatusLine(media.ctx, deliverCtx, to); status != nil {
 		sinks.onNote = status.note
@@ -240,6 +240,7 @@ func (b *Bot) answerVoice(ctx context.Context, v voiceAnswer) (again bool) {
 	if err != nil {
 		ErrorLogger.Printf("[%s] sending the answer to a voice note in chat %v: %s", b.config.ID, v.to.conv(), loggedError(err))
 	}
+	b.sendSources(ctx, v.turn, v.to, v.closeStatus)
 	return false
 }
 
@@ -2019,7 +2020,7 @@ func (b *Bot) runStickerTurn(ctx context.Context, to replyTarget, userMsg Messag
 // handleStickerMessage answers the sticker from contextMessages, and reports
 // whether the answer must be written again (errReplyRedo).
 func (b *Bot) handleStickerMessage(ctx context.Context, turn *chatTurn, to replyTarget, userMessage Message, message *models.Message, contextMessages []anthropic.BetaMessageParam, emojiOnly bool) (again bool) {
-	response, err := b.generateStickerResponse(ctx, to, userMessage, contextMessages, emojiOnly, replySinks{onLookups: b.lookupSink(turn)})
+	response, err := b.generateStickerResponse(ctx, to, userMessage, contextMessages, emojiOnly, replySinks{onLookups: b.lookupSink(turn), onCited: b.citedSink(turn)})
 	if b.clearedTurn(turn) {
 		if len(userMessage.ImageFileIDs) > 0 && !b.photoRowLive(userMessage) {
 			// A clear deleted the sticker's row: its sheet's upload goes too. A
@@ -2030,6 +2031,7 @@ func (b *Bot) handleStickerMessage(ctx context.Context, turn *chatTurn, to reply
 	}
 	if err != nil {
 		ErrorLogger.Printf("[%s] Error generating sticker response: %s", b.config.ID, loggedError(err))
+		b.forgetCited(turn) // the call's text is dropped for one of these
 		if message.Sticker.IsAnimated {
 			response = "Wow, that's a cool animated sticker!"
 		} else if message.Sticker.IsVideo {
@@ -2046,6 +2048,7 @@ func (b *Bot) handleStickerMessage(ctx context.Context, turn *chatTurn, to reply
 	if err != nil {
 		ErrorLogger.Printf("[%s] Error sending response: %s", b.config.ID, loggedError(err))
 	}
+	b.sendSources(ctx, turn, to, noStatus)
 	return false
 }
 

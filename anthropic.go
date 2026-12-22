@@ -179,6 +179,9 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 	a := newReplyAssembler(sinks)
 	a.logNotes = b.config.DebugScreening // a note's text in the log only with debug_screening
 	a.botID = b.config.ID
+	if sinks.onCited != nil {
+		defer func() { sinks.onCited(a.cited()) }()
+	}
 	var lastMsg anthropic.BetaMessage
 	fileRetries, pauseContinuations, toolSteps := 0, 0, 0
 	healBound := selfHealBound(history)
@@ -287,6 +290,7 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 		}
 		carried := len(budget.seen)
 		held, _ := toolResultBlocks(resumed)
+		a.requestStart(resumed)
 		InfoLogger.Printf("Sending %d messages to Anthropic", len(params.Messages))
 		msg, streamErr := b.streamMessages(ctx, params, a, func() bool { return len(b.deadLookups(k, budget, held)) > 0 })
 		if errors.Is(streamErr, errResendStopped) {
@@ -1289,7 +1293,7 @@ func (b *Bot) streamMessages(ctx context.Context, params anthropic.BetaMessageNe
 			currentKind = cbs.ContentBlock.Type
 			a.blockStart(currentKind)
 			if currentKind == "text" && len(cbs.ContentBlock.Citations) > 0 {
-				a.cites() // a text block that opens with its citations
+				a.cites(cbs.ContentBlock.Citations...) // a text block that opens with its citations
 			}
 			currentText.Reset()
 			currentThinking.Reset()
@@ -1310,6 +1314,9 @@ func (b *Bot) streamMessages(ctx context.Context, params anthropic.BetaMessageNe
 				currentServerToolID = cbs.ContentBlock.ID
 			case "web_search_tool_result", "web_fetch_tool_result":
 				currentServerResult = cbs.ContentBlock.JSON.Content.Raw()
+				if currentKind == "web_fetch_tool_result" {
+					a.pageFetched(cbs.ContentBlock.AsWebFetchToolResult().Content)
+				}
 			}
 
 		case "content_block_delta":
@@ -1322,7 +1329,7 @@ func (b *Bot) streamMessages(ctx context.Context, params anthropic.BetaMessageNe
 				}
 			case "citations_delta":
 				if currentKind == "text" {
-					a.cites()
+					a.cites(anthropic.BetaTextCitationUnion(cbd.Delta.Citation))
 				}
 			case "thinking_delta":
 				if currentKind == "thinking" {

@@ -313,8 +313,8 @@ func firstTextPieceIndex(t *testing.T, events []string) int {
 }
 
 // In every chat the cited answer goes out as one message, with no blank line
-// in it: the one segment, or the draft's final message, the drafts before it
-// each the run so far. The reply filed, in memory and in its row, is that
+// in it, before the one that names its sources: the one segment, or the
+// draft's final message, the drafts before it each the run so far. The reply filed, in memory and in its row, is that
 // text, and the next request's assistant message carries it. The stream
 // holds after the answer's first piece of text; in a chat with drafts it
 // goes on only once a draft of it is out. The draft sender is a goroutine of
@@ -322,11 +322,11 @@ func firstTextPieceIndex(t *testing.T, events []string) int {
 // draft, the final message going out all the same.
 func TestCitedAnswer_GoesOutAsOneMessageAndIsFiledWhole(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	for _, answer := range []struct {
-		name, want string
-		stream     []string
+		name, want, source string
+		stream             []string
 	}{
-		{"web fetch", citedFetchText, citedFetchStream("end_turn")},
-		{"web search", citedSearchText, citedSearchStream()},
+		{"web fetch", citedFetchText, citedFetchURL, citedFetchStream("end_turn")},
+		{"web search", citedSearchText, newsURL, citedSearchStream()},
 	} {
 		for _, c := range citedChats() {
 			for _, notes := range []bool{false, true} {
@@ -349,7 +349,7 @@ func TestCitedAnswer_GoesOutAsOneMessageAndIsFiledWhole(t *testing.T) { //NOSONA
 					await(t, ran, "the turn")
 					waitAllIdle(t, b)
 
-					assert.Equal(t, []string{answer.want}, sentTexts(tg.sent), "one message")
+					assert.Equal(t, []string{answer.want, sourcesOf(answer.source)}, sentTexts(tg.sent), "one message, then its sources")
 					if c.drafts {
 						require.NotEmpty(t, drafts(), "the answer streamed as drafts")
 					} else {
@@ -398,7 +398,7 @@ func TestCitedAnswer_AShortCitedStretchBeforeASearchIsAnswer(t *testing.T) { //N
 					if c.drafts {
 						want = []string{reply}
 					}
-					assert.Equal(t, want, sentTexts(tg.sent), "the finding goes out")
+					assert.Equal(t, append(want, sourcesOf(newsURL)), sentTexts(tg.sent), "the finding goes out")
 					assert.Equal(t, []string{"is the farm open?", reply}, memoryIn(b, c.key))
 					assert.Equal(t, []string{reply}, filedReplies(t, b, c.key))
 
@@ -550,8 +550,13 @@ func TestCitedAnswer_AStreamErrorKeepsTheRunsFinishedBlocks(t *testing.T) { //NO
 					if c.drafts {
 						want = nil
 					}
-					assert.Equal(t, append(slices.Clone(want), errorReply), sent)
-					assert.Equal(t, []string{"where is the farm?", strings.Join(sent, "\n\n")}, memoryIn(b, c.key), "filed as it went out")
+					filed := append(slices.Clone(want), errorReply)
+					wantSent := slices.Clone(filed)
+					if len(want) > 0 && strings.Contains(want[0], "north of the mill") { // the cited passage went out
+						wantSent = append(wantSent, sourcesOf(citedFetchURL))
+					}
+					assert.Equal(t, wantSent, sent)
+					assert.Equal(t, []string{"where is the farm?", strings.Join(filed, "\n\n")}, memoryIn(b, c.key), "filed as it went out")
 				})
 			}
 		}
@@ -578,12 +583,14 @@ func TestCitedAnswer_AStalledStreamKeepsTheRunsFinishedBlocks(t *testing.T) { //
 
 				sent := sentTexts(tg.sent)
 				errorReply := sentErrorReply(t, b, sent)
-				want := []string{run, errorReply}
+				filed := []string{run, errorReply}
+				want := append(slices.Clone(filed), sourcesOf(citedFetchURL))
 				if c.drafts {
-					want = []string{errorReply}
+					filed = []string{errorReply}
+					want = filed
 				}
 				assert.Equal(t, want, sent)
-				assert.Equal(t, []string{"where is the farm?", strings.Join(sent, "\n\n")}, memoryIn(b, c.key), "filed as it went out")
+				assert.Equal(t, []string{"where is the farm?", strings.Join(filed, "\n\n")}, memoryIn(b, c.key), "filed as it went out")
 			})
 		}
 	}
@@ -668,7 +675,7 @@ func TestCitedAnswer_AStopDuringTheRunsSecondBlockSendsTheRunSoFar(t *testing.T)
 			waitAllIdle(t, b)
 
 			const partial = "According to the page, the farm"
-			assert.Equal(t, []string{partial}, sentTexts(tg.sent), "the partial the user watched")
+			assert.Equal(t, []string{partial, sourcesOf(citedFetchURL)}, sentTexts(tg.sent), "the partial the user watched")
 			assert.Equal(t, []string{"where is the farm?", partial}, memoryIn(b, c.key))
 			mu.Lock()
 			defer mu.Unlock()
@@ -736,7 +743,7 @@ func TestCitedAnswer_ACancelDuringTheRunFindsNothingOfItOut(t *testing.T) { //NO
 		await(t, ran, "the first turn")
 		waitAllIdle(t, b)
 
-		assert.Equal(t, []string{citedFetchText}, sentTexts(tg.sent), "the rerun's answer alone, whole")
+		assert.Equal(t, []string{citedFetchText, sourcesOf(citedFetchURL)}, sentTexts(tg.sent), "the rerun's answer alone, whole")
 		require.Len(t, stub.requestBetas(), 2, "the turn restarted")
 		_, text := stub.lastMessage(t, 1)
 		assert.Equal(t, "where is the farm, please?", text)
@@ -816,9 +823,10 @@ func TestCitedAnswer_ACancelDuringTheRunFindsNothingOfItOut(t *testing.T) { //NO
 func TestCitedAnswer_AStreamEndingCleanlyMidRunSendsItsFinishedBlocks(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	for _, cut := range []struct {
 		name, after, want string
+		sources           []string
 	}{
-		{"the run's second block streaming", evDelta(3, "text_delta", "text", "the farm"), "According to the page,"},
-		{"after the run's second block", evBlockStop(3), "According to the page, the farm is north of the mill"},
+		{"the run's second block streaming", evDelta(3, "text_delta", "text", "the farm"), "According to the page,", nil},
+		{"after the run's second block", evBlockStop(3), "According to the page, the farm is north of the mill", []string{sourcesOf(citedFetchURL)}},
 	} {
 		for _, c := range []citedChat{citedChats()[0], citedChats()[3]} {
 			for _, notes := range []bool{false, true} {
@@ -830,7 +838,7 @@ func TestCitedAnswer_AStreamEndingCleanlyMidRunSendsItsFinishedBlocks(t *testing
 					b.handleUpdate(context.Background(), nil, c.ask(900, "where is the farm?"))
 					waitAllIdle(t, b)
 
-					assert.Equal(t, []string{cut.want}, sentTexts(tg.sent))
+					assert.Equal(t, append([]string{cut.want}, cut.sources...), sentTexts(tg.sent))
 					assert.Equal(t, []string{"where is the farm?", cut.want}, memoryIn(b, c.key))
 				})
 			}

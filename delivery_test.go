@@ -22,8 +22,8 @@ import (
 )
 
 // H1: every message the bot writes into a chat, but for its progress notes,
-// a reply's drafts and a voice reply's audio, which go out on their own
-// (delivery.go's header), goes out through one length-aware path, rides out
+// a reply's drafts, a voice reply's audio and a reply's sources, which go
+// out on their own (delivery.go's header), goes out through one length-aware path, rides out
 // flood control within a bound, and the bot records only what reached the
 // user.
 

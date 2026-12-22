@@ -252,12 +252,13 @@ type replyOutput struct {
 	partial    func() string
 	dropStatus func() // delete the status message now and end notes; idempotent; no-op when off
 	close      func()
-	onLookups  func(string) // the call's record of its lookups, for the reply's row (lookupSink)
+	onLookups  func(string)     // the call's record of its lookups, for the reply's row (lookupSink)
+	onCited    func(citedReply) // what the call cited, for the turn's sources (citedSink); nil when they are off
 }
 
 // sinks is what the turn's model call writes into.
 func (o replyOutput) sinks() replySinks {
-	return replySinks{onSegment: o.onSegment, onProgress: o.onProgress, onNote: o.onNote, onLookups: o.onLookups}
+	return replySinks{onSegment: o.onSegment, onProgress: o.onProgress, onNote: o.onNote, onLookups: o.onLookups, onCited: o.onCited}
 }
 
 // newReplyOutput builds the turn's sink. With notes on, the status line's
@@ -271,6 +272,7 @@ func (b *Bot) newReplyOutput(turnCtx context.Context, turn *chatTurn, req turnRe
 		out = out.withStatus(status, drafting)
 	}
 	out.onLookups = b.lookupSink(turn)
+	out.onCited = b.citedSink(turn)
 	return out
 }
 

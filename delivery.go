@@ -20,8 +20,9 @@ import (
 )
 
 // Every message the bot writes into a chat, but for its progress notes
-// (status.go), a reply's drafts (draft.go) and a voice reply's audio
-// (sendVoiceReply), which go out on their own, goes out through
+// (status.go), a reply's drafts (draft.go), a voice reply's audio
+// (sendVoiceReply) and a reply's sources (sources.go), which go out on their
+// own, goes out through
 // deliverTurnText: a turn's reply in segments, its final message after a
 // draft, a stopped partial, an error reply, a sticker's answer, a voice
 // note's text fallback, and a notice. It splits the text to Telegram's
@@ -578,7 +579,21 @@ func (b *Bot) sendClaimed(turn *chatTurn, kind replyKind, send func(budget *floo
 	}
 	got, err := send(budget)
 	b.noteSent(turn, got)
+	if kind != replyError {
+		b.noteAnswerSent(turn, got.text)
+	}
 	return got, err
+}
+
+// noteAnswerSent records text, just sent, as part of the model's answer that
+// reached the user (sentAnswer).
+func (b *Bot) noteAnswerSent(turn *chatTurn, text string) {
+	if turn == nil {
+		return
+	}
+	b.turnsMu.Lock()
+	defer b.turnsMu.Unlock()
+	turn.sentAnswer = joinNonEmpty(turn.sentAnswer, text)
 }
 
 // recordDelivered files what of turn's reply reached the user (noteSent) as
