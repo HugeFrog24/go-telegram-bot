@@ -19,8 +19,8 @@ const (
 // ownMessages holds, per Business chat, the Telegram ids of the bot's own
 // messages there that no row stands for, as its status line's, those that
 // name a reply's sources (sendSources), what a reply went out as that was
-// not stored (recordTurnReply), what a notice went out as that its row could not record (sendResponse) or will not, its send
-// having panicked (deliverNotice), or what a reply or a notice went out as
+// not stored (recordTurnReply), what a notice went out as that its row
+// could not record (sendResponse) or will not, its send having panicked (deliverNotice), or what a reply or a notice went out as
 // that a deletion took whole and did not name, all of it when the deletion
 // was handled before the row recorded them (noteOwnTaken, which reads a
 // notice's from its registration, noticeSentIDs, until its row records

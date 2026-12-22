@@ -338,7 +338,8 @@ type Bot struct {
 	// chat that no row stands for, as its status line's, those that name a
 	// reply's sources (sendSources), a reply's that was not stored, a
 	// notice's that its row could not record (sendResponse), or a reply's
-	// or a notice's that a deletion took whole (noteOwnTaken), and of those it deleted itself (noteOwnMessages),
+	// or a notice's that a deletion took whole (noteOwnTaken), and of those
+	// it deleted itself (noteOwnMessages),
 	// under a lock of its own, under which no other is taken: a deletion of
 	// one of them takes no possibly delivered reply.
 	ownMessages ownMessages
