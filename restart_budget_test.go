@@ -48,12 +48,13 @@ func (m *holdingModel) serve(t *testing.T) string {
 	t.Cleanup(m.open)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		held := m.hold.Load() // before the request shows: a test that saw it may let the later ones go
 		m.mu.Lock()
 		m.bodies = append(m.bodies, string(body))
 		m.mu.Unlock()
 		w.Header().Set("Content-Type", "text/event-stream")
 		events := candleFarmStream()
-		if m.hold.Load() {
+		if held {
 			_, _ = io.WriteString(w, sseFrames(events[:1]))
 			if f, ok := w.(http.Flusher); ok {
 				f.Flush()
