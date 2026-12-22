@@ -19,11 +19,11 @@ import (
 	"github.com/go-telegram/bot"
 )
 
-// Every message the bot writes into a chat, but for its progress notes
-// (status.go), a reply's drafts (draft.go), a voice reply's audio
-// (sendVoiceReply) and a reply's sources (sources.go), which go out on their
-// own, goes out through
-// deliverTurnText: a turn's reply in segments, its final message after a
+// Every message the bot writes into a chat goes out through deliverTurnText,
+// but for its progress notes (status.go), a reply's drafts (draft.go), a
+// voice reply's audio (sendVoiceReply), and a reply's sources (sendSources),
+// which are split and wait out flood control the same way but are no part of
+// what is recorded: a turn's reply in segments, its final message after a
 // draft, a stopped partial, an error reply, a sticker's answer, a voice
 // note's text fallback, and a notice. It splits the text to Telegram's
 // limit and rides out flood control within a bound, and it tells its caller
