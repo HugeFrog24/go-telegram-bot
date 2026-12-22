@@ -446,7 +446,7 @@ func TestSources_OfARolledBackCallAreThoseOfTheTextSent(t *testing.T) { //NOSONA
 	b.getOrCreateChatMemory(shopChat)
 	_, _ = standInVideo(t, b, shopChat, 10)
 	v2, _ := standInVideo(t, b, shopChat, 11)
-	// The render of v2 evicts v1, whose frame the first step's thinking stands on.
+	// The render of v2 evicts v1, whose frame the second step's thinking stands on.
 	tools.set(nil, nil, func(_ context.Context, path string, _ sheetSpec) error {
 		if path == v2.Path {
 			probe := mp4Probe()
