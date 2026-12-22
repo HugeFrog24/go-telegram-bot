@@ -252,50 +252,134 @@ func acceptedTempBase(t *testing.T) string {
 	return ""
 }
 
-// tempPathRuleRefuses is the walk's rule (videoTempRefused) read apart from
-// the walk, for a test's choice of where to make its directories: why path
-// is refused, or "" if it is not. Each component from / down, a link as it
-// is, must be root's or the user's; and each directory the path resolves
-// through must be one its group and others may not write, unless it is
-// sticky.
+// tempPathRuleRefuses is the walk's rule (videoTempRefused) written apart
+// from the walk, for a test's choice of where to make its directories: why
+// path, an absolute one, is refused, or "" if it is not. It looks the path
+// up as the kernel does, a link at a time, a relative target from the
+// link's directory, and judges each component it crosses: each must be
+// root's or the user's, and each but a link a directory its group and
+// others may not write, unless it is sticky; so the directories a link
+// lies in, and those its target names, are judged as the rest are. More
+// than 40 links, Linux's own bound, a loop among them, is a refusal.
 func tempPathRuleRefuses(path string) string {
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return err.Error()
+	const maxLinks = 40
+	if !filepath.IsAbs(path) {
+		return path + " is not absolute"
 	}
-	prefixes := func(p string) []string {
-		out := []string{"/"}
-		cur := "/"
-		for _, name := range strings.Split(filepath.Clean(p), "/") {
-			if name != "" {
-				cur = filepath.Join(cur, name)
-				out = append(out, cur)
-			}
-		}
-		return out
-	}
-	for _, at := range [][]string{prefixes(path), prefixes(resolved)} {
-		for _, p := range at {
-			info, err := os.Lstat(p)
-			if err != nil {
-				return err.Error()
-			}
-			st, ok := info.Sys().(*syscall.Stat_t)
-			if !ok || (st.Uid != 0 && int64(st.Uid) != int64(os.Getuid())) {
-				return p + " is neither root's nor the user's"
-			}
-		}
-	}
-	for _, p := range prefixes(resolved) {
+	judge := func(p string) (link bool, why string) {
 		info, err := os.Lstat(p)
 		if err != nil {
-			return err.Error()
+			return false, err.Error()
 		}
-		if mode := info.Mode(); !mode.IsDir() || (mode&0o022 != 0 && mode&fs.ModeSticky == 0) {
-			return p + " is not a directory, or others may write it and it is not sticky"
+		if st, ok := info.Sys().(*syscall.Stat_t); !ok || (st.Uid != 0 && int64(st.Uid) != int64(os.Getuid())) {
+			return false, p + " is neither root's nor the user's"
 		}
+		mode := info.Mode()
+		if mode&fs.ModeSymlink != 0 {
+			return true, ""
+		}
+		if !mode.IsDir() || (mode&0o022 != 0 && mode&fs.ModeSticky == 0) {
+			return false, p + " is not a directory, or others may write it and it is not sticky"
+		}
+		return false, ""
 	}
-	return ""
+	links := 0
+	// lookup looks rel up from dir, a directory judged already (no link),
+	// and returns the directory it names, or why it is refused.
+	var lookup func(dir, rel string) (string, string)
+	lookup = func(dir, rel string) (string, string) {
+		for _, name := range strings.Split(rel, "/") {
+			switch name {
+			case "", ".":
+				continue
+			case "..":
+				dir = filepath.Dir(dir)
+				continue
+			}
+			p := filepath.Join(dir, name)
+			link, why := judge(p)
+			switch {
+			case why != "":
+				return "", why
+			case !link:
+				dir = p
+				continue
+			}
+			if links++; links > maxLinks {
+				return "", p + ": more than 40 links"
+			}
+			target, err := os.Readlink(p)
+			if err != nil {
+				return "", err.Error()
+			}
+			if filepath.IsAbs(target) {
+				dir = "/"
+			}
+			if dir, why = lookup(dir, target); why != "" {
+				return "", why
+			}
+		}
+		return dir, ""
+	}
+	if _, why := judge("/"); why != "" {
+		return why
+	}
+	_, why := lookup("/", path)
+	return why
+}
+
+// tempPathRuleRefuses, the rule read apart from the walk, judges as the
+// walk does along links: a directory a link lies in that its group or
+// others may write and that is not sticky refuses the path, however fine
+// the link's target, and so does one only the middle link of a chain lies
+// in; the rest of a path after a link is judged in the link's target; a
+// chain of 40 links is followed, and one of 41, or a loop, refused; a
+// chain through the test's own directories, a relative link through ".."
+// among it, is accepted. As root a link of another user's is refused too.
+// Both judge each path, and agree.
+func TestTempPathRuleRefuses_JudgesWhatTheWalkDoesAlongLinks(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	base := acceptedTempBase(t)
+	open := tempDirOf(t, base, "open", 0o777)
+	fine := tempDirOf(t, base, "real", 0o700)
+	mine := tempDirOf(t, base, "mine", 0o700)
+	inOpen := linkOf(t, fine, filepath.Join(open, "link"))
+	chained := linkOf(t, inOpen, filepath.Join(mine, "first"))
+	linkOf(t, filepath.Join(mine, "loop-b"), filepath.Join(mine, "loop-a"))
+	linkOf(t, "loop-a", filepath.Join(mine, "loop-b"))
+	prev := "../real"
+	for i := 1; i <= videoTempLinks+1; i++ {
+		name := fmt.Sprintf("link%02d", i)
+		linkOf(t, prev, filepath.Join(mine, name)) // each relative, to the one before
+		prev = name
+	}
+	mid := linkOf(t, fine, filepath.Join(mine, "mid"))
+	shared := tempDirOf(t, fine, "shared", 0o777)
+	tempDirOf(t, fine, "own", 0o700)
+	cases := []struct{ path, refused string }{
+		{inOpen, open + " is"},
+		{filepath.Join(mid, "shared"), shared + " is"},
+		{filepath.Join(mid, "own"), ""},
+		{chained, open + " is"},
+		{filepath.Join(mine, "loop-a", "tmp"), ": more than 40 links"},
+		{filepath.Join(mine, "link40"), ""},
+		{filepath.Join(mine, "link41"), ": more than 40 links"},
+		{linkOf(t, "../real", filepath.Join(mine, "rel")), ""},
+	}
+	if os.Getuid() == 0 {
+		theirs := linkOf(t, fine, filepath.Join(mine, "theirs"))
+		require.NoError(t, os.Lchown(theirs, 1, 1))
+		cases = append(cases, struct{ path, refused string }{theirs, theirs + " is"})
+	}
+	for _, c := range cases {
+		why, walk := tempPathRuleRefuses(c.path), videoTempRefused(c.path)
+		if c.refused == "" {
+			assert.Empty(t, why, "%s: the rule accepts it", c.path)
+			assert.NoError(t, walk, "%s: the walk accepts it", c.path)
+			continue
+		}
+		assert.Contains(t, why, c.refused, "%s: the rule refuses it", c.path)
+		assert.ErrorContains(t, walk, c.refused, "%s: the walk refuses it", c.path)
+	}
 }
 
 // D1 round 3's R3-1 (SR2): a link in the middle of the path (macOS's /var
