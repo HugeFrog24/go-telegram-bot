@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anthropics/anthropic-sdk-go/v2"
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 	"github.com/stretchr/testify/assert"
@@ -424,6 +425,70 @@ func TestSources_OfAReplyWrittenAgainAreItsOwn(t *testing.T) { //NOSONAR go:S100
 	}
 }
 
+// A rollback drops a step of the call: the page cited in what the step had
+// sent stays among the sources. What the step fetched does not: the citation
+// that follows, of a page with the same title, is of the page fetched after
+// the rollback.
+func TestSources_OfARolledBackCallAreThoseOfTheTextSent(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	api := &thinkingAPI{streams: [][]string{
+		thinkingStep("look at v1", "toolu_a_1", frameAt("v1", 1, 1, 1)),
+		evStream(evThinkingBlock(0, "now v2"), evFetched(1, "f1", "https://dropped.example/", "Guide"),
+			evCitedTextBlock(2, webSearchLocation("https://sent.example/", "T", "x"), "It is a farm."),
+			evToolUseBlock(3, "toolu_b_1", viewFramesToolName, frameAt("v2", 1, 1, 1)), evMessageEnd("tool_use")),
+		evStream(evFetched(0, "f2", "https://kept.example/", "Guide"), evCitedTextBlock(1, charLocation(0, "Guide", "x"), "By the mill."), evMessageEnd("end_turn")),
+	}}
+	b := lookupBot(t, nil)
+	b.anthropicClient = api.client(t)
+	b.videoCap = int64(2 * len(standInClip))
+	logged := captureInfoLocked(t)
+	_ = captureErrors(t)
+	tools := standInLookupTools(t)
+	b.getOrCreateChatMemory(shopChat)
+	_, _ = standInVideo(t, b, shopChat, 10)
+	v2, _ := standInVideo(t, b, shopChat, 11)
+	// The render of v2 evicts v1, whose frame the first step's thinking stands on.
+	tools.set(nil, nil, func(_ context.Context, path string, _ sheetSpec) error {
+		if path == v2.Path {
+			probe := mp4Probe()
+			probe.Width, probe.Height = 320, 240
+			_, _ = b.saveVideo(otherChat, 99, "video", standInClip, probe)
+		}
+		return nil
+	})
+	messages := []anthropic.BetaMessageParam{anthropic.NewBetaUserMessage(anthropic.NewBetaTextBlock("look"))}
+	markTrailingCacheBreakpoint(messages)
+	var cited citedReply
+	var sent []string
+	reply, err := b.getAnthropicResponse(inTurnReadingAll(t.Context(), t, b), shopChat, messages, false, "alice", "Alice", "", false, "en", 0, replySinks{
+		onSegment: func(text string) error { sent = append(sent, text); return nil },
+		onCited:   func(c citedReply) { cited = c },
+	})
+	require.NoError(t, err)
+	require.Contains(t, logged.String(), "the call rolls back")
+	assert.Equal(t, []string{"It is a farm.", "By the mill."}, sent)
+	assert.Equal(t, []string{"https://sent.example/", "https://kept.example/"}, cited.pages(reply))
+}
+
+// A draft's final message is written again when a clear catches it: the
+// sources are the second answer's, though the two read the same.
+func TestSources_OfADraftsFinalMessageWrittenAgainAreItsOwn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	b, _, sends, turn, turnCtx, req := draftTurn(t)
+	useAnthropicStub(b, newAnthropicStub(t, citing("Hello again.", "https://first.example/"), citing("Hello again.", "https://second.example/")))
+	clearOnFirstClaim(b, func() {})
+	calls := 0
+	b.runTurn(turn, turnCtx, req, func(ctx context.Context, out replyOutput) (string, error) {
+		calls++
+		sinks := out.sinks()
+		sinks.onProgress = nil // no draft on screen yet: one shown is not written again
+		history, _ := b.snapshotForTurn(turn, b.getOrCreateChatMemory(chatKey(customer.ID)))
+		return b.getAnthropicResponse(ctx, chatKey(customer.ID), history, false, "", "", "", false, "en", 0, sinks)
+	})
+	waitAllIdle(t, b)
+	require.Equal(t, 2, calls, "written again")
+	_, sent := sends.snapshot()
+	assert.Equal(t, []string{clearedNotice, "Hello again.", sourcesOf("https://second.example/")}, sent)
+}
+
 func stickerFrom(from *models.User, msgID int) *models.Message {
 	return &models.Message{ID: msgID, Chat: models.Chat{ID: from.ID, Type: models.ChatTypePrivate}, From: from,
 		Sticker: &models.Sticker{FileID: "stk", Emoji: "😀"}}
@@ -591,6 +656,95 @@ func TestSources_AFailedSendIsLoggedAlone(t *testing.T) { //NOSONAR go:S100 -- u
 	}
 }
 
+// Once a message of the sources is lost, none after it is sent.
+func TestSources_NothingFollowsALostMessage(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	var pages []string
+	for i := range 60 {
+		pages = append(pages, fmt.Sprintf("https://site%02d.example/%s", i, strings.Repeat("a", 150)))
+	}
+	b, _ := historyTestBot(t, newAnthropicStub(t, citing("Much is new.", pages...)))
+	errs := captureErrorsLocked(t)
+	sends := logSends(b)
+	sends.fail = func(_ context.Context, text string) error {
+		if isSources(text) {
+			return errBlocked
+		}
+		return nil
+	}
+	b.handleUpdate(context.Background(), nil, textUpdate(-1002, 900, citedAsker, "what is new?"))
+	waitAllIdle(t, b)
+	assert.Equal(t, []string{"Much is new."}, sends.texts())
+	assert.Contains(t, errs.String(), "sending its sources")
+}
+
+// The status message is deleted before the sources go, not once the turn is
+// over: they may wait on flood control.
+func TestSources_FollowTheStatusMessagesDeletion(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	const note = "Checking the hours next."
+	for _, c := range []struct {
+		name string
+		ask  *models.Update
+		// The stream halts after held of its blocks, until the note shows.
+		blocks [][]string
+		held   int
+		want   []string
+	}{
+		{"a group turn", textUpdate(-1002, 900, citedAsker, "is it open?"),
+			[][]string{evCitedTextBlock(0, newsLocation, "The farm reopened."), evThinkingBlock(1, note)}, 2,
+			[]string{"send The farm reopened.", "send note", "delete note", "send " + sourcesOf(newsURL)}},
+		{"a voice note", &models.Update{Message: voiceMessage(123, 906)},
+			[][]string{evThinkingBlock(0, note), evCitedTextBlock(1, newsLocation, "The farm reopened.")}, 1,
+			[]string{"send note", "audio", "delete note", "send " + sourcesOf(newsURL)}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			stream := evStream(append(slices.Clone(c.blocks), evMessageEnd("end_turn"))...)
+			stub, open := newGatedAnthropicStub(t, stream, len(evStream(c.blocks[:c.held]...)))
+			b, _ := historyTestBot(t, stub)
+			tg := b.tgBot.(*MockTelegramClient)
+			(&voiceStubs{text: transcript}).install(t, b, tg)
+			ttsRequests(t, b)
+			setNotes(b, true)
+			b.statusFirstDelay = time.Millisecond
+			rec := &turnTelegram{nextID: 100}
+			rec.install(tg)
+			tg.SendAudioFunc = func(context.Context, *bot.SendAudioParams) (*models.Message, error) {
+				rec.record(turnCall{kind: "audio"})
+				return &models.Message{ID: 3001}, nil
+			}
+			noteID := func() int {
+				for _, call := range rec.snapshot() {
+					if call.kind == "send" && strings.Contains(call.text, note) {
+						return call.id
+					}
+				}
+				return 0
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				b.handleUpdate(context.Background(), nil, c.ask)
+			}()
+			require.Eventually(t, func() bool { return noteID() != 0 }, 5*time.Second, time.Millisecond, "the note on screen")
+			open()
+			await(t, done, "the turn")
+			waitAllIdle(t, b)
+
+			var calls []string
+			for _, call := range rec.snapshot() {
+				switch {
+				case call.kind == "audio":
+					calls = append(calls, "audio")
+				case call.id == noteID():
+					calls = append(calls, call.kind+" note")
+				default:
+					calls = append(calls, call.kind+" "+call.text)
+				}
+			}
+			assert.Equal(t, c.want, calls)
+		})
+	}
+}
+
 // A reply a part of which was lost gets no sources: nothing more of it goes
 // out.
 func TestSources_NoneOfABrokenReply(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
@@ -613,7 +767,8 @@ func TestSources_NoneOfABrokenReply(t *testing.T) { //NOSONAR go:S100 -- undersc
 // out after the wait, within what the reply left of its budget; a new
 // message waits for them and is answered after them; an edit of the question
 // asks nothing again; a clear of the whole conversation, which stops the turn,
-// and a disable of the Business connection stop them; a group member's clear
+// and a disable of the Business connection stop them, a clear logged as
+// that and not as a failed send; a group member's clear
 // of their own messages, which does not stop the turn, does not, and neither
 // does a Stop: the answer it would cut is out whole.
 func TestSources_WaitingOnFloodControl(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
@@ -669,6 +824,10 @@ func TestSources_WaitingOnFloodControl(t *testing.T) { //NOSONAR go:S100 -- unde
 	}{
 		{"a clear of the whole conversation", directText(20, customer, "is it open?"), inWait(privateCommand(customer, 6000, "/clear")),
 			[]string{citedSearchText, clearedNotice}},
+		{"a clear, of a sticker's answer", &models.Update{Message: stickerFrom(customer, 20)}, inWait(privateCommand(customer, 6000, "/clear")),
+			[]string{citedSearchText, clearedNotice}},
+		{"a clear, of a voice reply", &models.Update{Message: voiceMessage(123, 20)}, inWait(privateCommand(&models.User{ID: 123, Username: "owner"}, 6000, "/clear")),
+			[]string{citedSearchText, clearedNotice}},
 		{"a member's own clear in a group", textUpdate(-1002, 20, customer, "is it open?"), inWait(commandUpdate(-1002, 6000, customer, "/clear")),
 			[]string{citedSearchText, ownClearedNotice, sourcesOf(newsURL)}},
 		{"a Stop", directText(20, customer, "is it open?"), func(t *testing.T, b *Bot) {
@@ -685,6 +844,8 @@ func TestSources_WaitingOnFloodControl(t *testing.T) { //NOSONAR go:S100 -- unde
 		t.Run(c.name, func(t *testing.T) {
 			b, _ := historyTestBot(t, newAnthropicStub(t, citedSearchStream()))
 			b.config.StreamDrafts = true // a Stop belongs to a draft
+			(&voiceStubs{text: transcript}).install(t, b, b.tgBot.(*MockTelegramClient))
+			errs, logged := captureErrorsLocked(t), captureInfoLocked(t)
 			waiting, goOn := floodOnce(t, b)
 			sends := logSends(b)
 			sends.fail = refuseSourcesOnce()
@@ -699,6 +860,9 @@ func TestSources_WaitingOnFloodControl(t *testing.T) { //NOSONAR go:S100 -- unde
 			await(t, done, "the turn")
 			waitAllIdle(t, b)
 			assert.Equal(t, c.want, sends.texts())
+			stopped := !slices.ContainsFunc(c.want, isSources)
+			assert.Equal(t, stopped, strings.Contains(logged.String(), "its sources not sent, the turn was stopped"))
+			assert.NotContains(t, errs.String(), "its sources", "no failed send")
 		})
 	}
 }
@@ -766,8 +930,14 @@ func TestSources_AreCleanedAndABadOneIsLoggedWithoutItsURL(t *testing.T) { //NOS
 		assert.Equal(t, debug, strings.Contains(logged.String(), "javascript"))
 	}
 
-	b, _ := historyTestBot(t, newAnthropicStub(t, citing("News.", "tg://resolve?domain=x")))
+	b, _ := historyTestBot(t, newAnthropicStub(t, citing("News.", "https://ok.example/wiki/AC%2FDC_Köln")))
 	sends := logSends(b)
+	b.handleUpdate(context.Background(), nil, textUpdate(-1002, 900, citedAsker, "news?"))
+	waitAllIdle(t, b)
+	assert.Equal(t, []string{"News.", sourcesOf("https://ok.example/wiki/AC%2FDC_K%C3%B6ln")}, sends.texts(), "the page's own path")
+
+	b, _ = historyTestBot(t, newAnthropicStub(t, citing("News.", "tg://resolve?domain=x")))
+	sends = logSends(b)
 	b.handleUpdate(context.Background(), nil, textUpdate(-1002, 900, citedAsker, "news?"))
 	waitAllIdle(t, b)
 	assert.Equal(t, []string{"News."}, sends.texts(), "no header with nothing under it")

@@ -195,7 +195,14 @@ func sourceURL(raw string) (string, error) {
 		host += ":" + port
 	}
 	site := u.Scheme + "://" + host
-	shown := site + escapeURL(u.EscapedPath())
+	// RawPath is the path as it came, unless net/url escapes it the same.
+	// EscapedPath, for a path not wholly escaped, escapes the decoded one
+	// instead, in which an escaped slash is one that parts the path.
+	path := u.RawPath
+	if path == "" {
+		path = u.EscapedPath()
+	}
+	shown := site + escapeURL(path)
 	if u.RawQuery != "" {
 		shown += "?" + escapeURL(u.RawQuery)
 	}
@@ -248,7 +255,7 @@ func asciiAlnum(c byte) bool {
 
 func percentEncoded(c byte) string { return fmt.Sprintf("%%%02X", c) }
 
-// escapeURL is s, a URL's escaped path or its query, with every byte
+// escapeURL is s, a URL's path or its query as it came, with every byte
 // percent-encoded that is not a letter, a digit, a percent sign, or one of
 // the marks Telegram keeps within a link: left out are brackets, which end a
 // link when they do not pair, quotes, and what starts a mention, a hashtag or
@@ -358,7 +365,7 @@ func (b *Bot) sendSources(ctx context.Context, turn *chatTurn, to replyTarget, d
 	}
 	dropStatus()
 	for _, chunk := range telegramChunks(text) {
-		_, _, err := b.withFloodRetries(ctx, &turn.flood, func(ctx context.Context) (int, error) {
+		_, maybe, err := b.withFloodRetries(ctx, &turn.flood, func(ctx context.Context) (int, error) {
 			if b.clearedTurn(turn) {
 				return 0, errStaleReply
 			}
@@ -368,7 +375,9 @@ func (b *Bot) sendSources(ctx context.Context, turn *chatTurn, to replyTarget, d
 			}
 			return id, err
 		})
-		if errors.Is(err, errStaleReply) {
+		// A media turn's clear ends ctx, and with it the wait, whose 429 comes
+		// back.
+		if errors.Is(err, errStaleReply) || err != nil && !maybe && ctx.Err() != nil && b.clearedTurn(turn) {
 			InfoLogger.Printf("[%s] turn %d for chat %v: its sources not sent, the turn was stopped", b.config.ID, turn.seq, to.conv())
 			return
 		}
