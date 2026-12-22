@@ -709,9 +709,12 @@ var errVideoJobsDirChanged = errors.New("it changed as it was opened")
 // is info, checked, as an os.Root (openVideoJobsRoot), and returns it if
 // it is the directory checked (os.SameFile): one swapped between the check
 // and the open, for a link to another among others, is refused
-// (errVideoJobsDirChanged), as is a path at which no directory is found
-// as it is opened (ENOTDIR: a FIFO or a file put in its place,
-// openVideoJobsRoot). From then on what is made, written and removed in it
+// (errVideoJobsDirChanged), as is, off Windows, a path at which no
+// directory is found as it is opened (ENOTDIR: a FIFO or a file put in its
+// place, openVideoJobsRoot). On Windows a file put in its place fails the
+// open with os.OpenRoot's own "not a directory", no ENOTDIR, returned as it
+// is: the sweep counts it as one that could not be opened, and the job
+// fails with it. From then on what is made, written and removed in it
 // goes through the Root: the directory opened, wherever it is moved.
 // On Windows os.SameFile reads info's file ID by its path as it compares
 // (an os.Lstat's is read lazily), so it compares what is at the path then,

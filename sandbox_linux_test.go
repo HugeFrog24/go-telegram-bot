@@ -1296,8 +1296,12 @@ func TestMediaSandbox_ThreadCap(t *testing.T) { //NOSONAR go:S100 -- underscore 
 // arguments; without the slots every render would run at once, and the cap
 // would refuse their threads. TestRenderSheet_ConcurrentRunsFitTheTaskCap
 // holds its goroutines to cap(toolSlots) at a time, for its probes'
-// timeouts, so it no longer shows that. Where the cap binds no user (root)
-// the renders get through all the same.
+// timeouts, so it no longer shows that. What it cannot see is how many
+// slots there are: runs take fewer threads than their budget
+// (perRunBudget), so in the test images up to 16 slots' runs at once still
+// fit the cap, and 24 do not; TestToolConcurrency pins the number. Where
+// the cap binds no user (root) the renders get through all the same, so
+// there it shows nothing.
 func TestMediaSandbox_RendersPastTheToolSlotsWaitUnderTheTaskCap(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	requireFFmpeg(t)
 	requireLandlock(t)
@@ -2259,8 +2263,10 @@ func TestCheckSandboxed_ReportsNoSandbox(t *testing.T) { //NOSONAR go:S100 -- un
 }
 
 // The check run's raw read (readFileRaw) answers as os.ReadFile does: a file
-// read to its end, past one buffer, is no error; a missing file's open and a
-// directory's read fail with os.ReadFile's errors, word for word.
+// longer than one buffer is no error; a missing file's open and a
+// directory's read fail with os.ReadFile's errors, word for word. How far it
+// reads cannot be seen here, as it keeps nothing; the check does not need
+// it, since Landlock allows or refuses a read as the file is opened.
 func TestReadFileRaw_AnswersAsOsReadFile(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	dir := t.TempDir()
 	file := writeFake(t, dir, "media", strings.Repeat("x", 2000))

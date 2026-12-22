@@ -211,8 +211,9 @@ func TestVideoTempRefused_ADirectoryBeneathAStickyOneOthersMayWriteIsAccepted(t 
 	assert.NoError(t, videoTempRefused(tmp), "0700 beneath 1777: accepted")
 }
 
-// acceptedTempBase returns a new directory of the test's own, 0700, whose
-// path videoTempRefused accepts: t.TempDir() when its path, beneath
+// acceptedTempBase returns a new directory of the test's own (t.TempDir()'s
+// is 0777 less the umask; one os.MkdirTemp makes, 0700), whose path
+// videoTempRefused accepts: t.TempDir() when its path, beneath
 // os.TempDir(), is; else one made beneath the first of /tmp, /var/tmp and
 // /dev/shm whose path is. Only a refusal the rule itself gives
 // (tempPathRuleRefuses) moves on to the next: a path the rule accepts and

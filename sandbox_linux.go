@@ -1066,10 +1066,17 @@ func checkSandboxed(inputDir, inside, outside string, report sandboxReport) erro
 // landlockDenies checks what Landlock at abi must refuse; checkSandboxed
 // runs it only when Landlock is there, so a host without Landlock under
 // video.allow_unsandboxed passes on the filter alone. It runs under the
-// seccomp filter, so its files are opened, read, closed and removed by raw
-// system calls: an os.File would be registered with the Go runtime's
-// poller, whose calls the filter refuses. Its errors read as the os
-// package's would (os.PathError).
+// seccomp filter where there is one, and opens, reads and closes its files
+// by raw system calls, a precaution: an os.File is registered with the Go
+// runtime's poller, whose calls the filter refuses. The helper's poller is
+// up before the filter (setToolLimits reads /proc through os), so an
+// os.File here would only have its registration refused and be read
+// without the poller; a helper whose first os.File were opened under the
+// filter would die of it ("netpollinit failed"). A file it could create, a
+// failure already, is removed where no filter runs (a test's own process,
+// a helper without the filter); under the filter unlinkat is refused
+// (ENOSYS) and the file stays. Its errors read as the os package's would
+// (os.PathError).
 func landlockDenies(inputDir, inside, outside string, abi int) []string {
 	var failed []string
 	if err := readFileRaw(inside); err != nil {
