@@ -233,13 +233,14 @@ func (a *replyAssembler) endRun() {
 }
 
 // streamCut is called when one request's stream ended before its response
-// did: an error, the API's or the connection's, or the turn's cancel. The run
-// ends there with its finished blocks, as at the response's end (endRun). A
-// text block still streaming never finished, and its text is no part of the
-// run; it still counts as one of the run's blocks, so a run in which a second
-// text block started is answer, as it would have been had the stream gone
-// on. A draft may show that block all the same, so what was cited up to
-// there is kept apart (cut).
+// did: an error, or the turn's cancel, but not the connection's failure once
+// the response began, which ends it as responseEnd does. The run ends there
+// with its finished blocks, as at the response's end (endRun). A text block
+// still streaming never finished, and its text is no part of the run; it
+// still counts as one of the run's blocks, so a run in which a second text
+// block started is answer, as it would have been had the stream gone on. A
+// draft may show that block all the same, so what was cited up to there is
+// kept apart (cut).
 func (a *replyAssembler) streamCut() {
 	a.cut = a.citedWith(a.open)
 	a.pages, a.open = nil, ""
@@ -260,8 +261,9 @@ func (a *replyAssembler) thinkingDone(text string) {
 	a.emitNote(text)
 }
 
-// responseEnd is called when one request's stream has ended cleanly. It ends
-// the run, as the next request starts one of its own. After a pause_turn the
+// responseEnd is called when one request's stream has ended cleanly, or was
+// cut by its connection once its response began (errAnswerCut). It ends the
+// run, as the next request starts one of its own. After a pause_turn the
 // model carries on in the next request, whose first block still decides what
 // the held text was; any other stop ends the turn.
 func (a *replyAssembler) responseEnd(stop anthropic.BetaStopReason) {

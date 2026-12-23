@@ -564,10 +564,8 @@ func TestCitedAnswer_AStreamErrorKeepsTheRunsFinishedBlocks(t *testing.T) { //NO
 }
 
 // A stream that goes silent after the run's second block, past the idle
-// timeout, ends as a failed call does: the run's finished blocks go out as
-// one message before the error reply, where each went out as a message of
-// its own (with notes on, the second, short, was dropped), and are filed
-// with it. In a draft the error reply alone goes out, as before.
+// timeout, is an answer cut short: the run's finished blocks go out as one
+// message, in a draft too, then the notice, and are filed with it.
 func TestCitedAnswer_AStalledStreamKeepsTheRunsFinishedBlocks(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	const run = "According to the page, the farm is north of the mill"
 	for _, c := range []citedChat{citedChats()[0], citedChats()[3]} {
@@ -577,20 +575,13 @@ func TestCitedAnswer_AStalledStreamKeepsTheRunsFinishedBlocks(t *testing.T) { //
 				stub, _ := newGatedAnthropicStub(t, events, eventIndex(t, events, evBlockStop(3))+1)
 				b, tg := citedBot(t, c, notes, stub)
 				b.streamIdle = 300 * time.Millisecond
+				_ = captureErrorsLocked(t)
 
 				b.handleUpdate(context.Background(), nil, c.ask(900, "where is the farm?"))
 				waitAllIdle(t, b)
 
-				sent := sentTexts(tg.sent)
-				errorReply := sentErrorReply(t, b, sent)
-				filed := []string{run, errorReply}
-				want := append(slices.Clone(filed), sourcesOf(citedFetchURL))
-				if c.drafts {
-					filed = []string{errorReply}
-					want = filed
-				}
-				assert.Equal(t, want, sent)
-				assert.Equal(t, []string{"where is the farm?", strings.Join(filed, "\n\n")}, memoryIn(b, c.key), "filed as it went out")
+				assert.Equal(t, []string{run, cutNotice, sourcesOf(citedFetchURL)}, refless(sentTexts(tg.sent)...))
+				assert.Equal(t, []string{"where is the farm?", run + "\n\n" + cutNotice}, refless(memoryIn(b, c.key)...), "filed as it went out")
 			})
 		}
 	}

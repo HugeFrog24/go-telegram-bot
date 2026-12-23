@@ -38,10 +38,11 @@ var errStaleReply = errors.New("the history this reply answers was cleared")
 // than the bot's streamIdle (streamMessages).
 var errStreamIdle = errors.New("the model's stream went silent")
 
-// errAnswerCut is a call whose last response ended early with no error: its
-// connection closed, and its message has no stop reason. It alone comes with
-// text, that of the blocks that finished: they go out as an answer does, and
-// its error reply after them.
+// errAnswerCut is a call whose last response began and ended early, its
+// message with no stop reason: its connection closed, or broke or went silent
+// (it then wraps that error). It alone comes with text, that of the blocks
+// that finished: they go out as an answer does, and its error reply after
+// them.
 var errAnswerCut = errors.New("the connection closed before the answer was finished")
 
 // anthropicStreamIdle is how long a read of a streamed model response may
@@ -120,7 +121,18 @@ type idleBody struct {
 	timer *time.Timer
 }
 
-func (b *idleBody) Read(p []byte) (int, error) {
+// connError is a read of a response's body that failed: the connection's
+// failure, or the end of the request's context, never an error the API sent.
+type connError struct{ error }
+
+func (e connError) Unwrap() error { return e.error }
+
+func (b *idleBody) Read(p []byte) (n int, err error) {
+	defer func() {
+		if err != nil && !errors.Is(err, io.EOF) {
+			err = connError{err}
+		}
+	}()
 	b.timer.Reset(b.idle)
 	defer b.timer.Stop()
 	return b.ReadCloser.Read(p)
@@ -318,6 +330,10 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 			}
 		}
 		recordsRetry = false
+		if errors.Is(streamErr, errAnswerCut) {
+			a.responseEnd(msg.StopReason) // ends as a response whose connection closed does
+			return a.reply(), streamErr
+		}
 		if streamErr != nil {
 			if recordsRefused(streamErr, params.Messages) && b.fallBack(ctx, k, params.Model, streamErr) {
 				// A 400 to a request that holds a system message, whatever it
@@ -1260,12 +1276,15 @@ func thinkingParamFromConfig(mode, display string) (anthropic.BetaThinkingConfig
 // way.
 //
 // A response that goes silent for longer than b.streamIdle ends with
-// errStreamIdle (idleTimeout), the turn's usual error path. A resend of the
+// errStreamIdle (idleTimeout). One whose connection breaks or goes silent
+// once it began, the turn itself not cancelled, ends with errAnswerCut, its
+// run left for the caller to end; with its stop reason read it is complete,
+// and the failure only logged. A resend of the
 // request the SDK is about to make while died reports a frame of it no
 // longer available is not made, and the request ends with errResendStopped
 // (recheckOnResend).
-func (b *Bot) streamMessages(ctx context.Context, params anthropic.BetaMessageNewParams, a *replyAssembler, died func() bool) (anthropic.BetaMessage, error) {
-	ctx, cancel := context.WithCancelCause(ctx)
+func (b *Bot) streamMessages(turnCtx context.Context, params anthropic.BetaMessageNewParams, a *replyAssembler, died func() bool) (anthropic.BetaMessage, error) {
+	ctx, cancel := context.WithCancelCause(turnCtx)
 	defer cancel(nil)
 	stream := b.anthropicClient.Beta.Messages.NewStreaming(ctx, params, idleTimeout(b.streamIdle, cancel), recheckOnResend(died, cancel))
 	defer func() {
@@ -1401,17 +1420,25 @@ func (b *Bot) streamMessages(ctx context.Context, params anthropic.BetaMessageNe
 	}
 
 	if err := stream.Err(); err != nil {
-		// The response ends here unfinished: so does its run of text, with
-		// the blocks that finished; a text block still streaming is no part
-		// of it.
-		a.streamCut()
+		var broken connError
+		cut := errors.As(err, &broken) && message.ID != "" && turnCtx.Err() == nil
 		switch cause := context.Cause(ctx); {
 		case errors.Is(cause, errStreamIdle):
-			return message, fmt.Errorf("%w for %v: %w", errStreamIdle, b.streamIdle, err)
+			err = fmt.Errorf("%w for %v: %w", errStreamIdle, b.streamIdle, err)
 		case errors.Is(cause, errResendStopped):
-			return message, fmt.Errorf("%w: %w", errResendStopped, err)
+			err = fmt.Errorf("%w: %w", errResendStopped, err)
 		}
-		return message, err
+		switch {
+		case !cut:
+			// The response ends here unfinished: so does its run of text, with
+			// the blocks that finished; a text block still streaming is no part
+			// of it.
+			a.streamCut()
+			return message, err
+		case message.StopReason == "":
+			return message, fmt.Errorf("%w: %w", errAnswerCut, err)
+		}
+		ErrorLogger.Printf("[%s] [stream] the stream failed after its response's end: %s", b.config.ID, loggedError(err))
 	}
 
 	stopReason := string(message.StopReason)

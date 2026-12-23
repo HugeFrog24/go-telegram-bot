@@ -113,6 +113,10 @@ func evPartBreak(index int) []string {
 // first text block's three events and the break's start, which ends its run.
 const firstPartOut = 5
 
+// connDropped, as a stream's last event, is not sent: the stub drops the
+// connection there, the response's body unfinished.
+const connDropped = "the connection drops"
+
 func evStream(parts ...[]string) []string {
 	events := []string{evMessageStart()}
 	for _, p := range parts {
@@ -384,6 +388,13 @@ func serveAnthropicStub(t testing.TB, stub *anthropicStub) *anthropicStub {
 				return
 			}
 			events = events[split:]
+		}
+		if n := len(events); n > 0 && events[n-1] == connDropped {
+			_, _ = io.WriteString(w, sseFrames(events[:n-1]))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			panic(http.ErrAbortHandler) // net/http drops the connection, the body unfinished
 		}
 		_, _ = io.WriteString(w, sseFrames(events))
 	}))

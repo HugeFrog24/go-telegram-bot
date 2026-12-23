@@ -18,8 +18,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A model response can end early with no error: the connection closes and the
-// stream just stops, its message with no stop reason. What it finished goes
+// A model response can end early: the connection closes and the stream just
+// stops, its message with no stop reason (here), or the connection breaks or
+// goes silent mid-response (answer_broken_test.go). What it finished goes
 // out as an answer does, and then one message says that it was cut short.
 
 const (

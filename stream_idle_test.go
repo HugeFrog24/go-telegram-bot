@@ -61,9 +61,9 @@ func TestGetAnthropicResponse_PingsKeepAStreamAlive(t *testing.T) { //NOSONAR go
 	assert.Equal(t, "Open the Farm tab.", reply)
 }
 
-// A turn whose stream stalls ends the usual way: its error reply goes out,
-// filed as any reply, and answers the question; its conversation is free
-// for the next message.
+// A turn whose stream stalls ends as one whose answer was cut short: the
+// notice goes out, filed as any reply, and answers the question; its
+// conversation is free for the next message.
 func TestTurn_AStalledStreamEndsTheTurn(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	stub, _ := newGatedAnthropicStub(t, evStream(evTextBlock(0, "Open the"), evMessageEnd("end_turn")), 1)
 	b, _ := historyTestBot(t, stub)
@@ -74,9 +74,8 @@ func TestTurn_AStalledStreamEndsTheTurn(t *testing.T) { //NOSONAR go:S100 -- und
 	waitAllIdle(t, b)
 
 	_, sent := sends.snapshot()
-	assert.Equal(t, []string{genericReply(b)}, refless(sent...), fmt.Sprintf("the error reply, after %d request(s)", len(stub.requestBetas())))
-	errorReply := sentErrorReply(t, b, sent)
-	assert.Equal(t, []string{"Where is the candle farm?", errorReply}, memoryIn(b, chatKey(customer.ID)))
+	assert.Equal(t, []string{cutNotice}, refless(sent...), fmt.Sprintf("the notice, after %d request(s)", len(stub.requestBetas())))
+	assert.Equal(t, []string{"Where is the candle farm?", cutNotice}, refless(memoryIn(b, chatKey(customer.ID))...))
 	assert.NotNil(t, storedRow(t, b, customer.ID, "Where is the candle farm?").AnsweredOn)
 }
 

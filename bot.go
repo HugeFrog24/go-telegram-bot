@@ -4241,12 +4241,13 @@ func (b *Bot) sendHeldReply(ctx context.Context, turn *chatTurn, to replyTarget,
 // endHeldAnswer ends turn's answer, held whole, whose last send returned err:
 // one the closed connection cut short (cut, errAnswerCut) is followed by the
 // error reply failed makes of cut, unless the answer is to be written again
-// or the turn was stopped meanwhile. What went out is filed, once.
+// or the turn was stopped meanwhile. What went out is filed, once. A part
+// lost before the last send is not logged again (errDeliveryBroken).
 func (b *Bot) endHeldAnswer(ctx context.Context, turn *chatTurn, to replyTarget, err, cut error, failed func(error) string) error {
 	if cut == nil || errors.Is(err, errReplyRedo) || errors.Is(err, errStaleReply) || b.clearedTurn(turn) {
 		return b.fileHeldReply(turn, to, err)
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, errDeliveryBroken) {
 		ErrorLogger.Printf("[%s] sending the finished part of an answer to chat %v: %s", b.config.ID, to.conv(), loggedError(err))
 	}
 	return b.sendErrorReply(ctx, turn, to, failed(cut))

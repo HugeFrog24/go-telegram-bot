@@ -1002,6 +1002,9 @@ func (b *Bot) anthropicErrorReply(err error, isElevated bool) string {
 			}
 			return out
 		}
+		if errors.Is(err, errAnswerCut) {
+			return "⚠️ Anthropic call failed: " + loggedError(err) // a connection's error, as the log has it
+		}
 		return fmt.Sprintf("⚠️ Anthropic call failed: %v", err)
 	}
 
