@@ -163,6 +163,7 @@ func TestSaveVideo_NearlyFullDiskIsLoggedOnceEachTime(t *testing.T) { //NOSONAR 
 	save(diskOf(812<<20), false)
 	logs(1, 0)
 	save(diskOf(minVideoDiskFree+maxVideoFileBytes), true)
+	logs(1, 1)
 	save(diskOf(1<<40), true)
 	logs(1, 1)
 	save(diskSpace{free: 1 << 40, total: 1 << 40, inodesFree: 7, inodes: 65536}, false)
