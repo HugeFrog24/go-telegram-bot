@@ -38,11 +38,11 @@ var errStaleReply = errors.New("the history this reply answers was cleared")
 // than the bot's streamIdle (streamMessages).
 var errStreamIdle = errors.New("the model's stream went silent")
 
-// errAnswerCut is a call whose last response began and ended early, its
-// message with no stop reason: its connection closed, or broke or went silent
-// (it then wraps that error). It alone comes with text, that of the blocks
-// that finished: they go out as an answer does, and its error reply after
-// them.
+// errAnswerCut is a call whose last response ended early, its message with no
+// stop reason: its connection closed, even before the response began, or
+// broke or went silent once it had begun (it then wraps that error). It alone
+// comes with text, that of the blocks that finished: they go out as an answer
+// does, and its error reply after them.
 var errAnswerCut = errors.New("the connection closed before the answer was finished")
 
 // anthropicStreamIdle is how long a read of a streamed model response may
