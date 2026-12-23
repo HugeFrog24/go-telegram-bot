@@ -75,7 +75,7 @@ func (b *Bot) roomForVideo(size int64) error {
 			if inodesLow {
 				has = fmt.Sprintf("%d inodes free, and a video is kept only with %d", space.inodesFree, minVideoInodesFree)
 			}
-			WarnLogger.Printf("[%s] [video] the video store's disk is nearly full: %s; videos are not kept until there is room", b.config.ID, has)
+			WarnLogger.Printf("[%s] [video] the video store's disk is nearly full: %s", b.config.ID, has)
 		}
 		return errVideoDiskLow
 	}

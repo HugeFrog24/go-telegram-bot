@@ -18,6 +18,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// realVideoDisk is the read the bot itself makes, which TestMain replaces.
+var realVideoDisk = readVideoDisk
+
 // diskOf is the read of a disk with free bytes free that counts no inodes.
 func diskOf(free uint64) diskSpace { return diskSpace{free: free, total: 1 << 40} }
 
@@ -158,7 +161,7 @@ func TestSaveVideo_NearlyFullDiskIsLoggedOnceEachTime(t *testing.T) { //NOSONAR 
 		save(diskOf(812<<20), false)
 	}
 	logs(1, 0)
-	assert.Contains(t, warned.String(), "["+b.config.ID+"] [video] "+diskLowLine+": 812 MiB free, and a video is kept only if it leaves 1024 MiB; videos are not kept until there is room")
+	assert.Contains(t, warned.String(), "["+b.config.ID+"] [video] "+diskLowLine+": 812 MiB free, and a video is kept only if it leaves 1024 MiB\n")
 	save(diskOf(minVideoDiskFree+maxVideoFileBytes-1), true)
 	save(diskOf(812<<20), false)
 	logs(1, 0)
@@ -248,7 +251,7 @@ func TestVideoDiskSpace_OfThisMachine(t *testing.T) { //NOSONAR go:S100 -- under
 	var asked []string
 	readVideoDisk = func(dir string) (diskSpace, error) {
 		asked = append(asked, dir)
-		return readDiskSpace(dir)
+		return realVideoDisk(dir)
 	}
 	space, err := b.videoDiskSpace()
 	require.NoError(t, err)
