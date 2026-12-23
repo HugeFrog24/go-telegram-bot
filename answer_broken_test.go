@@ -225,14 +225,16 @@ func TestBrokenAnswer_HowTheConnectionBreaks(t *testing.T) { //NOSONAR go:S100 -
 			b, _ := setupBotForTest(t, 123)
 			b.anthropicClient = anthropic.NewClient(option.WithBaseURL(srv.URL), option.WithAPIKey("test"),
 				option.WithMaxRetries(0), option.WithHTTPClient(srv.Client()))
-			check(t, b)
+			assert.ErrorContains(t, check(t, b), "the connection closed before the answer was finished: ")
 		})
 	}
 	t.Run("a silence", func(t *testing.T) {
 		stub, _ := newGatedAnthropicStub(t, evStream(evTextBlock(0, "At 9."), evMessageEnd("end_turn")), 4)
 		b := streamTestBot(t, stub, false)
 		b.streamIdle = 300 * time.Millisecond
-		assert.ErrorIs(t, check(t, b), errStreamIdle)
+		err := check(t, b)
+		assert.ErrorIs(t, err, errStreamIdle)
+		assert.ErrorContains(t, err, "silent for 300ms", "the error names the timeout")
 	})
 }
 

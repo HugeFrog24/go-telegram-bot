@@ -267,12 +267,13 @@ func TestCutAnswer_TheNextRequestHoldsIt(t *testing.T) { //NOSONAR go:S100 -- un
 }
 
 // When a message of the finished part is lost, nothing more of it goes out,
-// nor its sources, and one message says that something is missing.
+// nor its sources, and one message says that something is missing. The send's
+// failure is logged.
 func TestCutAnswer_ALostPartGetsOneMessage(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	stream := cutAfter(evCitedTextBlock(0, newsLocation, "One."), evPartBreak(1), evTextBlock(2, "Two."), evPartBreak(3), evTextBlock(4, "Three."))
 	run := func(t *testing.T, b *Bot, ask *models.Update) []string {
 		(&voiceStubs{text: transcript}).install(t, b, b.tgBot.(*MockTelegramClient))
-		_ = captureErrorsLocked(t)
+		errs := captureErrorsLocked(t)
 		sends := logSends(b)
 		sends.fail = func(_ context.Context, text string) error {
 			if strings.Contains(text, "Two.") {
@@ -282,6 +283,7 @@ func TestCutAnswer_ALostPartGetsOneMessage(t *testing.T) { //NOSONAR go:S100 -- 
 		}
 		b.handleUpdate(context.Background(), nil, ask)
 		waitAllIdle(t, b)
+		assert.Contains(t, errs.String(), errBlocked.Error())
 		return refless(sends.texts()...)
 	}
 	for _, c := range citedChats() {
