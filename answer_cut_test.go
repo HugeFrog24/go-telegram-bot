@@ -271,7 +271,7 @@ func TestCutAnswer_TheNextRequestHoldsIt(t *testing.T) { //NOSONAR go:S100 -- un
 // failure is logged.
 func TestCutAnswer_ALostPartGetsOneMessage(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	stream := cutAfter(evCitedTextBlock(0, newsLocation, "One."), evPartBreak(1), evTextBlock(2, "Two."), evPartBreak(3), evTextBlock(4, "Three."))
-	run := func(t *testing.T, b *Bot, ask *models.Update) []string {
+	run := func(t *testing.T, b *Bot, ask *models.Update, line string) []string {
 		(&voiceStubs{text: transcript}).install(t, b, b.tgBot.(*MockTelegramClient))
 		errs := captureErrorsLocked(t)
 		sends := logSends(b)
@@ -283,7 +283,7 @@ func TestCutAnswer_ALostPartGetsOneMessage(t *testing.T) { //NOSONAR go:S100 -- 
 		}
 		b.handleUpdate(context.Background(), nil, ask)
 		waitAllIdle(t, b)
-		assert.Contains(t, errs.String(), errBlocked.Error())
+		assert.Contains(t, errs.String(), line)
 		return refless(sends.texts()...)
 	}
 	for _, c := range citedChats() {
@@ -293,17 +293,18 @@ func TestCutAnswer_ALostPartGetsOneMessage(t *testing.T) { //NOSONAR go:S100 -- 
 			if c.drafts {
 				want = []string{cutNotice}
 			}
-			assert.Equal(t, want, run(t, b, c.ask(900, "what is new?")))
+			assert.Equal(t, want, run(t, b, c.ask(900, "what is new?"), errBlocked.Error()))
 			assert.Equal(t, []string{strings.Join(want, "\n\n")}, refless(filedReplies(t, b, c.key)...))
 		})
 	}
+	const held = "sending the finished part of an answer to chat"
 	t.Run("a sticker", func(t *testing.T) {
 		b, _ := historyTestBot(t, newAnthropicStub(t, stream))
-		assert.Equal(t, []string{cutNotice}, run(t, b, &models.Update{Message: stickerFrom(customer, 14)}))
+		assert.Equal(t, []string{cutNotice}, run(t, b, &models.Update{Message: stickerFrom(customer, 14)}, held))
 	})
 	t.Run("a voice reply's text", func(t *testing.T) {
 		b, _ := historyTestBot(t, newAnthropicStub(t, stream))
-		assert.Equal(t, []string{cutRaw}, run(t, b, &models.Update{Message: voiceMessage(123, 906)}))
+		assert.Equal(t, []string{cutRaw}, run(t, b, &models.Update{Message: voiceMessage(123, 906)}, held))
 	})
 }
 
