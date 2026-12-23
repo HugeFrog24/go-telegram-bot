@@ -2050,10 +2050,7 @@ func (b *Bot) handleStickerMessage(ctx context.Context, turn *chatTurn, to reply
 	}
 
 	if cut {
-		var sendErr error
-		if response != "" {
-			_, sendErr = b.sendReply(ctx, turn, to, response, replyWhole)
-		}
+		_, sendErr := b.sendReply(ctx, turn, to, response, replyWhole) // nothing, when nothing was finished
 		err = b.endHeldAnswer(ctx, turn, to, sendErr, err, func(err error) string {
 			return b.anthropicErrorReplyIn(to, err, userMessage.UserID)
 		})

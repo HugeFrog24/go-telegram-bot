@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -308,7 +311,7 @@ func TestCutAnswer_CaughtByAClearIsWrittenAgain(t *testing.T) { //NOSONAR go:S10
 	first := cutAfter(evTextBlock(0, staleText), evPartBreak(1), streaming(2, "And"))
 	t.Run("a draft's final message", func(t *testing.T) {
 		b, _, sends, turn, turnCtx, req := draftTurn(t)
-		_ = captureErrorsLocked(t)
+		errs := captureErrorsLocked(t)
 		useAnthropicStub(b, newAnthropicStub(t, first, answer("Tomorrow at 9.")))
 		clearOnFirstClaim(b, func() {})
 		b.runTurn(turn, turnCtx, req, func(ctx context.Context, out replyOutput) (string, error) {
@@ -318,18 +321,20 @@ func TestCutAnswer_CaughtByAClearIsWrittenAgain(t *testing.T) { //NOSONAR go:S10
 			return b.getAnthropicResponse(ctx, chatKey(customer.ID), history, false, "", "", "", false, "en", 0, sinks)
 		})
 		waitAllIdle(t, b)
+		assert.NotContains(t, errs.String(), "model call failed", "no notice was made")
 		_, sent := sends.snapshot()
 		assert.Equal(t, []string{clearedNotice, "Tomorrow at 9."}, sent)
 	})
 	t.Run("a sticker's answer", func(t *testing.T) {
 		b, _ := historyTestBot(t, newAnthropicStub(t, first, answer("😀")))
 		b.config.MessagePerHour, b.config.MessagePerDay = 100, 100
-		_ = captureErrorsLocked(t)
+		errs := captureErrorsLocked(t)
 		sends := installSends(b.tgBot.(*MockTelegramClient), nil)
 		askedAndAnswered(t, b, customer)
 		clearOnFirstClaim(b, func() {})
 		b.handleUpdate(context.Background(), nil, &models.Update{Message: stickerFrom(customer, 14)})
 		waitAllIdle(t, b)
+		assert.NotContains(t, errs.String(), "model call failed", "no notice was made")
 		_, sent := sends.snapshot()
 		assert.Equal(t, []string{clearedNotice, "😀"}, sent)
 	})
@@ -338,7 +343,7 @@ func TestCutAnswer_CaughtByAClearIsWrittenAgain(t *testing.T) { //NOSONAR go:S10
 		tg := b.tgBot.(*MockTelegramClient)
 		b.config.MessagePerHour, b.config.MessagePerDay = 100, 100
 		(&voiceStubs{text: transcript}).install(t, b, tg)
-		_ = captureErrorsLocked(t)
+		errs := captureErrorsLocked(t)
 		sends := installSends(tg, nil)
 		asker := &models.User{ID: 123, Username: "owner"}
 		askedAndAnswered(t, b, asker)
@@ -352,6 +357,7 @@ func TestCutAnswer_CaughtByAClearIsWrittenAgain(t *testing.T) { //NOSONAR go:S10
 		b.beforeClaim.Store(&hook)
 		b.handleUpdate(context.Background(), nil, &models.Update{Message: voiceMessage(asker.ID, 14)})
 		waitAllIdle(t, b)
+		assert.NotContains(t, errs.String(), "model call failed", "no notice was made")
 		_, sent := sends.snapshot()
 		assert.Equal(t, []string{clearedNotice, "Tomorrow at 9."}, sent)
 	})
@@ -451,8 +457,10 @@ func TestCutAnswer_NoNoticeOnceTheTurnIsStopped(t *testing.T) { //NOSONAR go:S10
 		_ = captureErrorsLocked(t)
 		useAnthropicStub(b, newAnthropicStub(t, stream))
 		b.runTurn(turn, turnCtx, req, func(ctx context.Context, out replyOutput) (string, error) {
+			sinks := out.sinks()
+			sinks.onProgress = nil // the draft shows nothing yet: the final message holds it all
 			history, _ := b.snapshotForTurn(turn, b.getOrCreateChatMemory(chatKey(customer.ID)))
-			text, err := b.getAnthropicResponse(ctx, chatKey(customer.ID), history, false, "", "", "", false, "en", 0, out.sinks())
+			text, err := b.getAnthropicResponse(ctx, chatKey(customer.ID), history, false, "", "", "", false, "en", 0, sinks)
 			assert.True(t, b.stopTurn(turn.conv, int(turn.seq)))
 			return text, err
 		})
@@ -582,6 +590,55 @@ func TestCutAnswer_FollowsTheStatusMessagesDeletion(t *testing.T) { //NOSONAR go
 				}
 			}
 			assert.Equal(t, c.want, calls)
+		})
+	}
+}
+
+// A disable that lands while a voice reply is being spoken, or that stopped
+// the connection a moment before it stops the turn: nothing goes out, and no
+// failure is logged, neither the speech's nor the cut's.
+func TestCutAnswer_AVoiceReplyWhoseConnectionStops(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
+	for name, stopConn := range map[string]func(*Bot){
+		"the turn stopped": disableBC1,
+		"the turn not stopped yet": func(b *Bot) {
+			b.businessConnsMu.Lock()
+			defer b.businessConnsMu.Unlock()
+			conn := b.businessConns["bc1"]
+			conn.enabled = false
+			b.businessConns["bc1"] = conn
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b, _ := historyTestBot(t, newAnthropicStub(t, cutAfter(evTextBlock(0, "One."), evPartBreak(1), streaming(2, "Two"))))
+			tg := b.tgBot.(*MockTelegramClient)
+			b.config.Business.VoiceNotes = true
+			(&voiceStubs{text: transcript}).install(t, b, tg)
+			tts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				stopConn(b)
+				_, _ = io.WriteString(w, "ID3-audio")
+			}))
+			t.Cleanup(tts.Close)
+			b.ttsURL = tts.URL + "/"
+			var audios atomic.Int32
+			tg.SendAudioFunc = func(context.Context, *bot.SendAudioParams) (*models.Message, error) {
+				audios.Add(1)
+				return &models.Message{ID: 3001}, nil
+			}
+			errs := captureErrorsLocked(t)
+			sends := logSends(b)
+
+			b.handleUpdate(context.Background(), nil, &models.Update{BusinessMessage: &models.Message{ID: 5,
+				Chat: models.Chat{ID: customer.ID, Type: models.ChatTypePrivate}, From: customer, BusinessConnectionID: "bc1",
+				Voice: &models.Voice{FileID: "voice-file"}}})
+			waitAllIdle(t, b)
+
+			require.True(t, b.connectionStopped("bc1"))
+			assert.Empty(t, sends.texts())
+			assert.Zero(t, audios.Load())
+			assert.Empty(t, filedReplies(t, b, shopChat))
+			assert.NotContains(t, errs.String(), "falling back to text")
+			assert.NotContains(t, errs.String(), "model call failed")
 		})
 	}
 }
