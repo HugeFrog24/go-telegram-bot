@@ -38,6 +38,12 @@ var errStaleReply = errors.New("the history this reply answers was cleared")
 // than the bot's streamIdle (streamMessages).
 var errStreamIdle = errors.New("the model's stream went silent")
 
+// errAnswerCut is a call whose last response ended early with no error: its
+// connection closed, and its message has no stop reason. It alone comes with
+// text, that of the blocks that finished: they go out as an answer does, and
+// its error reply after them.
+var errAnswerCut = errors.New("the connection closed before the answer was finished")
+
 // anthropicStreamIdle is how long a read of a streamed model response may
 // wait for a byte: two minutes, so only a stalled stream reaches it. Silence
 // is counted on the body's bytes, below the SDK, so the API's ping events,
@@ -149,6 +155,8 @@ var mcpUnsupportedCount atomic.Uint64
 
 type mcpCall struct{ server, name, input string }
 
+// getAnthropicResponse is the model's answer to messages, through as many
+// requests as it takes. An error comes with no text, but for errAnswerCut.
 func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []anthropic.BetaMessageParam, isEmojiOnly bool, username string, firstName string, lastName string, isPremium bool, languageCode string, messageTime int, sinks replySinks) (string, error) {
 	params := b.buildMessageParams(messages, isEmojiOnly, username, firstName, lastName, isPremium, languageCode, messageTime)
 	// The records of frame lookups: messages holds each right before its
@@ -400,6 +408,9 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 		break
 	}
 
+	if lastMsg.StopReason == "" {
+		return a.reply(), errAnswerCut
+	}
 	if a.reply() == "" {
 		return "", emptyStreamError(string(lastMsg.StopReason), string(lastMsg.StopDetails.Category),
 			lastMsg.Usage.OutputTokensDetails.ThinkingTokens, params.MaxTokens)

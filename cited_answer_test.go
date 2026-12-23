@@ -818,8 +818,8 @@ func TestCitedAnswer_ACancelDuringTheRunFindsNothingOfItOut(t *testing.T) { //NO
 
 // A stream that ends with no error and no message_stop, the connection
 // closed cleanly mid-response, ends its run with the blocks that finished:
-// they go out as one message and are filed, the block still streaming no
-// part of them, and no error reply follows.
+// they go out as one message, the block still streaming no part of them,
+// then the notice that the answer was cut short follows, and both are filed.
 func TestCitedAnswer_AStreamEndingCleanlyMidRunSendsItsFinishedBlocks(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	for _, cut := range []struct {
 		name, after, want string
@@ -834,12 +834,13 @@ func TestCitedAnswer_AStreamEndingCleanlyMidRunSendsItsFinishedBlocks(t *testing
 					events := citedFetchStream("end_turn")
 					events = slices.Clone(events[:eventIndex(t, events, cut.after)+1])
 					b, tg := citedBot(t, c, notes, newAnthropicStub(t, events))
+					_ = captureErrorsLocked(t)
 
 					b.handleUpdate(context.Background(), nil, c.ask(900, "where is the farm?"))
 					waitAllIdle(t, b)
 
-					assert.Equal(t, append([]string{cut.want}, cut.sources...), sentTexts(tg.sent))
-					assert.Equal(t, []string{"where is the farm?", cut.want}, memoryIn(b, c.key))
+					assert.Equal(t, append([]string{cut.want, cutNotice}, cut.sources...), refless(sentTexts(tg.sent)...))
+					assert.Equal(t, []string{"where is the farm?", cut.want + "\n\n" + cutNotice}, refless(memoryIn(b, c.key)...))
 				})
 			}
 		}

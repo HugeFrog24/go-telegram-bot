@@ -215,8 +215,8 @@ type voiceAnswer struct {
 
 // answerVoice is one try at a voice note's answer: it reads memory up to the
 // note, asks the model, and speaks the answer (speakReply), or sends the
-// error reply. It reports whether the answer must be written again
-// (errReplyRedo).
+// error reply; an answer cut short (errAnswerCut) gets both. It reports
+// whether the answer must be written again (errReplyRedo).
 func (b *Bot) answerVoice(ctx context.Context, v voiceAnswer) (again bool) {
 	contextMessages, unanswered := b.snapshotForMedia(v.turn, b.getOrCreateChatMemory(v.to.conv()), v.noteSeq)
 	if !unanswered || b.connectionDropped(v.to, "voice note") {
@@ -227,12 +227,15 @@ func (b *Bot) answerVoice(ctx context.Context, v voiceAnswer) (again bool) {
 	if b.clearedTurn(v.turn) {
 		return false
 	}
-	if err != nil {
-		v.closeStatus() // v.failed logs the error (anthropicErrorReplyIn)
-		err = b.sendErrorReply(ctx, v.turn, v.to, v.failed(err))
+	failed := func(err error) string {
+		v.closeStatus()
+		return v.failed(err) // logs the error (anthropicErrorReplyIn)
+	}
+	if err != nil && response == "" {
+		err = b.sendErrorReply(ctx, v.turn, v.to, failed(err))
 	} else {
 		v.speaking()
-		err = b.speakReply(ctx, v.turn, v.to, response)
+		err = b.endHeldAnswer(ctx, v.turn, v.to, b.speakReply(ctx, v.turn, v.to, response), err, failed)
 	}
 	if errors.Is(err, errReplyRedo) {
 		return true
@@ -247,16 +250,16 @@ func (b *Bot) answerVoice(ctx context.Context, v voiceAnswer) (again bool) {
 // speakReply sends response as turn's voice reply, in pieces the speech
 // model takes in one request each (ttsCharLimit), split at paragraph, line
 // and word boundaries: a piece is spoken (generateSpeech) and sent as audio
-// before the next is spoken, and the reply is recorded once its audio is
-// out, as what went out (recordDelivered). Splitting rather than cutting the
-// reply short keeps every word of it; ElevenLabs says to split longer text
-// into several requests. At most media.voiceChars of it are spoken, cut at
-// a boundary, and its speech and audio sends end within media.voiceTimeout
-// in all. From the first piece that cannot be spoken, or whose audio does
-// not go out, in time or at all, and past the cap, the rest goes out as text
-// (sendTurnReply), recorded with the audio before it. Nothing more goes out
-// of a turn a clear stopped meanwhile. errReplyRedo: a clear of the whole
-// conversation caught the reply before any of it went out.
+// before the next is spoken. The caller files what went out, once
+// (endHeldAnswer). Splitting rather than cutting the reply short keeps every
+// word of it; ElevenLabs says to split longer text into several requests. At
+// most media.voiceChars of it are spoken, cut at a boundary, and its speech
+// and audio sends end within media.voiceTimeout in all. From the first piece
+// that cannot be spoken, or whose audio does not go out, in time or at all,
+// and past the cap, the rest goes out as text (sendReply). Nothing more goes
+// out of a turn a clear or a disable stopped meanwhile (errStaleReply).
+// errReplyRedo: a clear of the whole conversation caught the reply before
+// any of it went out.
 func (b *Bot) speakReply(ctx context.Context, turn *chatTurn, to replyTarget, response string) error {
 	spoken := response // what of it is spoken: up to the cap
 	if capped := splitText(response, b.media.voiceChars, oneUnit); len(capped) > 1 {
@@ -269,8 +272,7 @@ func (b *Bot) speakReply(ctx context.Context, turn *chatTurn, to replyTarget, re
 	for _, piece := range splitText(spoken, b.ttsCharLimit(), oneUnit) {
 		audio, err := b.generateSpeech(speech, piece.text)
 		if b.clearedTurn(turn) {
-			b.recordDelivered(turn, to.conv()) // what went out before a disable; a cleared turn files nothing
-			return nil
+			return errStaleReply
 		}
 		if err == nil {
 			err = b.sendVoiceReply(speech, turn, to, piece.text, audio)
@@ -278,22 +280,22 @@ func (b *Bot) speakReply(ctx context.Context, turn *chatTurn, to replyTarget, re
 			case err == nil:
 				start = piece.end
 				continue
-			case errors.Is(err, errStaleReply), errors.Is(err, errConnectionStopped):
-				b.recordDelivered(turn, to.conv())
-				return nil
-			case errors.Is(err, errReplyRedo):
+			case errors.Is(err, errConnectionStopped):
+				return errStaleReply
+			case errors.Is(err, errStaleReply), errors.Is(err, errReplyRedo):
 				return err
 			}
 			ErrorLogger.Printf("[%s] Error sending audio to chat %d, falling back to text: %s", b.config.ID, to.chatID, loggedError(err))
 		} else {
 			ErrorLogger.Printf("[%s] Error generating speech, falling back to text: %s", b.config.ID, loggedError(err))
 		}
-		return b.sendTurnReply(ctx, turn, to, response[start:])
+		_, err = b.sendReply(ctx, turn, to, response[start:], replyWhole)
+		return err
 	}
 	if strings.TrimSpace(response[start:]) != "" {
-		return b.sendTurnReply(ctx, turn, to, response[start:]) // past the cap
+		_, err := b.sendReply(ctx, turn, to, response[start:], replyWhole) // past the cap
+		return err
 	}
-	b.recordDelivered(turn, to.conv())
 	return nil
 }
 
@@ -977,7 +979,7 @@ func privateWithBot(to replyTarget) bool {
 
 // anthropicErrorReply is the reply to a failed model call: the raw error
 // for a sender who may change the model (isElevated), a plain apology for
-// anyone else.
+// anyone else, which says so when the answer was cut short (errAnswerCut).
 func (b *Bot) anthropicErrorReply(err error, isElevated bool) string {
 	if errors.Is(err, ErrModelNotFound) && isElevated {
 		return fmt.Sprintf(
@@ -1003,6 +1005,9 @@ func (b *Bot) anthropicErrorReply(err error, isElevated bool) string {
 		return fmt.Sprintf("⚠️ Anthropic call failed: %v", err)
 	}
 
+	if errors.Is(err, errAnswerCut) {
+		return "Sorry, the connection closed before my answer was finished. Please ask again."
+	}
 	return "I'm sorry, I'm having trouble processing your request right now."
 }
 
@@ -2018,7 +2023,9 @@ func (b *Bot) runStickerTurn(ctx context.Context, to replyTarget, userMsg Messag
 }
 
 // handleStickerMessage answers the sticker from contextMessages, and reports
-// whether the answer must be written again (errReplyRedo).
+// whether the answer must be written again (errReplyRedo). A failed call gets
+// a stock answer; one cut short (errAnswerCut) what it finished and the error
+// reply, or that alone.
 func (b *Bot) handleStickerMessage(ctx context.Context, turn *chatTurn, to replyTarget, userMessage Message, message *models.Message, contextMessages []anthropic.BetaMessageParam, emojiOnly bool) (again bool) {
 	response, err := b.generateStickerResponse(ctx, to, userMessage, contextMessages, emojiOnly, replySinks{onLookups: b.lookupSink(turn), onCited: b.citedSink(turn)})
 	if b.clearedTurn(turn) {
@@ -2029,7 +2036,8 @@ func (b *Bot) handleStickerMessage(ctx context.Context, turn *chatTurn, to reply
 		}
 		return false
 	}
-	if err != nil {
+	cut := errors.Is(err, errAnswerCut)
+	if err != nil && !cut {
 		ErrorLogger.Printf("[%s] Error generating sticker response: %s", b.config.ID, loggedError(err))
 		b.forgetCited(turn) // the call's text is dropped for one of these
 		if message.Sticker.IsAnimated {
@@ -2041,7 +2049,17 @@ func (b *Bot) handleStickerMessage(ctx context.Context, turn *chatTurn, to reply
 		}
 	}
 
-	err = b.sendTurnReply(ctx, turn, to, response)
+	if cut {
+		var sendErr error
+		if response != "" {
+			_, sendErr = b.sendReply(ctx, turn, to, response, replyWhole)
+		}
+		err = b.endHeldAnswer(ctx, turn, to, sendErr, err, func(err error) string {
+			return b.anthropicErrorReplyIn(to, err, userMessage.UserID)
+		})
+	} else {
+		err = b.sendTurnReply(ctx, turn, to, response)
+	}
 	if errors.Is(err, errReplyRedo) {
 		return true
 	}
@@ -2067,11 +2085,7 @@ func (b *Bot) generateStickerResponse(ctx context.Context, to replyTarget, messa
 
 	if message.StickerFileID != "" {
 		messageTime := int(message.Timestamp.Unix())
-		response, err := b.getAnthropicResponse(ctx, message.conv(), contextMessages, emojiOnly, message.Username, "", "", false, "", messageTime, sinks)
-		if err != nil {
-			return "", err
-		}
-		return response, nil
+		return b.getAnthropicResponse(ctx, message.conv(), contextMessages, emojiOnly, message.Username, "", "", false, "", messageTime, sinks)
 	}
 
 	return "Hmm, that's interesting!", nil

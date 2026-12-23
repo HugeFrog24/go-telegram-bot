@@ -4235,6 +4235,26 @@ func (b *Bot) sendErrorReply(ctx context.Context, turn *chatTurn, to replyTarget
 // sendHeldReply is sendTurnReply for a reply of kind.
 func (b *Bot) sendHeldReply(ctx context.Context, turn *chatTurn, to replyTarget, text string, kind replyKind) error {
 	_, err := b.sendReply(ctx, turn, to, text, kind)
+	return b.fileHeldReply(turn, to, err)
+}
+
+// endHeldAnswer ends turn's answer, held whole, whose last send returned err:
+// one the closed connection cut short (cut, errAnswerCut) is followed by the
+// error reply failed makes of cut, unless the answer is to be written again
+// or the turn was stopped meanwhile. What went out is filed, once.
+func (b *Bot) endHeldAnswer(ctx context.Context, turn *chatTurn, to replyTarget, err, cut error, failed func(error) string) error {
+	if cut == nil || errors.Is(err, errReplyRedo) || errors.Is(err, errStaleReply) || b.clearedTurn(turn) {
+		return b.fileHeldReply(turn, to, err)
+	}
+	if err != nil {
+		ErrorLogger.Printf("[%s] sending the finished part of an answer to chat %v: %s", b.config.ID, to.conv(), loggedError(err))
+	}
+	return b.sendErrorReply(ctx, turn, to, failed(cut))
+}
+
+// fileHeldReply files what went out of a reply turn held whole, whose last
+// send returned err, and returns what of err its caller is to handle.
+func (b *Bot) fileHeldReply(turn *chatTurn, to replyTarget, err error) error {
 	if errors.Is(err, errReplyRedo) {
 		return err
 	}

@@ -858,8 +858,10 @@ func (b *Bot) runTurn(turn *chatTurn, turnCtx context.Context, req turnRequest,
 // must write its reply again, and call is run once more: a clear of the
 // whole conversation set the error reply, or the final message of a reply
 // streamed as drafts none of which was handed to Telegram, nowhere before it
-// went out (claimReply); nothing is recorded then. A reply filed, whole or
-// cut short, is followed by its sources (sendSources).
+// went out (claimReply); nothing is recorded then. An answer the closed
+// connection cut short (errAnswerCut, with what of it finished) goes out as a
+// reply does, then its error reply, unless the turn was stopped. A reply
+// filed, whole or cut short, is followed by its sources (sendSources).
 func (b *Bot) deliverTurn(turn *chatTurn, req turnRequest, out replyOutput, joined string, err error) (again bool) {
 	switch b.claimDelivery(turn) {
 	case cancelClear:
@@ -876,10 +878,23 @@ func (b *Bot) deliverTurn(turn *chatTurn, req turnRequest, out replyOutput, join
 		if errors.Is(err, errTurnSilent) {
 			return false
 		}
-		if b.turnReason(turn) == cancelStop {
+		if joined == "" && b.turnReason(turn) == cancelStop {
 			b.deliverStoppedTurn(turn, req, out)
 			return false
 		}
+	}
+	if err == nil || joined != "" {
+		finishErr := out.finish(req.ctx, joined)
+		if errors.Is(finishErr, errReplyRedo) {
+			return true // a draft's final message, caught before any of it reached the user (replyFinal)
+		}
+		if finishErr != nil && !errors.Is(finishErr, errStaleReply) {
+			ErrorLogger.Printf("[%s] delivering reply to chat %d: %s", b.config.ID, req.chatID, loggedError(finishErr))
+		}
+	}
+	if err == nil || joined != "" && b.turnReason(turn) != cancelNone {
+		b.recordDelivered(turn, req.conv())
+	} else {
 		out.dropStatus()
 		// anthropicErrorReplyIn logs the error, with the reply's reference.
 		sendErr := b.sendErrorReply(req.ctx, turn, req.target(), b.anthropicErrorReplyIn(req.target(), err, req.userID))
@@ -889,19 +904,8 @@ func (b *Bot) deliverTurn(turn *chatTurn, req turnRequest, out replyOutput, join
 		if sendErr != nil {
 			ErrorLogger.Printf("[%s] Error sending response: %s", b.config.ID, loggedError(sendErr))
 		}
-		b.sendSources(req.ctx, turn, req.target(), out.dropStatus) // of what went out before the error
-		return false
 	}
-
-	finishErr := out.finish(req.ctx, joined)
-	if errors.Is(finishErr, errReplyRedo) {
-		return true // a draft's final message, caught before any of it reached the user (replyFinal)
-	}
-	if finishErr != nil && !errors.Is(finishErr, errStaleReply) {
-		ErrorLogger.Printf("[%s] delivering reply to chat %d: %s", b.config.ID, req.chatID, loggedError(finishErr))
-	}
-	b.recordDelivered(turn, req.conv())
-	b.sendSources(req.ctx, turn, req.target(), out.dropStatus)
+	b.sendSources(req.ctx, turn, req.target(), out.dropStatus) // after an error, of what went out before it
 	return false
 }
 
