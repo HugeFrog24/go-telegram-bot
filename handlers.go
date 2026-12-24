@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1319,21 +1320,17 @@ func (b *Bot) servedOrDirect(ctx context.Context, msg *models.Message) (business
 //   - being read by a turn that has shown nothing yet: that turn restarts;
 //   - already answered, or shown: only the record is corrected.
 //
-// An edit that leaves its message with no text and no caption, one that
-// removes a caption altogether, is not applied anywhere: the stored caption
-// stays, in memory and on the row, and the model still reads it. It
-// restarts no turn, re-arms no quiet window and costs no rate limit, and
-// its sender is not told. An edit to other text that is not empty replaces
-// the caption. A caption is taken away with its message: by deleting it (in
-// a Business chat, where the bot is told of deletions); by a /clear that
-// covers it (clearChatHistory: its sender's own, or an admin's or an
-// owner's; an anonymous admin's own clear is refused, and a business
-// owner's commands in a Business chat are never run), out of memory and out
-// of what the model reads, its row soft-deleted, so the text stays in the
-// database until a /clear_hard or retention deletes it for good; by a
-// /clear_hard, for good; or by retention. The bot's replies that quoted it
-// stay, in the chat, and in memory unless a clear of the whole conversation
-// takes them with what they answered.
+// An edit that leaves its message with no text and no caption is one that
+// took its caption away, when the text stored for such a message is its
+// caption (captionTaken): it is an edit to "", which goes the same way as
+// any other, in memory, on the row and for an album in flight, so the model
+// never reads the caption again. Where no caption is stored it does nothing.
+// It alone is applied to an album's row that no longer lists its own
+// message too (a strip took the item's picture): it only takes text away,
+// and the text of an album's row is always its own message's caption, or
+// none. Any other edit with neither (a voice note's, a sticker's, a live
+// location's, a poll's) is dropped: what is stored for those is no caption.
+// The bot's replies that quoted the caption stay, in the chat and in memory.
 //
 // An edit of the caption of an item of an album whose record is not written
 // yet is kept for that write (keepAlbumEdit), which applies it when it
@@ -1365,13 +1362,14 @@ func (b *Bot) servedOrDirect(ctx context.Context, msg *models.Message) (business
 // read again failed) never has the caption it took written back: its trim
 // took the message out of the list. Its cost, by design: an album row that a
 // strip took the captioned item's picture out of (a dead or expired upload)
-// no longer lists that item, and an edit of its caption is refused; the row
-// and memory keep the caption they had. A row of a single message lists its
-// own message or none, so its edits are applied as ever; its deletion takes
-// the row whole, whatever its text, so an edit written just before it whose
-// read again fails leaves nothing of it either. A message found deleted
-// re-arms no window, restarts no turn and costs no rate limit. An edit of a
-// message id of 0 or below, which Telegram never sends, is dropped first.
+// no longer lists that item, and an edit of its caption is refused, but for
+// one that takes it away; the row and memory keep the caption they had. A
+// row of a single message lists its own message or none, so its edits are
+// applied as ever; its deletion takes the row whole, whatever its text, so an
+// edit written just before it whose read again fails leaves nothing of it
+// either. A message found deleted re-arms no window, restarts no turn and
+// costs no rate limit. An edit of a message id of 0 or below, which Telegram
+// never sends, is dropped first.
 func (b *Bot) handleEditedMessage(ctx context.Context, edited *models.Message) {
 	if edited.ID <= 0 {
 		// Telegram never sends one: dropped before anything reads or writes,
@@ -1385,7 +1383,7 @@ func (b *Bot) handleEditedMessage(ctx context.Context, edited *models.Message) {
 	if text == "" {
 		text = edited.Caption
 	}
-	if edited.From == nil || text == "" || topiclessDirectMessage(edited) {
+	if edited.From == nil || topiclessDirectMessage(edited) {
 		return
 	}
 	from := senderOf(edited)
@@ -1394,6 +1392,9 @@ func (b *Bot) handleEditedMessage(ctx context.Context, edited *models.Message) {
 	defer b.hold(k)() // in flight while it is applied
 	if b.buried(k, edited.ID) {
 		return // a deleted message's edit does nothing
+	}
+	if text == "" && !b.captionTaken(k, edited, from.id) {
+		return
 	}
 
 	// Memory is the gate: only a message still in memory can influence a
@@ -1412,8 +1413,11 @@ func (b *Bot) handleEditedMessage(ctx context.Context, edited *models.Message) {
 		InfoLogger.Printf("[%s] edit to message %d in chat %v not applied: the message was deleted", b.config.ID, edited.ID, k)
 		return
 	}
-	if unlisted { // memory's copy of its row no longer stands for it: the edit goes nowhere
-		if edited.Text == "" {
+	// Logged when it is not applied: a caption's new text. One taken away
+	// is not applied only where none is stored.
+	captionText := edited.Text == "" && text != ""
+	if unlisted { // memory's copy of its row no longer stands for it, or holds no caption to take away: the edit goes nowhere
+		if captionText {
 			b.logCaptionEditNotApplied(k, edited.ID, from.id)
 		}
 		return
@@ -1426,7 +1430,7 @@ func (b *Bot) handleEditedMessage(ctx context.Context, edited *models.Message) {
 			// deletion took it, or nothing was written).
 			return
 		}
-		if !b.editRow(k, edited.ID, from.id, text, true) && edited.Text == "" {
+		if !b.editRow(k, edited.ID, from.id, text, true) && captionText {
 			b.logCaptionEditNotApplied(k, edited.ID, from.id)
 		}
 		return
@@ -1449,7 +1453,7 @@ func (b *Bot) handleEditedMessage(ctx context.Context, edited *models.Message) {
 		return
 	}
 
-	isEmojiOnly := isOnlyEmojis(text)
+	isEmojiOnly := text != "" && isOnlyEmojis(text)
 	if b.touchIntake(k, isEmojiOnly) {
 		InfoLogger.Printf("[%s] edit to message %d re-armed the quiet window for chat %v", b.config.ID, edited.ID, k)
 		return
@@ -1466,35 +1470,73 @@ func (b *Bot) handleEditedMessage(ctx context.Context, edited *models.Message) {
 	}
 }
 
+// captionTaken reports whether edited, an edit that left its message, which
+// senderID sent in conversation k, with no text and no caption, took its
+// caption away: whether what the bot stores as such a message's text is its
+// caption. That goes by what the message is as edited. A photo's, a
+// video's, a GIF's, a file's, an audio file's and paid media's text is its
+// caption or nothing, whoever sent it (mediaArrival, storeBusinessSide; a
+// customer's file or audio has its caption stored once it is edited). A
+// voice note's is its caption only on the business's side or another
+// business's (storeBusinessSide): a user's is its transcript. No other
+// message has a caption.
+func (b *Bot) captionTaken(k convKey, edited *models.Message, senderID int64) bool {
+	switch {
+	case len(edited.Photo) > 0, edited.Video != nil, edited.Animation != nil, edited.Document != nil, edited.Audio != nil, edited.PaidMedia != nil:
+		return true
+	case edited.Voice != nil:
+		var n int64
+		if err := b.editedRows(k, edited.ID, senderID).Where("user_role IN ?", []string{roleBusinessOwner, rolePeerBusiness}).Count(&n).Error; err != nil {
+			ErrorLogger.Printf("[%s] looking up edited message %d in chat %v: %v", b.config.ID, edited.ID, k, err)
+		}
+		return n > 0
+	}
+	return false
+}
+
+// editedRows is the rows of the message with Telegram id telegramID that
+// senderID sent in conversation k: a user's message, or a business owner's,
+// as editInMemory edits.
+func (b *Bot) editedRows(k convKey, telegramID int, senderID int64) *gorm.DB {
+	scope, args := b.convScope(k)
+	return b.db.Model(&Message{}).Where(scope, args...).
+		Where("telegram_message_id = ? AND user_id = ? AND (is_user = ? OR user_role = ?)", telegramID, senderID, true, roleBusinessOwner)
+}
+
+// takingEdit is those of rows, Telegram message telegramID's, that an edit
+// to text writes: the ones that stand for the message (rowListsItem: one
+// that lists items must list it); or, for an edit that takes the caption
+// away (text ""), which puts nothing on a row, any that still has one.
+func takingEdit(rows *gorm.DB, telegramID int, text string) *gorm.DB {
+	if text == "" {
+		return rows.Where("text <> ''")
+	}
+	return rows.Where(rowListsItem, telegramID)
+}
+
 // editRow is the row of the message with Telegram id telegramID that
-// senderID sent in conversation k (a user's message, or a business
-// owner's, as editInMemory edits): with apply, its text becomes text (the
-// old one marked erased), only on a row that stands for the message
-// (rowListsItem: one that lists items must list it), and the rows
+// senderID sent in conversation k (editedRows): with apply, its text becomes
+// text (the old one marked erased), only on a row that takes the edit
+// (takingEdit), and the rows
 // written are read again by the same lookup for the deletions handled
 // meanwhile (reapplyDeletions); without, it is only looked up. It
 // reports whether there is one, and with apply whether it wrote one.
 func (b *Bot) editRow(k convKey, telegramID int, senderID int64, text string, apply bool) bool {
-	scope, args := b.convScope(k)
-	row := func() *gorm.DB {
-		return b.db.Model(&Message{}).Where(scope, args...).
-			Where("telegram_message_id = ? AND user_id = ? AND (is_user = ? OR user_role = ?)", telegramID, senderID, true, roleBusinessOwner)
-	}
 	if !apply {
 		var n int64
-		if err := row().Limit(1).Count(&n).Error; err != nil {
+		if err := b.editedRows(k, telegramID, senderID).Limit(1).Count(&n).Error; err != nil {
 			ErrorLogger.Printf("[%s] looking up edited message %d in chat %v: %v", b.config.ID, telegramID, k, err)
 		}
 		return n > 0
 	}
-	result := row().Where(rowListsItem, telegramID).Update("text", text)
+	result := takingEdit(b.editedRows(k, telegramID, senderID), telegramID, text).Update("text", text)
 	if result.Error != nil {
 		ErrorLogger.Printf("[%s] applying edit to message %d in chat %v: %v", b.config.ID, telegramID, k, result.Error)
 		return false
 	}
 	if result.RowsAffected > 0 {
 		b.markErased() // the text edited away is in the log
-		b.reapplyDeletions(k, telegramID, row())
+		b.reapplyDeletions(k, telegramID, b.editedRows(k, telegramID, senderID))
 	}
 	return result.RowsAffected > 0
 }
@@ -1568,15 +1610,16 @@ func (b *Bot) logCaptionEditNotApplied(k convKey, telegramID int, senderID int64
 // deletion that took it out of an album's row before its uploads zeroes the
 // row's own message, cutRow; one that took it out of the album's list, once
 // recorded, leaves the row's own message but not its list: rowListsItem;
-// either way the write then finds nothing). The row written
+// either way the write then finds nothing, or, an edit that takes the
+// caption away, puts nothing back: takingEdit). The row written
 // is read again by its id for the deletions handled meanwhile
 // (reapplyDeletions). It reports whether the message is deleted by now: its
 // edit then acts on nothing.
 func (b *Bot) editHeldRow(k convKey, msgID uint, telegramID int, senderID int64, text string) (deleted bool) {
 	scope, args := b.convScope(k)
-	result := b.db.Model(&Message{}).Where(scope, args...).
-		Where("id = ? AND telegram_message_id = ? AND user_id = ?", msgID, telegramID, senderID).Where(rowListsItem, telegramID).
-		Update("text", text)
+	row := b.db.Model(&Message{}).Where(scope, args...).
+		Where("id = ? AND telegram_message_id = ? AND user_id = ?", msgID, telegramID, senderID)
+	result := takingEdit(row, telegramID, text).Update("text", text)
 	if result.Error != nil {
 		ErrorLogger.Printf("[%s] applying edit to message %d in chat %v: %v", b.config.ID, telegramID, k, result.Error)
 	} else {
@@ -1623,7 +1666,9 @@ func (b *Bot) reapplyDeletions(k convKey, telegramID int, written *gorm.DB) {
 // reports unlisted, for a copy that no longer stands for the message
 // (standsForItem: its list leaves it out): the edit goes nowhere, neither
 // to memory nor to the row, whose list a cut or a strip of the message took
-// it out of too, or will.
+// it out of too, or will. An edit that takes the caption away (text "") is
+// applied to such a copy all the same, and is reported so only when the
+// copy has none.
 func (b *Bot) editInMemory(k convKey, telegramID int, senderID int64, text string) (msgID uint, msgSeq, memoryGen uint64, answered, deleted, unlisted bool) {
 	b.chatMemoriesMu.Lock()
 	defer b.chatMemoriesMu.Unlock()
@@ -1639,12 +1684,15 @@ func (b *Bot) editInMemory(k convKey, telegramID int, senderID int64, text strin
 		if (!m.IsUser && !ownerSide(*m)) || m.TelegramMessageID != telegramID || m.UserID != senderID {
 			continue
 		}
+		if text == "" && m.Text == "" {
+			return 0, 0, 0, false, false, true
+		}
 		edited := *m
-		edited.Text = text
-		if view, ok := b.owedView(k, edited); !ok || view.Text != text {
+		edited.Text = cmp.Or(text, m.Text) // a caption taken away: a deletion owed would take it too
+		if view, ok := b.owedView(k, edited); !ok || view.Text != edited.Text {
 			return 0, 0, 0, false, true, false
 		}
-		if !standsForItem(*m, telegramID) {
+		if text != "" && !standsForItem(*m, telegramID) {
 			return 0, 0, 0, false, false, true
 		}
 		m.Text = text

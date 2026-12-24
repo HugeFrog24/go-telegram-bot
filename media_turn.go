@@ -474,7 +474,7 @@ func mediaSlot(chatMemory *ChatMemory, after uint64) int {
 // with mediaSeq: its context ends with that message, so it never reads text
 // that joined after the media was ready, and its reply goes right after it.
 // unanswered is false when the message is no longer in memory (its sender's
-// /clear took it out).
+// /clear took it out), or has nothing left to answer.
 func (b *Bot) snapshotForMedia(turn *chatTurn, chatMemory *ChatMemory, mediaSeq uint64) (contextMessages []anthropic.BetaMessageParam, unanswered bool) {
 	upTo, found := b.readUpTo(turn, chatMemory, mediaSeq)
 	if !found {
@@ -485,7 +485,9 @@ func (b *Bot) snapshotForMedia(turn *chatTurn, chatMemory *ChatMemory, mediaSeq 
 
 // readUpTo copies chatMemory's messages up to and including the one with
 // seq, and records on turn what they cover, in one step under the memory
-// lock, as readForTurn does, or reports that the message is not there. The
+// lock, as readForTurn does, or reports that the message is not there, or
+// has nothing left to show the model (its picture's upload died, and its
+// caption was taken away, before its reply is written again). The
 // turn knows its media message from its admission (admitMediaLocked).
 func (b *Bot) readUpTo(turn *chatTurn, chatMemory *ChatMemory, seq uint64) ([]Message, bool) {
 	b.snapshotStarting(turn)
@@ -494,7 +496,7 @@ func (b *Bot) readUpTo(turn *chatTurn, chatMemory *ChatMemory, seq uint64) ([]Me
 	defer b.chatMemoriesMu.RUnlock()
 	chatMemory.pinnedSeq.CompareAndSwap(seq, 0) // read now: the window may trim it again
 	end := slices.IndexFunc(chatMemory.Messages, func(m Message) bool { return m.Seq == seq })
-	if end < 0 {
+	if end < 0 || len(contentBlocksForMessage(chatMemory.Messages[end])) == 0 {
 		return nil, false
 	}
 	upTo := slices.Clone(chatMemory.Messages[:end+1])

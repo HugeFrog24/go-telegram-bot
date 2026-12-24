@@ -956,7 +956,8 @@ const rowLeavesItem = `CASE WHEN EXISTS (SELECT 1 FROM json_each(` + rowItemsJSO
 // rowListsItem is the guard of an edit's write (editRow, editHeldRow),
 // rowLeavesItem's twin for a message row (messages) whose own message is
 // the edited one, Telegram message ?, its one argument: standsForItem in
-// SQL, the row listing no items, or listing that one.
+// SQL, the row listing no items, or listing that one. An edit that takes a
+// caption away does without it (takingEdit).
 const rowListsItem = `(NOT EXISTS (SELECT 1 FROM json_each(` + rowItemsJSON + `))
 			OR EXISTS (SELECT 1 FROM json_each(` + rowItemsJSON + `) WHERE json_each.value = ?))`
 

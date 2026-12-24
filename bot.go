@@ -2877,14 +2877,20 @@ func (b *Bot) snapshotForTurn(turn *chatTurn, chatMemory *ChatMemory) (contextMe
 // every request must: what follows it is a business owner's message
 // (recordOwnerMessage), or a customer message that owner answered by
 // hand, handled late, which came after what the turn answers, and stays
-// after its reply, as a message that lands while the turn runs does.
+// after its reply, as a message that lands while the turn runs does; or a
+// user's message with nothing left to show the model (its picture's upload
+// died, and it has no caption, or had it taken away).
 func (b *Bot) readForTurn(turn *chatTurn, chatMemory *ChatMemory) (messages []Message, unanswered bool) {
 	b.snapshotStarting(turn)
 	defer b.snapshotTaken(turn) // once the lock below is released
 	b.chatMemoriesMu.RLock()
 	defer b.chatMemoriesMu.RUnlock()
 	end := len(chatMemory.Messages)
-	for end > 0 && (ownerSide(chatMemory.Messages[end-1]) || stoodDown(chatMemory.Messages[end-1])) {
+	for end > 0 {
+		last := chatMemory.Messages[end-1]
+		if !ownerSide(last) && !stoodDown(last) && (!last.IsUser || len(contentBlocksForMessage(last)) > 0) {
+			break
+		}
 		end--
 	}
 	messages = slices.Clone(chatMemory.Messages[:end])
