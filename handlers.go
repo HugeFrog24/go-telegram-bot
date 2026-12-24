@@ -1322,14 +1322,16 @@ func (b *Bot) servedOrDirect(ctx context.Context, msg *models.Message) (business
 //
 // An edit that leaves its message with no text and no caption is one that
 // took its caption away, when the text stored for such a message is its
-// caption (captionTaken): it is an edit to "", which goes the same way as
+// caption (captionStored): it is an edit to "", which goes the same way as
 // any other, in memory, on the row and for an album in flight, so the model
 // never reads the caption again. Where no caption is stored it does nothing.
 // It alone is applied to an album's row that no longer lists its own
 // message too (a strip took the item's picture): it only takes text away,
 // and the text of an album's row is always its own message's caption, or
-// none. Any other edit with neither (a voice note's, a sticker's, a live
-// location's, a poll's) is dropped: what is stored for those is no caption.
+// none. Any other edit with neither (a sticker's, a live location's, a
+// poll's) is dropped: what is stored for those is no caption. So is every
+// edit of a user's own voice note, whatever its caption becomes: what is
+// stored is its transcript, or its placeholder until it is transcribed.
 // The bot's replies that quoted the caption stay, in the chat and in memory.
 //
 // An edit of the caption of an item of an album whose record is not written
@@ -1393,8 +1395,8 @@ func (b *Bot) handleEditedMessage(ctx context.Context, edited *models.Message) {
 	if b.buried(k, edited.ID) {
 		return // a deleted message's edit does nothing
 	}
-	if text == "" && !b.captionTaken(k, edited, from.id) {
-		return
+	if (text == "" || edited.Voice != nil) && !b.captionStored(k, edited, from.id) {
+		return // no caption of it is stored to edit
 	}
 
 	// Memory is the gate: only a message still in memory can influence a
@@ -1470,17 +1472,17 @@ func (b *Bot) handleEditedMessage(ctx context.Context, edited *models.Message) {
 	}
 }
 
-// captionTaken reports whether edited, an edit that left its message, which
-// senderID sent in conversation k, with no text and no caption, took its
-// caption away: whether what the bot stores as such a message's text is its
-// caption. That goes by what the message is as edited. A photo's, a
-// video's, a GIF's, a file's, an audio file's and paid media's text is its
-// caption or nothing, whoever sent it (mediaArrival, storeBusinessSide; a
-// customer's file or audio has its caption stored once it is edited). A
-// voice note's is its caption only on the business's side or another
-// business's (storeBusinessSide): a user's is its transcript. No other
-// message has a caption.
-func (b *Bot) captionTaken(k convKey, edited *models.Message, senderID int64) bool {
+// captionStored reports whether what the bot stores as the text of edited's
+// message, which senderID sent in conversation k, is its caption. That goes
+// by what the message is as edited. A photo's, a video's, a GIF's, a
+// file's, an audio file's and paid media's text is its caption or nothing,
+// whoever sent it (mediaArrival, storeBusinessSide; a customer's file or
+// audio has its caption stored once it is edited). A voice note's is its
+// caption only on the business's side or another business's
+// (storeBusinessSide), by its row's role: a user's is its transcript. One
+// whose row cannot be read counts as a user's, so no transcript is lost. No
+// other message has a caption.
+func (b *Bot) captionStored(k convKey, edited *models.Message, senderID int64) bool {
 	switch {
 	case len(edited.Photo) > 0, edited.Video != nil, edited.Animation != nil, edited.Document != nil, edited.Audio != nil, edited.PaidMedia != nil:
 		return true
