@@ -215,7 +215,7 @@ type voiceAnswer struct {
 
 // answerVoice is one try at a voice note's answer: it reads memory up to the
 // note, asks the model, and speaks the answer (speakReply), or sends the
-// error reply; an answer cut short (errAnswerCut) gets both. It reports
+// error reply; an unfinished answer (unfinishedAnswer) gets both. It reports
 // whether the answer must be written again (errReplyRedo).
 func (b *Bot) answerVoice(ctx context.Context, v voiceAnswer) (again bool) {
 	contextMessages, unanswered := b.snapshotForMedia(v.turn, b.getOrCreateChatMemory(v.to.conv()), v.noteSeq)
@@ -979,7 +979,8 @@ func privateWithBot(to replyTarget) bool {
 
 // anthropicErrorReply is the reply to a failed model call: the raw error
 // for a sender who may change the model (isElevated), a plain apology for
-// anyone else, which says so when the answer was cut short (errAnswerCut).
+// anyone else. An answer cut short (errAnswerCut) or stopped at a limit on
+// its length (answerLimitError) is told as that to either.
 func (b *Bot) anthropicErrorReply(err error, isElevated bool) string {
 	if errors.Is(err, ErrModelNotFound) && isElevated {
 		return fmt.Sprintf(
@@ -987,6 +988,17 @@ func (b *Bot) anthropicErrorReply(err error, isElevated bool) string {
 				"Use /set_model <model-id> to switch. Current models: https://platform.claude.com/docs/en/about-claude/models/overview",
 			b.model(),
 		)
+	}
+
+	var limit answerLimitError
+	if errors.As(err, &limit) {
+		switch {
+		case !isElevated:
+			return "Sorry, my answer reached its length limit before it was finished. Ask me to continue if you want the rest."
+		case limit.maxTokens == 0:
+			return "⚠️ The answer stopped at the model's context window before it was finished."
+		}
+		return fmt.Sprintf("⚠️ The answer stopped at max_tokens=%d before it was finished. Ask me to continue, or raise max_tokens.", limit.maxTokens)
 	}
 
 	if isElevated {
@@ -2027,8 +2039,8 @@ func (b *Bot) runStickerTurn(ctx context.Context, to replyTarget, userMsg Messag
 
 // handleStickerMessage answers the sticker from contextMessages, and reports
 // whether the answer must be written again (errReplyRedo). A failed call gets
-// a stock answer; one cut short (errAnswerCut) what it finished and the error
-// reply, or that alone.
+// a stock answer; an unfinished answer (unfinishedAnswer) what there is of it
+// and the error reply, or that alone.
 func (b *Bot) handleStickerMessage(ctx context.Context, turn *chatTurn, to replyTarget, userMessage Message, message *models.Message, contextMessages []anthropic.BetaMessageParam, emojiOnly bool) (again bool) {
 	response, err := b.generateStickerResponse(ctx, to, userMessage, contextMessages, emojiOnly, replySinks{onLookups: b.lookupSink(turn), onCited: b.citedSink(turn)})
 	if b.clearedTurn(turn) {
@@ -2039,7 +2051,7 @@ func (b *Bot) handleStickerMessage(ctx context.Context, turn *chatTurn, to reply
 		}
 		return false
 	}
-	cut := errors.Is(err, errAnswerCut)
+	cut := unfinishedAnswer(err)
 	if err != nil && !cut {
 		ErrorLogger.Printf("[%s] Error generating sticker response: %s", b.config.ID, loggedError(err))
 		b.forgetCited(turn) // the call's text is dropped for one of these

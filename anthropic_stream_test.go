@@ -709,7 +709,7 @@ func TestGetAnthropicResponse_StreamPlaceholderNeverShown(t *testing.T) { //NOSO
 
 	reply, err := askStubbedModel(t, b, rec.sinks(true))
 
-	require.NoError(t, err)
+	require.Equal(t, answerLimitError{maxTokens: defaultMaxTokens}, err)
 	assert.Empty(t, rec.notes)
 	assert.NotContains(t, reply, interruptedNotePlaceholder)
 	assert.Len(t, rec.segments, 1)

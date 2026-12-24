@@ -858,8 +858,8 @@ func (b *Bot) runTurn(turn *chatTurn, turnCtx context.Context, req turnRequest,
 // must write its reply again, and call is run once more: a clear of the
 // whole conversation set the error reply, or the final message of a reply
 // streamed as drafts none of which was handed to Telegram, nowhere before it
-// went out (claimReply); nothing is recorded then. An answer the closed
-// connection cut short (errAnswerCut, with what of it finished) goes out as a
+// went out (claimReply); nothing is recorded then. An unfinished answer
+// (unfinishedAnswer: its error comes with what there is of it) goes out as a
 // reply does, then its error reply, unless the turn was stopped. A reply
 // filed, whole or cut short, is followed by its sources (sendSources).
 func (b *Bot) deliverTurn(turn *chatTurn, req turnRequest, out replyOutput, joined string, err error) (again bool) {

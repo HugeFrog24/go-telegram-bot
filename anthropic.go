@@ -40,10 +40,31 @@ var errStreamIdle = errors.New("the model's stream went silent")
 
 // errAnswerCut is a call whose last response ended early, its message with no
 // stop reason: its connection closed, even before the response began, or
-// broke or went silent once it had begun (it then wraps that error). It alone
-// comes with text, that of the blocks that finished: they go out as an answer
+// broke or went silent once it had begun (it then wraps that error). It comes
+// with text, that of the blocks that finished: they go out as an answer
 // does, and its error reply after them.
 var errAnswerCut = errors.New("the connection closed before the answer was finished")
+
+// answerLimitError is a call that wrote text and whose last response stopped
+// at its limit on length: maxTokens, its request's max_tokens, or 0 for the
+// model's context window. It comes with that text, whole, which goes out as
+// errAnswerCut's does.
+type answerLimitError struct{ maxTokens int64 }
+
+func (e answerLimitError) Error() string {
+	if e.maxTokens == 0 {
+		return "the answer stopped at the model's context window before it was finished"
+	}
+	return fmt.Sprintf("the answer stopped at max_tokens=%d before it was finished", e.maxTokens)
+}
+
+// unfinishedAnswer reports whether err is one of an answer that ended
+// unfinished, by its connection (errAnswerCut) or at a limit on its length
+// (answerLimitError): the errors that come with text.
+func unfinishedAnswer(err error) bool {
+	var limit answerLimitError
+	return errors.Is(err, errAnswerCut) || errors.As(err, &limit)
+}
 
 // anthropicStreamIdle is how long a read of a streamed model response may
 // wait for a byte: two minutes, so only a stalled stream reaches it. Silence
@@ -168,7 +189,8 @@ var mcpUnsupportedCount atomic.Uint64
 type mcpCall struct{ server, name, input string }
 
 // getAnthropicResponse is the model's answer to messages, through as many
-// requests as it takes. An error comes with no text, but for errAnswerCut.
+// requests as it takes. An error comes with no text, but for an unfinished
+// answer's (unfinishedAnswer).
 func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []anthropic.BetaMessageParam, isEmojiOnly bool, username string, firstName string, lastName string, isPremium bool, languageCode string, messageTime int, sinks replySinks) (string, error) {
 	params := b.buildMessageParams(messages, isEmojiOnly, username, firstName, lastName, isPremium, languageCode, messageTime)
 	// The records of frame lookups: messages holds each right before its
@@ -430,6 +452,12 @@ func (b *Bot) getAnthropicResponse(ctx context.Context, k convKey, messages []an
 	if a.reply() == "" {
 		return "", emptyStreamError(string(lastMsg.StopReason), string(lastMsg.StopDetails.Category),
 			lastMsg.Usage.OutputTokensDetails.ThinkingTokens, params.MaxTokens)
+	}
+	switch lastMsg.StopReason {
+	case anthropic.BetaStopReasonMaxTokens:
+		return a.reply(), answerLimitError{maxTokens: params.MaxTokens}
+	case anthropic.BetaStopReasonModelContextWindowExceeded:
+		return a.reply(), answerLimitError{}
 	}
 	return a.reply(), nil
 }
@@ -1451,10 +1479,6 @@ func (b *Bot) streamMessages(turnCtx context.Context, params anthropic.BetaMessa
 			message.Usage.OutputTokensDetails.ThinkingTokens,
 			message.Usage.CacheReadInputTokens, message.Usage.CacheCreationInputTokens,
 			stopReason)
-		if message.StopReason == anthropic.BetaStopReasonMaxTokens {
-			ErrorLogger.Printf("[usage] response truncated at max_tokens=%d - raise max_tokens (thinking counts toward it)",
-				params.MaxTokens)
-		}
 	}
 
 	return message, nil

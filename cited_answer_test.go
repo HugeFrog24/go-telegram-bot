@@ -265,11 +265,12 @@ func TestCitedAnswer_IsOneSegmentAndOneReply(t *testing.T) { //NOSONAR go:S100 -
 		for _, c := range []struct {
 			name, want string
 			stream     []string
+			err        error
 		}{
-			{"web fetch", citedFetchText, citedFetchStream("end_turn")},
-			{"web search", citedSearchText, citedSearchStream()},
-			{"web fetch, max_tokens", citedFetchText, citedFetchStream("max_tokens")},
-			{"web fetch, refusal", citedFetchText, citedFetchStream("refusal")},
+			{"web fetch", citedFetchText, citedFetchStream("end_turn"), nil},
+			{"web search", citedSearchText, citedSearchStream(), nil},
+			{"web fetch, max_tokens", citedFetchText, citedFetchStream("max_tokens"), answerLimitError{maxTokens: defaultMaxTokens}},
+			{"web fetch, refusal", citedFetchText, citedFetchStream("refusal"), nil},
 		} {
 			t.Run(fmt.Sprintf("%s, notes %v", c.name, notes), func(t *testing.T) {
 				b := streamTestBot(t, newAnthropicStub(t, c.stream), notes)
@@ -277,7 +278,7 @@ func TestCitedAnswer_IsOneSegmentAndOneReply(t *testing.T) { //NOSONAR go:S100 -
 
 				reply, err := askStubbedModel(t, b, rec.sinks(notes))
 
-				require.NoError(t, err)
+				require.Equal(t, c.err, err)
 				assert.Equal(t, []string{c.want}, rec.segments)
 				assert.Equal(t, c.want, reply)
 				assert.Empty(t, rec.notes)

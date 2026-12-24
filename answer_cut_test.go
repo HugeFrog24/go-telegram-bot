@@ -392,9 +392,20 @@ func TestCutAnswer_CaughtByAClearIsWrittenAgain(t *testing.T) { //NOSONAR go:S10
 }
 
 // A Stop, a clear or a disabled connection that comes once the finished part
-// is on its way wins: no notice follows, in any kind of reply.
+// is on its way wins: no notice follows, in any kind of reply, whether the
+// connection or a limit on its length ended the answer.
 func TestCutAnswer_NoNoticeOnceTheTurnIsStopped(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	stream := cutAfter(evTextBlock(0, "One."), evPartBreak(1), streaming(2, "Two"))
+	for name, stream := range map[string][]string{
+		"cut short":    cutAfter(evTextBlock(0, "One."), evPartBreak(1), streaming(2, "Two")),
+		"at its limit": evStream(evTextBlock(0, "One."), evMessageEnd("max_tokens")),
+	} {
+		t.Run(name, func(t *testing.T) { noNoticeOnceStopped(t, stream) })
+	}
+}
+
+// noNoticeOnceStopped is that test for the response stream, whose finished
+// part is "One.".
+func noNoticeOnceStopped(t *testing.T, stream []string) {
 	stop := func(t *testing.T, b *Bot, turn *chatTurn) { assert.True(t, b.stopTurn(turn.conv, int(turn.seq))) }
 	clearAll := func(from *models.User) func(*testing.T, *Bot, *chatTurn) {
 		return func(_ *testing.T, b *Bot, _ *chatTurn) {
@@ -474,10 +485,19 @@ func TestCutAnswer_NoNoticeOnceTheTurnIsStopped(t *testing.T) { //NOSONAR go:S10
 	})
 }
 
-// An edit that restarts a turn before anything of it showed: its stream's cut
-// says nothing, and the rerun answers.
+// An edit that restarts a turn before anything of it showed: its stream's cut,
+// or its limit, says nothing, and the rerun answers.
 func TestCutAnswer_ARestartedTurnSaysNothing(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
-	events := cutAfter(evTextBlock(0, "One."), []string{readMarker}, streaming(1, "Two"))
+	for name, end := range map[string][]string{"cut short": nil, "at its limit": append(evTextBlock(1, "Two")[2:], evMessageEnd("max_tokens")...)} {
+		t.Run(name, func(t *testing.T) {
+			restartedTurnSaysNothing(t, cutAfter(evTextBlock(0, "One."), []string{readMarker}, streaming(1, "Two"), end))
+		})
+	}
+}
+
+// restartedTurnSaysNothing is that test for the response events.
+func restartedTurnSaysNothing(t *testing.T, events []string) {
+	t.Helper()
 	logged := captureErrorsLocked(t)
 	at := eventIndex(t, events, readMarker) + 1
 	stub, open := newGatedAnthropicStub(t, events, at, answer("Whole."))
@@ -501,15 +521,14 @@ func TestCutAnswer_ARestartedTurnSaysNothing(t *testing.T) { //NOSONAR go:S100 -
 }
 
 // A response that has its stop reason is complete, though its stream ended
-// before message_stop; one the token limit ended says what it did before.
+// before message_stop. One that a limit on its length ended has a notice of
+// its own (answer_limit_test.go).
 func TestCutAnswer_AStopReasonIsNoCut(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	for name, c := range map[string]struct {
 		stream []string
 		want   string
 	}{
 		"no message_stop":             {evStream(evTextBlock(0, "At 9."), evMessageEnd("end_turn")[:1]), "At 9."},
-		"max_tokens":                  {evStream(evTextBlock(0, "At 9."), evMessageEnd("max_tokens")), "At 9."},
-		"max_tokens, no message_stop": {evStream(evTextBlock(0, "At 9."), evMessageEnd("max_tokens")[:1]), "At 9."},
 		"max_tokens, nothing written": {evStream(evMessageEnd("max_tokens")), "generic"},
 		"end_turn, nothing written":   {evStream(evMessageEnd("end_turn")[:1]), "generic"},
 		"an error":                    {append(evStream(streaming(0, "At")), overloadedEvent), "generic"},
