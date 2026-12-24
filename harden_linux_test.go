@@ -45,7 +45,7 @@ const hardenReportMark = "HARDEN-REPORT "
 // hardenProbeStandIn is the bot's start in a process of its own, in the
 // directory args[0]: hardenProcess, then what the bot does after it. It
 // makes the bot's database (initDB, its data/ and bot.db with its -wal and
-// -shm), opens an older database whose file is 0644 already (old/bot.db),
+// -shm), opens (openDB) another whose file is 0644 already (old/bot.db),
 // runs the gate's self-test (the sandbox helper re-execs this process's
 // binary: /proc/self/exe) where the tools are, reads its own /proc/self
 // files, and reports it all on stdout. Then it waits for its stdin to close,
@@ -174,8 +174,9 @@ func hardenProbeOwnProc() string {
 // T8-15 and T8-17: the bot's process, once hardenProcess ran (main), is not
 // dumpable, so another process of its user (here the test) cannot read its
 // environment or its memory, while what pgrep and the helper's task count
-// read stays readable; and what it makes is its user's alone, while an
-// older database keeps its mode, with the -wal and -shm made for it. Its
+// read stays readable; and what it makes is its user's alone, while the
+// umask alone leaves a database that exists its mode, with the -wal and -shm
+// made for it (initDB makes the bot's own private: makeDataPrivate). Its
 // self-test, through the sandbox helper it starts, passes as before.
 func TestHardenProcess_NotDumpableAndPrivateFiles(t *testing.T) { //NOSONAR go:S100 -- underscore separation is idiomatic in Go test names
 	link := standInTool(t, "harden-probe")
@@ -223,8 +224,8 @@ func TestHardenProcess_NotDumpableAndPrivateFiles(t *testing.T) { //NOSONAR go:S
 	assert.Equal(t, 0o077, r.Umask, "the umask")
 	for p, want := range map[string]uint32{
 		"data": 0o700, "data/bot.db": 0o600, "data/bot.db-wal": 0o600, "data/bot.db-shm": 0o600,
-		// An older database keeps its mode, and SQLite gives the -wal and
-		// -shm it makes the database's own.
+		// A database that exists keeps its mode under the umask, and SQLite
+		// gives the -wal and -shm it makes the database's own.
 		"old/bot.db": 0o644, "old/bot.db-wal": 0o644, "old/bot.db-shm": 0o644,
 	} {
 		assert.Equal(t, fmt.Sprintf("%04o", want), fmt.Sprintf("%04o", r.Modes[p]), p)

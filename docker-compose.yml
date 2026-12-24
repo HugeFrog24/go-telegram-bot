@@ -77,10 +77,9 @@ services:
       # so the file's model applies again.
       - ./config:/app/config:ro
       # Bind mount for persistent database storage. The bot runs as uid and
-      # gid 1001, which must own ./data, private to it (mode 0700: before
-      # this version the bot ran with the container's umask, 0022, and
-      # SQLite made its files readable by all; the bot now sets umask 0077
-      # itself, but files keep the modes they have). Before the first
+      # gid 1001, which must own ./data, private to it (mode 0700: the bot
+      # makes ./data and the database's files so itself at each start, if
+      # they are its own and open to all). Before the first
       # start, check that no account or group on
       # this host has id 1001 (getent passwd 1001 and getent group 1001 must
       # print nothing), then:
@@ -102,26 +101,19 @@ services:
       # (user: in an untracked docker-compose.override.yml) and from a
       # newly pulled or built image (the README's "Reinstalling a Docker
       # install after a suspected compromise"). The data stays where it
-      # is, made private. Check the ids first, as above: if 1001
+      # is. Check the ids first, as above: if 1001
       # turns out taken, reinstall with free ids. Stop the bot, then give
-      # ./data itself to the bot's ids and make it private, as root (./data
-      # itself is in this checkout, which only you can change; an older
-      # install may have left it yours), then the database's files as their
-      # owner, uid 1001, not as root: find changes regular files only, so it
-      # never follows a link, a chmod run as that user can change only its
-      # own files, env -C data starts it in ./data (it needn't read this
-      # checkout; this needs GNU env and util-linux's setpriv: on Alpine,
-      # apk add coreutils setpriv), and each command runs whether or not the
-      # one before it matched anything:
+      # ./data itself to the bot's ids, as root (an older install may have
+      # left it yours); the bot makes it and the database's files private as
+      # it starts:
       #   docker compose stop
       #   sudo chown 1001:1001 data
-      #   sudo chmod 0700 data
-      #   sudo env -C data setpriv --reuid=1001 --regid=1001 --clear-groups find . -maxdepth 1 -type f -name 'bot.db*' -exec chmod 0600 {} +
       #   docker compose up -d
-      # A chmod that says "Operation not permitted" names a file that isn't
-      # the bot's own: an install you trust has none, so reinstall. A
-      # data/videos of yours that links to another disk: chmod 0700 data
-      # does not reach the directory it points to, so make that one private
+      # Its first log lines name each file it made private, and each it
+      # "could not": one that isn't the bot's own ("owned by uid") is in no
+      # install you trust, so reinstall. A
+      # data/videos of yours that links to another disk: this does not
+      # reach the directory it points to, so make that one private
       # too, by its own path. The bot makes what it stores there private
       # itself.
       - ./data:/app/data

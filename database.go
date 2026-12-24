@@ -35,10 +35,25 @@ func dbLogLevel() logger.LogLevel {
 	}
 }
 
+// privateMode is the mode the bot gives its data directory (dir) or one of
+// its database's files of mode old: its user's alone (0700, 0600) when others
+// have any permission on it, else old itself, as a group's alone is
+// someone's choice, or an access list's mask. It only takes bits away.
+func privateMode(old uint32, dir bool) uint32 {
+	switch {
+	case old&0o007 == 0:
+		return old
+	case dir:
+		return old & 0o700
+	}
+	return old & 0o600
+}
+
 func initDB() (*gorm.DB, error) {
 	if err := os.MkdirAll("data", 0750); err != nil {
 		return nil, fmt.Errorf("failed to create data directory: %w", err)
 	}
+	makeDataPrivate() // before the open below, never after it
 
 	newLogger := logger.New(
 		log.New(log.Writer(), "\r\n", log.LstdFlags),
